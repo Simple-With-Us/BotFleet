@@ -1,6 +1,31 @@
 import CoreFoundation
 import Foundation
 
+/// A driver stream can drop its presentation event during watchdog teardown.
+/// Registering a broker card marks the provider attempt before observers see it.
+final class NativeWindowApprovalAttempt: @unchecked Sendable {
+    @TaskLocal static var current: NativeWindowApprovalAttempt?
+
+    private let lock = NSLock()
+    private var open = true
+    private var presented = false
+
+    func present() -> Bool {
+        lock.withLock {
+            guard open else { return false }
+            presented = true
+            return true
+        }
+    }
+
+    func finish() -> Bool {
+        lock.withLock {
+            open = false
+            return presented
+        }
+    }
+}
+
 /// Holds one-shot decisions for interactive native turns.
 /// A request is never restored from disk, and a provider identifier never leaves its runner.
 public actor NativeInteractiveApprovalBroker {
@@ -85,6 +110,7 @@ public actor NativeInteractiveApprovalBroker {
         public let threadID: String
         public let botID: String
         public let generation: UUID
+        let isWindow: Bool
 
         /// The caller owns the turn until it closes this handle.
         /// The scoped operation can return a stream before the engine turn finishes.
@@ -101,10 +127,12 @@ public actor NativeInteractiveApprovalBroker {
         func requestForDelivery(
             tool: String, description: String, providerGate: NativeApprovalAuthorization? = nil
         ) async -> ProviderResponse<Decision>? {
-            let kind = Request.Kind.approval(
-                tool: NativeInteractiveApprovalBroker.displayText(tool, maximumBytes: 512),
-                description: NativeInteractiveApprovalBroker.displayText(description, maximumBytes: 4_096)
-            )
+            // A permission is a decision about the whole operation. Never ask
+            // for consent using only a prefix, even on the full Mac card.
+            let safeTool = Redact.redactSecretsInText(tool)
+            let safeDescription = Redact.redactSecretsInText(description)
+            guard safeTool.utf8.count <= 512, safeDescription.utf8.count <= 4_096 else { return nil }
+            let kind = Request.Kind.approval(tool: safeTool, description: safeDescription)
             guard let claim = await broker.request(in: self, kind: kind, providerGate: providerGate),
                   case .permission(let decision) = claim.reply else { return nil }
             return ProviderResponse(value: decision, delivery: claim.delivery)
@@ -129,6 +157,25 @@ public actor NativeInteractiveApprovalBroker {
 
         func matches(_ input: TurnInput) -> Bool {
             threadID.utf8.elementsEqual(input.threadId.utf8) && botID.utf8.elementsEqual(input.botId.utf8)
+        }
+
+        func answerFromWindow(_ request: Request, choice: String) async -> Bool {
+            guard isWindow, request.generation == generation,
+                  request.threadID.utf8.elementsEqual(threadID.utf8), request.botID.utf8.elementsEqual(botID.utf8) else { return false }
+            switch request.kind {
+            case .approval:
+                let decision: Decision
+                if choice.utf8.elementsEqual("Allow Once".utf8) { decision = .allowOnce }
+                else if choice.utf8.elementsEqual("Deny".utf8) { decision = .deny }
+                else { return false }
+                return await broker.respondAndWaitForDelivery(
+                    threadID: threadID, requestID: request.id, generation: generation, decision: decision, authorization: nil
+                )
+            case .question:
+                return await broker.answerAndWaitForDelivery(
+                    threadID: threadID, requestID: request.id, generation: generation, choice: choice, authorization: nil
+                )
+            }
         }
     }
 
@@ -190,7 +237,8 @@ public actor NativeInteractiveApprovalBroker {
     func openTurn(
         threadID: String, botID: String, generation: UUID,
         authorization: NativeApprovalAuthorization?,
-        deviceAuthorization: NativeApprovalAuthorization? = nil
+        deviceAuthorization: NativeApprovalAuthorization? = nil,
+        isWindow: Bool = false
     ) -> Turn? {
         let key = Data(threadID.utf8)
         guard !threadID.isEmpty, !botID.isEmpty, turns[key] == nil else { return nil }
@@ -200,7 +248,7 @@ public actor NativeInteractiveApprovalBroker {
         guard gates.allSatisfy(\.isAuthorized) else { return nil }
         turns[key] = identity
         return Turn(broker: self, identity: identity, lifetime: lifetime, gates: gates,
-                    threadID: threadID, botID: botID, generation: generation)
+                    threadID: threadID, botID: botID, generation: generation, isWindow: isWindow)
     }
 
     public func closeTurn(_ turn: Turn) {
@@ -333,6 +381,7 @@ public actor NativeInteractiveApprovalBroker {
                     return
                 }
                 func register() -> Bool {
+                    if turn.isWindow, NativeWindowApprovalAttempt.current?.present() != true { return false }
                     revision &+= 1
                     let request = Request(
                         id: id, threadID: turn.threadID, botID: turn.botID, generation: turn.generation,
@@ -479,6 +528,14 @@ final class NativeApprovalAuthorization: @unchecked Sendable {
         lock.withLock {
             guard persist() else { return false }
             invalidateLocked()
+            return true
+        }
+    }
+
+    func whileAuthorized(_ action: () -> Void) -> Bool {
+        lock.withLock {
+            guard authorized else { return false }
+            action()
             return true
         }
     }

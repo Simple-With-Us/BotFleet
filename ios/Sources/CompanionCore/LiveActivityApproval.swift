@@ -188,6 +188,10 @@ public struct LiveActivityApprovalTarget: Sendable {
     /// Validate against the paired host's current transcript and roster.
     public func answer(fleet: Fleet, messages: [Message]) -> LiveActivityApprovalAnswer? {
         guard let card = currentCard(fleet: fleet, messages: messages) else { return nil }
+        if isPermission, (verdict ?? Self.backgroundPermissionAnswer(for: choice)) == .allow,
+           NativeApprovalActivity.permissionPreview(card.subtitle).hasSuffix("…") {
+            return nil
+        }
         if let verdict {
             // A notification's generic verdict needs one matching choice on the current card.
             // Recognize a standing grant without counting it as a one-time answer.

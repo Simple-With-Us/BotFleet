@@ -550,7 +550,7 @@ private actor CodexRpcCoordinator {
             decision = .accept
         } else if fullAuto {
             decision = .accept
-        } else if let approvalTurn,
+        } else if let approvalTurn, !approvalTurn.isWindow || approvalHandler == nil,
                   method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
             await handlePairedApproval(rawId: rawId, params: params, turn: approvalTurn,
                                        toolName: toolName, description: description)
@@ -623,13 +623,17 @@ private actor CodexRpcCoordinator {
             ])
             return
         }
-        guard pairedQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
-              matchesProviderTurn(params["turnId"]), let request = CodexPresetInput(wireId: wireId, params: params),
-              let question = NativeInteractiveApprovalBroker.Question(
+        guard pairedQuestion == nil, pendingQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
+              matchesProviderTurn(params["turnId"]), let request = CodexPresetInput(wireId: wireId, params: params) else {
+            await rejectQuestion(wireId)
+            return
+        }
+        guard let question = NativeInteractiveApprovalBroker.Question(
                 title: request.question.title, prompt: request.question.prompt,
                 choices: request.question.choices.map { .init(label: $0.label, detail: $0.detail) }
               ) else {
-            await rejectQuestion(wireId)
+            if turn.isWindow, questionScope != nil { await handleUserInput(rawId: rawId, params: params) }
+            else { await rejectQuestion(wireId) }
             return
         }
         offeredPresetDuringTurn = true
@@ -697,7 +701,7 @@ private actor CodexRpcCoordinator {
             return
         }
         presetIDs.insert(wireId)
-        guard pendingQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
+        guard pendingQuestion == nil, pairedQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
               matchesProviderTurn(params["turnId"]),
               let request = CodexPresetInput(wireId: wireId, params: params)
         else {

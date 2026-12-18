@@ -3,7 +3,7 @@ import Foundation
 /// Encodes push-to-start content for a current pending card from the native
 /// paired-turn broker. The caller authenticates the recipient and confirms
 /// that the broker still holds the exact request before dispatching.
-enum NativeApprovalActivity {
+public enum NativeApprovalActivity {
     private static let maximumPayloadBytes = 4_096
     private static let paletteNames: Set<String> = [
         "green", "blue", "red", "orange", "purple", "cyan", "pink", "yellow", "teal", "coral", "white", "black", "gray"
@@ -53,7 +53,7 @@ enum NativeApprovalActivity {
 
         let name = displayCopy(bot.name, maximumBytes: 96, fallback: "BotFleet")
         let headline = "\(name) Needs You"
-        let prompt = displayCopy(
+        let prompt = card.isPermission ? permissionPreview(card.subtitle) : displayCopy(
             card.subtitle, maximumBytes: 384,
             fallback: "Open BotFleet to review this request."
         )
@@ -74,6 +74,17 @@ enum NativeApprovalActivity {
               let wire = try? JSONSerialization.data(withJSONObject: dictionary),
               wire.count <= maximumPayloadBytes else { return nil }
         return (content.aps, dictionary)
+    }
+
+    /// Keep a full operation on the interactive card. A shortened preview
+    /// can still carry a refusal, but requires opening the card for consent.
+    public static func permissionPreview(_ subtitle: String) -> String {
+        let fallback = "Open BotFleet to review this request…"
+        let line = displayCopy(subtitle, maximumBytes: 384, fallback: fallback)
+        if line.hasSuffix("…") { return line }
+        // Flattening control characters or repeated spaces can also change
+        // the meaning of shell arguments even when the preview fits.
+        return line.utf8.elementsEqual(redact(subtitle).utf8) ? line : fallback
     }
 
     private static func validID(_ value: String) -> Bool {

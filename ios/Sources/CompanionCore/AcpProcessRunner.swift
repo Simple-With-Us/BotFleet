@@ -1410,7 +1410,7 @@ private actor AcpRpcSessionCoordinator {
         let decision: AcpPermissionDecision
         if isOwnFileRead {
             decision = .allow
-        } else if let approvalTurn, let approvalGate {
+        } else if let approvalTurn, let approvalGate, !approvalTurn.isWindow || permissionHandler == nil {
             await handlePairedApproval(rawId: rawId, params: params, turn: approvalTurn,
                                        gate: approvalGate, toolName: toolName, description: description)
             return

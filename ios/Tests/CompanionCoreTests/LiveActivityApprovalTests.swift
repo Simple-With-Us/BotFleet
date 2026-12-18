@@ -282,6 +282,39 @@ final class LiveActivityApprovalTests: XCTestCase {
         return try JSONDecoder().decode(Fleet.self, from: Data(contentsOf: url))
     }
 
+    func testNativePreviewCannotGrantAPrefixButCanStillDeny() throws {
+        var fleet = try fixtureFleet()
+        let bot = try XCTUnwrap(fleet.bots.first)
+        var card = pendingCard()
+        card.id = "native-approval-ask"
+        fleet.bots[0].activeLeafId = card.id
+        let permit = try makeTarget(bot: bot, messageID: card.id)
+        let deny = try makeTarget(bot: bot, choice: "Deny", messageID: card.id)
+        card.card?.subtitle = String(repeating: "a", count: 384)
+        XCTAssertEqual(permit.answer(fleet: fleet, messages: [card]), .allow)
+        card.card?.subtitle += " extra"
+        XCTAssertNil(permit.answer(fleet: fleet, messages: [card]))
+        XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
+        card.card?.subtitle = "one\ntwo"
+        XCTAssertNil(permit.answer(fleet: fleet, messages: [card]))
+    }
+
+    func testShortenedPermissionRequiresFullReviewRegardlessOfMessageIDFormat() throws {
+        var fleet = try fixtureFleet()
+        let bot = try XCTUnwrap(fleet.bots.first)
+        var card = pendingCard()
+        fleet.bots[0].activeLeafId = card.id
+        for anchor in [nil, card.id] {
+            let permit = try makeTarget(bot: bot, messageID: anchor)
+            let deny = try makeTarget(bot: bot, choice: "Deny", messageID: anchor)
+            for detail in ["", "one\ntwo", "one  two", String(repeating: "a", count: 385)] {
+                card.card?.subtitle = detail
+                XCTAssertNil(permit.answer(fleet: fleet, messages: [card]))
+                XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
+            }
+        }
+    }
+
     private func pendingCard() -> Message {
         var message = Message(id: "card", role: .bot, kind: .options, at: 1)
         message.card = OptionCard(

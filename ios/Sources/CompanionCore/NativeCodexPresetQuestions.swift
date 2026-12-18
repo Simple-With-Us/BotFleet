@@ -32,13 +32,21 @@ public actor NativeMacPresetQuestions {
         let reply: CheckedContinuation<Outcome, Never>
     }
 
+    private struct BrokerCard {
+        let question: NativeCodexPresetQuestion
+        let answer: @Sendable (String) async -> Bool
+    }
+
     public nonisolated let updates: AsyncStream<NativeCodexPresetQuestion?>
+    nonisolated let windowApprovalAuthorization = NativeApprovalAuthorization()
     private let continuation: AsyncStream<NativeCodexPresetQuestion?>.Continuation
     private let timeLimit: Duration
     private var generation: UUID?
     private var pending: Pending?
     private var validity: NativeCodexQuestionValidity?
     private var presentedAttempt: UUID?
+    private var windowApprovalsBound = false
+    private var brokerCards: [BrokerCard] = []
     private var closed = false
 
     public init() { self.init(timeLimit: .seconds(120)) }
@@ -58,6 +66,43 @@ public actor NativeMacPresetQuestions {
 
     func didPresent(generation: UUID, attempt: UUID) -> Bool {
         self.generation == generation && presentedAttempt == attempt
+    }
+
+    func bindWindowApprovals(generation: UUID, authorization: NativeApprovalAuthorization) -> Bool {
+        guard !closed, self.generation == generation, !windowApprovalsBound,
+              authorization === windowApprovalAuthorization else { return false }
+        windowApprovalsBound = true
+        return true
+    }
+
+    func present(_ request: NativeInteractiveApprovalBroker.Request, turn: NativeInteractiveApprovalBroker.Turn) {
+        guard !closed, windowApprovalsBound, windowApprovalAuthorization.isAuthorized, generation == request.generation,
+              let id = UUID(uuidString: request.id), !brokerCards.contains(where: { $0.question.id == id }) else { return }
+        let question: NativeCodexPresetQuestion
+        switch request.kind {
+        case .approval(let tool, let description):
+            question = NativeCodexPresetQuestion(
+                id: id, title: "Approval Required", prompt: description.isEmpty ? tool : description,
+                choices: [.init(label: "Allow Once", detail: ""), .init(label: "Deny", detail: "")]
+            )
+        case .question(let offered):
+            question = NativeCodexPresetQuestion(
+                id: id, title: offered.title, prompt: offered.prompt,
+                choices: offered.choices.map { .init(label: $0.label, detail: $0.detail) }
+            )
+        }
+        let wasEmpty = brokerCards.isEmpty
+        brokerCards.append(BrokerCard(question: question) { choice in
+            await turn.answerFromWindow(request, choice: choice)
+        })
+        if pending == nil, wasEmpty { continuation.yield(question) }
+    }
+
+    func dismiss(_ request: NativeInteractiveApprovalBroker.Request) {
+        guard generation == request.generation, let id = UUID(uuidString: request.id),
+              let index = brokerCards.firstIndex(where: { $0.question.id == id }) else { return }
+        brokerCards.remove(at: index)
+        if pending == nil, index == 0 { continuation.yield(brokerCards.first?.question) }
     }
 
     func ask(
@@ -89,8 +134,13 @@ public actor NativeMacPresetQuestions {
     }
 
     /// Resolves the card once, using the exact bytes the provider offered.
-    public func answer(questionID: UUID, choice: String) -> Bool {
-        guard !Task.isCancelled, let pending, pending.question.id == questionID else { return false }
+    public func answer(questionID: UUID, choice: String) async -> Bool {
+        guard !Task.isCancelled, !closed else { return false }
+        guard let pending else {
+            guard let card = brokerCards.first, card.question.id == questionID else { return false }
+            return await card.answer(choice)
+        }
+        guard pending.question.id == questionID else { return false }
         return pending.valid.ifActive {
             guard ContinuousClock.now < pending.deadline,
                   let label = pending.question.choices.first(where: { $0.label.utf8.elementsEqual(choice.utf8) })?.label
@@ -100,9 +150,16 @@ public actor NativeMacPresetQuestions {
         }
     }
 
+    /// Blocks new approval claims and claimed writes synchronously at the window's Stop action.
+    public nonisolated func invalidateWindowApprovals() {
+        windowApprovalAuthorization.invalidate()
+    }
+
     public func close() {
         guard !closed else { return }
         closed = true
+        invalidateWindowApprovals()
+        brokerCards.removeAll()
         // Settle first: settling resumes the reply path, which still needs
         // the validity active to answer the provider; invalidating first
         // would leave the request unanswered until the app server exits.
@@ -119,7 +176,7 @@ public actor NativeMacPresetQuestions {
     private func settle(_ waiting: Pending, outcome: Outcome) {
         pending = nil
         waiting.timeout.cancel()
-        continuation.yield(nil)
+        continuation.yield(brokerCards.first?.question)
         waiting.reply.resume(returning: outcome)
     }
 }

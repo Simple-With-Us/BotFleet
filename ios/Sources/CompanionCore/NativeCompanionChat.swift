@@ -77,6 +77,7 @@ actor NativeCompanionChat {
         case frame(Frame)
         // Only this actor can project provider permissions and questions as paired cards.
         case interaction(Frame)
+        case windowInteraction(Frame, NativeWindowApprovalAccess.Audience)
     }
 
     enum StopTarget: Equatable, Sendable {
@@ -127,6 +128,7 @@ actor NativeCompanionChat {
     private struct InteractionCard {
         let threadID: Data
         let generation: UUID
+        let windowAudience: NativeWindowApprovalAccess.Audience?
         var message: Message
         var superseded = false
     }
@@ -143,6 +145,14 @@ actor NativeCompanionChat {
     private let roomTurns: RoomTurns?
     private let foreground: NativeForegroundChatActivity?
     private let approvals = NativeInteractiveApprovalBroker()
+    private struct WindowTurn {
+        let interaction: NativeInteractiveApprovalBroker.Turn
+        let authorization: NativeApprovalAuthorization
+        let questions: NativeMacPresetQuestions
+        let audience: NativeWindowApprovalAccess.Audience
+    }
+    private var windowAccess: NativeWindowApprovalAccess?
+    private var windowTurns: [Data: WindowTurn] = [:]
     private var foregroundObserver: Task<Void, Never>?
     private var profileObserver: Task<Void, Never>?
     private var roomPinObserver: Task<Void, Never>?
@@ -250,8 +260,16 @@ actor NativeCompanionChat {
     }
 
     func respondToApproval(
-        threadId: String, requestId: String, allow: Bool, authorization: NativeApprovalAuthorization?
+        threadId: String, requestId: String, allow: Bool, authorization: NativeApprovalAuthorization?,
+        windowAuthorization: NativeApprovalAuthorization? = nil
     ) async -> Bool {
+        if let window = windowTurns[Data(threadId.utf8)] {
+            guard window.authorization.isAuthorized, window.audience.permits(windowAuthorization) else { return false }
+            return await approvals.respondAndWaitForDelivery(
+                threadID: threadId, requestID: requestId, generation: window.interaction.generation,
+                decision: allow ? .allowOnce : .deny, authorization: windowAuthorization
+            )
+        }
         guard let generation = liveInteractionGeneration(threadID: threadId) else { return false }
         return await approvals.respondAndWaitForDelivery(
             threadID: threadId, requestID: requestId, generation: generation,
@@ -260,8 +278,16 @@ actor NativeCompanionChat {
     }
 
     func respondToQuestion(
-        threadId: String, requestId: String, answer: String, authorization: NativeApprovalAuthorization?
+        threadId: String, requestId: String, answer: String, authorization: NativeApprovalAuthorization?,
+        windowAuthorization: NativeApprovalAuthorization? = nil
     ) async -> Bool {
+        if let window = windowTurns[Data(threadId.utf8)] {
+            guard window.authorization.isAuthorized, window.audience.permits(windowAuthorization) else { return false }
+            return await approvals.answerAndWaitForDelivery(
+                threadID: threadId, requestID: requestId, generation: window.interaction.generation,
+                choice: answer, authorization: windowAuthorization
+            )
+        }
         guard let generation = liveInteractionGeneration(threadID: threadId) else { return false }
         return await approvals.answerAndWaitForDelivery(
             threadID: threadId, requestID: requestId, generation: generation,
@@ -276,18 +302,60 @@ actor NativeCompanionChat {
         for interaction in interactions { await approvals.closeTurn(interaction) }
     }
 
-    func approvalSnapshot() async -> (messages: [Data: [Message]], revision: UInt64) {
+    func approvalSnapshot(
+        windowAuthorization: NativeApprovalAuthorization? = nil, includeAnyWindow: Bool = false
+    ) async -> (messages: [Data: [Message]], revision: UInt64, windowThreadIDs: Set<Data>) {
         let pending = await pendingInteractions()
         var messages: [Data: [Message]] = [:]
-        pruneSettledInteractions()
-        for settled in settledInteractions {
-            messages[settled.card.threadID, default: []].append(settled.card.message)
-        }
-        for request in pending where canProject(request) {
-            let card = rememberInteraction(request)
+        var windowThreadIDs: Set<Data> = []
+        func appendIfVisible(_ card: InteractionCard) {
+            if let audience = card.windowAudience {
+                guard includeAnyWindow ? !audience.isEmpty : audience.permits(windowAuthorization) else { return }
+                windowThreadIDs.insert(card.threadID)
+            }
             messages[card.threadID, default: []].append(card.message)
         }
-        return (messages, approvalRevision)
+        pruneSettledInteractions()
+        for settled in settledInteractions { appendIfVisible(settled.card) }
+        for request in pending where canProject(request) {
+            appendIfVisible(rememberInteraction(request))
+        }
+        return (messages, approvalRevision, windowThreadIDs)
+    }
+
+    func setWindowApprovalAccess(_ access: NativeWindowApprovalAccess) { windowAccess = access }
+
+    func openWindowInteraction(
+        _ destination: Destination, generation: UUID, authorization: NativeApprovalAuthorization,
+        questions: NativeMacPresetQuestions
+    ) async -> NativeInteractiveApprovalBroker.Turn? {
+        guard case .bot(let botID, let threadID) = destination, let audience = windowAccess?.audience(), !audience.isEmpty else { return nil }
+        let key = Data(threadID.utf8)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && authorization.isAuthorized && !audience.isEmpty
+                && foreground?.generation(for: destination) == generation && turns[key] == nil && windowTurns[key] == nil
+        }
+        guard isCurrent() else { return nil }
+        await ensureApprovalObservation()
+        guard isCurrent(), let interaction = await approvals.openTurn(
+            threadID: threadID, botID: botID, generation: generation, authorization: authorization, isWindow: true
+        ) else { return nil }
+        guard isCurrent(), await questions.bindWindowApprovals(generation: generation, authorization: authorization), isCurrent() else {
+            await approvals.closeTurn(interaction)
+            return nil
+        }
+        windowTurns[key] = WindowTurn(interaction: interaction, authorization: authorization, questions: questions, audience: audience)
+        pruneSettledInteractions(replacedThread: key, keeping: generation)
+        return interaction
+    }
+
+    func closeWindowInteraction(_ interaction: NativeInteractiveApprovalBroker.Turn) async {
+        let key = Data(interaction.threadID.utf8)
+        guard let window = windowTurns[key], window.interaction.generation == interaction.generation else { return }
+        window.authorization.invalidate()
+        windowTurns.removeValue(forKey: key)
+        approvalRevision &+= 1
+        await approvals.closeTurn(interaction)
     }
 
     private func beginStop(_ key: Data) {
@@ -382,7 +450,10 @@ actor NativeCompanionChat {
         }
 
         let key = Data(threadId.utf8)
-        guard turns[key] == nil else { throw Failure.busy }
+        // The foreground owner persists through broker teardown. A paired
+        // send must not reserve a broker turn while that scope is retiring.
+        guard turns[key] == nil, windowTurns[key] == nil,
+              foreground?.generation(for: destination) == nil else { throw Failure.busy }
         let generation = UUID()
         turns[key] = Turn(
             generation: generation, destination: destination, messageId: messageId,
@@ -573,6 +644,10 @@ actor NativeCompanionChat {
 
     private func canProject(_ request: NativeInteractiveApprovalBroker.Request) -> Bool {
         let key = Data(request.threadID.utf8)
+        if let window = windowTurns[key] {
+            return window.authorization.isAuthorized && window.interaction.generation == request.generation
+                && window.interaction.botID.utf8.elementsEqual(request.botID.utf8)
+        }
         guard let turn = turns[key], turn.destination == .bot(id: request.botID, threadId: request.threadID),
               turn.generation == request.generation else { return false }
         return liveInteractionGeneration(threadID: request.threadID) == request.generation
@@ -584,24 +659,32 @@ actor NativeCompanionChat {
             let pending = await pendingInteractions()
             guard pending.contains(where: { $0.id == request.id }), canProject(request) else { return }
             let card = rememberInteraction(request)
-            publish(.interaction(.message(threadId: request.threadID, message: card.message)))
+            let frame = Frame.message(threadId: request.threadID, message: card.message)
+            if let audience = card.windowAudience {
+                guard let window = windowTurns[card.threadID] else { return }
+                await window.questions.present(request, turn: window.interaction)
+                guard (await pendingInteractions()).contains(where: { $0.id == request.id }), canProject(request) else { return }
+                publish(.windowInteraction(frame, audience))
+            } else {
+                publish(.interaction(frame))
+            }
         case .settled(let request, let decision):
             let answer: String? = switch decision {
             case .allowOnce: "Allow Once"
             case .deny: "Deny"
             case nil: nil
             }
-            settleInteraction(request, answer: answer)
+            await settleInteraction(request, answer: answer)
         case .questionSettled(let request, let answer):
-            settleInteraction(request, answer: answer)
+            await settleInteraction(request, answer: answer)
         }
     }
 
-    private func settleInteraction(_ request: NativeInteractiveApprovalBroker.Request, answer: String?) {
+    private func settleInteraction(_ request: NativeInteractiveApprovalBroker.Request, answer: String?) async {
         guard var card = projectedInteractions.removeValue(forKey: request.id) else { return }
         if let answer { card.message.card?.answered = answer }
         else { card.message.card?.dismissed = true }
-        let currentGeneration = turns[card.threadID]?.generation ?? card.generation
+        let currentGeneration = turns[card.threadID]?.generation ?? windowTurns[card.threadID]?.interaction.generation ?? card.generation
         if !card.superseded, currentGeneration == card.generation {
             settledInteractions.append(SettledInteraction(card: card, settledAt: .now))
             let sameThread = settledInteractions.indices.filter { settledInteractions[$0].card.threadID == card.threadID }
@@ -609,7 +692,13 @@ actor NativeCompanionChat {
             if settledInteractions.count > 32 { settledInteractions.removeFirst() }
             approvalRevision &+= 1
         }
-        publish(.interaction(.messagePatch(threadId: request.threadID, message: card.message)))
+        let frame = Frame.messagePatch(threadId: request.threadID, message: card.message)
+        if let audience = card.windowAudience {
+            publish(.windowInteraction(frame, audience))
+            if let window = windowTurns[card.threadID] { await window.questions.dismiss(request) }
+        } else {
+            publish(.interaction(frame))
+        }
     }
 
     private func pruneSettledInteractions(replacedThread: Data? = nil, keeping generation: UUID? = nil) {
@@ -641,7 +730,10 @@ actor NativeCompanionChat {
         let message = Message(
             id: Self.interactionMessagePrefix + request.id, role: .bot, kind: .options, at: request.openedAt, card: options
         )
-        let card = InteractionCard(threadID: Data(request.threadID.utf8), generation: request.generation, message: message)
+        let threadKey = Data(request.threadID.utf8)
+        let card = InteractionCard(
+            threadID: threadKey, generation: request.generation, windowAudience: windowTurns[threadKey]?.audience, message: message
+        )
         projectedInteractions[request.id] = card
         if projectedInteractions.count > 128 {
             // A dropped broker event can leave a stale card behind. Pending requests stay below 64.
