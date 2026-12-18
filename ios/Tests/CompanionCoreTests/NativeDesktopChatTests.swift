@@ -513,6 +513,27 @@ struct NativeDesktopChatTests {
         return try #require(NativeMacReplyRequest(reply: reply, text: "Continue from here", requestID: UUID().uuidString))
     }
 
+    @Test("The draft can cancel admission but cannot revoke a committed local reply")
+    func committedLocalReplyBelongsToTheForegroundTurn() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        let request = try await localReply(chat: chat)
+        let authorization = NativeMacQueueAuthorization()
+        let origin = NativeTurnOrigin.macReply(request, authorization: authorization)
+        #expect(origin.isMacWindow)
+        #expect(origin.admissionAuthorization === authorization)
+        let result = try await fixture.database.claimNativeMacReply(request, model: nil, authorization: authorization)
+        guard case .stored = result else {
+            Issue.record("The reply must be accepted")
+            return
+        }
+        authorization.invalidate()
+        #expect(origin.queueAuthorization == nil)
+        #expect(try await chat.hasStoredNativeMacReply(request))
+    }
+
     @Test("A local reply dispatches one framed quote but stores only the words and source")
     func nativeReplySeparatesPromptAndReceipt() async throws {
         let fixture = try await makeFixture()
