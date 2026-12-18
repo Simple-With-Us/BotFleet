@@ -815,10 +815,13 @@ private actor CodexRpcCoordinator {
     private func matchesUsageScope(_ params: [String: Any], completionTurnId: Any? = nil) -> Bool {
         let threadId = params["threadId"]
         let turnId = params["turnId"]
+        // Thread identifiers are opaque. Compare their original bytes, including spaces.
+        if let threadId {
+            guard let id = threadId as? String, !id.isEmpty, matchesProviderThread(params) else { return false }
+        }
         // Legacy servers can report only the thread. Require a confirmed turn ID
         // when the thread is omitted, and check every identifier the frame supplies.
         guard turnStartAcknowledged, threadId != nil || turnId != nil || completionTurnId != nil,
-              threadId == nil || (Self.validProviderId(threadId) != nil && matchesProviderThread(params)),
               turnId == nil || matchesProviderTurn(turnId),
               completionTurnId == nil || matchesProviderTurn(completionTurnId) else { return false }
         return true
