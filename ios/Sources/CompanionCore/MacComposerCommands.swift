@@ -8,22 +8,23 @@ public enum MacNewConversationCommand: Equatable, Sendable {
     public struct Check: Equatable, Sendable {
         public let submission: MacComposerSubmission
         let navigation: UUID
-        let visibleHistory: Bool
 
-        public init?(submission: MacComposerSubmission, navigation: UUID, visibleHistory: Bool) {
+        public init?(submission: MacComposerSubmission, navigation: UUID) {
             guard submission.matchesDraft(of: submission), submission.attachments.isEmpty,
                   MacNewConversationCommand.matches(submission.text, for: submission.target) else { return nil }
             self.submission = submission
             self.navigation = navigation
-            self.visibleHistory = visibleHistory
         }
 
         public static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.navigation == rhs.navigation && lhs.visibleHistory == rhs.visibleHistory
+            lhs.navigation == rhs.navigation
                 && lhs.submission.target == rhs.submission.target
                 && lhs.submission.matchesDraft(of: rhs.submission)
         }
     }
+
+    /// Return can reserve an in-progress check, but only a ready result permits insertion.
+    public var canSubmit: Bool { self == .checking || self == .ready }
 
     public static func matches(_ text: String, for target: MacComposerTarget) -> Bool {
         guard target.address.host == .nativeThisMac, case .bot = target.destination else { return false }

@@ -146,7 +146,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private(set) var composerNavigationRevision = UUID()
     @Published private(set) var nativeBackupSendError: String?
     @Published private(set) var newConversationError: String?
-    private var newConversationReadID = UUID()
+    private var newConversationRead: (
+        id: UUID, check: MacNewConversationCommand.Check, task: Task<MacNewConversationCommand, Never>
+    )?
     @Published private var checkedNewConversation: (
         check: MacNewConversationCommand.Check, result: MacNewConversationCommand
     )?
@@ -1840,24 +1842,38 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               MacNewConversationCommand.matches(composerDraft(for: target).text, for: target),
               let submission = composerSubmission(for: target),
               localNewConversationState(submission, checkingSource: true) == .checking else { return nil }
-        return .init(submission: submission, navigation: composerNavigationRevision, visibleHistory: !activeMessages.isEmpty)
+        return .init(submission: submission, navigation: composerNavigationRevision)
     }
 
     func checkNewConversation(_ check: MacNewConversationCommand.Check?, retry: Bool = false) async {
-        guard let check, check == newConversationCheck, let chat = nativeChat,
-              case .bot(let botId) = check.submission.target.destination else { return }
-        let readID = UUID()
-        newConversationReadID = readID
-        checkedNewConversation = nil
-        if retry { newConversationError = nil }
-        let target = check.submission.target
-        var result = MacNewConversationCommand.unavailable
-        if await supportsNativeCommandThreadCreation(for: target),
-           let hasHistory = try? await chat.hasNewConversationHistory(botId: botId, threadId: target.threadId) {
-            result = hasHistory ? .ready : .empty
+        guard check == newConversationCheck else { return }
+        guard let check, let chat = nativeChat, case .bot(let botId) = check.submission.target.destination else {
+            newConversationRead?.task.cancel()
+            newConversationRead = nil
+            if checkedNewConversation != nil { checkedNewConversation = nil }
+            return
         }
-        guard !Task.isCancelled, readID == newConversationReadID, check == newConversationCheck else { return }
-        newConversationError = nil
+        if !retry, checkedNewConversation?.check == check { return }
+        if newConversationRead?.check != check || retry {
+            newConversationRead?.task.cancel()
+            if retry { newConversationError = nil }
+            checkedNewConversation = nil
+            let target = check.submission.target
+            let task = Task { @MainActor [weak self] () -> MacNewConversationCommand in
+                guard let self, await self.supportsNativeCommandThreadCreation(for: target),
+                      let hasHistory = try? await chat.hasNewConversationHistory(botId: botId, threadId: target.threadId)
+                else { return .unavailable }
+                return hasHistory ? .ready : .empty
+            }
+            newConversationRead = (UUID(), check, task)
+        }
+        // The view and a pending Return share one read.  A cancelled view must
+        // not discard a result that a reserved submission is still awaiting.
+        guard let read = newConversationRead else { return }
+        let result = await read.task.value
+        guard read.id == newConversationRead?.id else { return }
+        newConversationRead = nil
+        guard check == newConversationCheck else { return }
         checkedNewConversation = (check, result)
     }
 
@@ -1889,10 +1905,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 newConversationError = "Could not start a conversation.\u{00A0} Check this bot and try again."
             }
         }
-        guard ready() else { explainRejection(); return }
+        guard sameVisit(), isCurrentSend(submission),
+              let initial = newConversationCommand(for: submission), initial.canSubmit else {
+            explainRejection()
+            return
+        }
         guard composerDrafts.beginSend(submission, whileCurrent: composerTarget) else { return }
         defer { composerDrafts.finishSend(submission) }
         newConversationError = nil
+        if initial == .checking { await checkNewConversation(newConversationCheck) }
+        guard ready() else { explainRejection(); return }
         let supported = await supportsNativeCommandThreadCreation(for: target)
         guard ready() else { explainRejection(); return }
         guard supported else {
