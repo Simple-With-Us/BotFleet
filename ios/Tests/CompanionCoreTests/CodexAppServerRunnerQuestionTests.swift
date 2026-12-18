@@ -4,6 +4,116 @@ import Testing
 
 @Suite("Native Mac Codex preset questions", .timeLimit(.minutes(1)))
 struct CodexAppServerRunnerQuestionTests {
+    @Test(arguments: ["phone", "revoke-link", "withdrawal"])
+    func macWindowPresetHasOneLinkedOrLocalOutcome(path: String) async throws {
+        let fixture = CodexPresetFixture()
+        defer { fixture.finish() }
+        let (chat, database) = try await makeMacChat(fixture)
+        let broker = chat.makeCompanionChat()
+        let access = NativeWindowApprovalAccess()
+        access.setLinkedDevices(["linked"])
+        let gate = try #require(access.authorization(for: "linked"))
+        await broker.setWindowApprovalAccess(access)
+        var pairedEvents = await broker.events().makeAsyncIterator()
+        let mailbox = NativeMacPresetQuestions()
+        var cards = mailbox.updates.makeAsyncIterator()
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let input = CodexPresetFixture.input
+        let frames = try await chat.sendFromMacWindow(
+            botId: input.botId, threadId: input.threadId, text: "Ask from the Mac", presetQuestions: mailbox
+        )
+        let drain = Task { for await _ in frames {} }
+        defer { drain.cancel() }
+        try await fixture.handshake(in: &stdin, experimental: true)
+        fixture.ask(rawID: #""window-question""#)
+        let local = try await card(from: &cards)
+        let remote = try #require(await windowCard(from: &pairedEvents, patch: false))
+        let requestID = try #require(remote.card?.requestId)
+        let choice = try #require(local.choices.first?.label)
+        #expect(local.id.uuidString.lowercased() == requestID)
+        #expect(await broker.approvalSnapshot().messages.isEmpty)
+        #expect(await broker.approvalSnapshot(windowAuthorization: gate).messages[Data(input.threadId.utf8)] == [remote])
+        #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
+                                               answer: choice, authorization: NativeApprovalAuthorization())))
+        #expect(!(await broker.respondToQuestion(threadId: "mac-task", requestId: requestID,
+                                               answer: choice, authorization: nil, windowAuthorization: gate)))
+        if path == "withdrawal" {
+            fixture.resolve(rawID: #""window-question""#)
+            let withdrawn = try #require(await windowCard(from: &pairedEvents, patch: true))
+            #expect(withdrawn.id == remote.id && withdrawn.card?.dismissed == true)
+            try await expectCleared(&cards)
+            #expect(!(await mailbox.answer(questionID: local.id, choice: choice)))
+            #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
+                                                   answer: choice, authorization: nil, windowAuthorization: gate)))
+            fixture.complete()
+            await drain.value
+            return
+        }
+        if path == "revoke-link" {
+            access.setLinkedDevices([])
+            access.setLinkedDevices(["linked"])
+            let replacement = try #require(access.authorization(for: "linked"))
+            #expect(await broker.approvalSnapshot(windowAuthorization: replacement).messages.isEmpty)
+            #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
+                                                   answer: choice, authorization: nil, windowAuthorization: replacement)))
+            #expect(await mailbox.answer(questionID: local.id, choice: choice))
+        } else {
+            #expect(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
+                                                  answer: choice, authorization: nil, windowAuthorization: gate))
+        }
+        let response = try await fixture.read(from: &stdin)
+        #expect(response["id"] as? String == "window-question")
+        #expect(answers(response)["opaque.provider.id"]?["answers"] == [choice])
+        let settled = try #require(await windowCard(from: &pairedEvents, patch: true))
+        #expect(settled.id == remote.id && settled.card?.answered == choice)
+        #expect(!(await mailbox.answer(questionID: local.id, choice: choice)))
+        #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
+                                               answer: choice, authorization: nil, windowAuthorization: gate)))
+        #expect(try await database.loadMessage(id: remote.id) == nil)
+        fixture.complete()
+        await drain.value
+    }
+
+    @Test func macWindowPermissionUsesAnExactLinkedDecision() async throws {
+        let fixture = CodexPresetFixture()
+        defer { fixture.finish() }
+        let (chat, _) = try await makeMacChat(fixture)
+        let broker = chat.makeCompanionChat()
+        let access = NativeWindowApprovalAccess()
+        access.setLinkedDevices(["linked"])
+        let gate = try #require(access.authorization(for: "linked"))
+        await broker.setWindowApprovalAccess(access)
+        var pairedEvents = await broker.events().makeAsyncIterator()
+        let mailbox = NativeMacPresetQuestions()
+        var cards = mailbox.updates.makeAsyncIterator()
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let input = CodexPresetFixture.input
+        let frames = try await chat.sendFromMacWindow(
+            botId: input.botId, threadId: input.threadId, text: "Run the fixture", presetQuestions: mailbox
+        )
+        let drain = Task { for await _ in frames {} }
+        defer { drain.cancel() }
+        try await fixture.handshake(in: &stdin, experimental: true)
+        fixture.approval(scoped: true)
+        let local = try await card(from: &cards)
+        let remote = try #require(await windowCard(from: &pairedEvents, patch: false))
+        let requestID = try #require(remote.card?.requestId)
+        #expect(local.choices.map(\.label) == ["Allow Once", "Deny"])
+        #expect(remote.card?.isPermission == true)
+        #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
+                                               answer: "Allow Once", authorization: nil, windowAuthorization: gate)))
+        #expect(await broker.respondToApproval(threadId: input.threadId, requestId: requestID,
+                                              allow: false, authorization: nil, windowAuthorization: gate))
+        let response = try await fixture.read(from: &stdin)
+        #expect(response["id"] as? Int == 44)
+        #expect((response["result"] as? [String: String])?["decision"] == "decline")
+        #expect(!(await mailbox.answer(questionID: local.id, choice: "Allow Once")))
+        let settled = try #require(await windowCard(from: &pairedEvents, patch: true))
+        #expect(settled.id == remote.id && settled.card?.answered == "Deny")
+        fixture.complete()
+        await drain.value
+    }
+
     @Test(arguments: [false, true])
     func pairedPresetReceiptReflectsActualStdinDelivery(revokeBeforeWrite: Bool) async throws {
         let writeGate = PresetSuspensionFixture()
@@ -572,6 +682,16 @@ struct CodexAppServerRunnerQuestionTests {
         return try #require(item)
     }
 
+    private func windowCard(
+        from iterator: inout AsyncStream<NativeCompanionChat.Event>.Iterator, patch: Bool
+    ) async -> Message? {
+        while let event = await iterator.next() {
+            if case .windowInteraction(.message(_, let message), _) = event, !patch { return message }
+            if case .windowInteraction(.messagePatch(_, let message), _) = event, patch { return message }
+        }
+        return nil
+    }
+
     private func expectCleared(_ iterator: inout AsyncStream<NativeCodexPresetQuestion?>.Iterator) async throws {
         let update = try #require(await iterator.next())
         #expect(update == nil)
@@ -726,9 +846,10 @@ private struct CodexPresetFixture: EngineProcessLauncher {
         )
     }
 
-    func approval() {
+    func approval(scoped: Bool = false) {
+        let scope = scoped ? #""threadId":"\#(Self.providerThread)","turnId":"\#(Self.providerTurn)","availableDecisions":["accept","decline"],"# : ""
         incoming.continuation.yield(
-            #"{"jsonrpc":"2.0","id":44,"method":"item/commandExecution/requestApproval","params":{"itemId":"fixture","command":"fixture"}}"#
+            #"{"jsonrpc":"2.0","id":44,"method":"item/commandExecution/requestApproval","params":{\#(scope)"itemId":"fixture","command":"fixture"}}"#
         )
     }
 
