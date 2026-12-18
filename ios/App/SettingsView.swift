@@ -58,7 +58,8 @@ struct SettingsView: View {
                         ComputerSettingsRow(
                             name: session.selectedHostName ?? connection.name,
                             status: session.isUsingDirectServerRoute && session.status == .live ? "Connected directly to server" : statusText,
-                            connected: session.status == .live
+                            connected: session.status == .live,
+                            lastReached: session.selectedHostLastReached
                         )
                     }
                 } else {
@@ -776,6 +777,7 @@ private struct ComputerSettingsRow: View {
     let name: String
     let status: String
     let connected: Bool
+    var lastReached: Date? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -801,10 +803,30 @@ private struct ComputerSettingsRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+                if let lastReached {
+                    Text("Last Reached \(lastReached, format: .dateTime.month(.abbreviated).day().year().hour().minute())")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct HostContactRow: View {
+    let lastReached: Date?
+    var title: LocalizedStringKey = "Last Reached"
+
+    var body: some View {
+        LabeledContent(title) {
+            if let lastReached {
+                Text(lastReached, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+            } else {
+                Text("No Contact Time Recorded")
+            }
+        }
     }
 }
 
@@ -853,6 +875,7 @@ struct ConnectionSecurityView: View {
                     }
                     .padding(.vertical, 4)
                     .accessibilityElement(children: .combine)
+                    HostContactRow(lastReached: session.selectedHostLastReached)
                 }
 
                 Section {
@@ -889,6 +912,10 @@ struct ConnectionSecurityView: View {
                         .padding(.top, 10)
                     }
 
+                    if !connection.isServerPairing, session.isUsingDirectServerRoute {
+                        HostContactRow(lastReached: session.lastReached(connection), title: "Mac Last Reached")
+                    }
+
                     Button("Edit address") {
                         addressText = connection.displayAddress
                         editingAddress = true
@@ -922,6 +949,9 @@ struct ConnectionSecurityView: View {
                             )
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                        }
+                        if !session.isUsingDirectServerRoute {
+                            HostContactRow(lastReached: session.lastReached(server))
                         }
                         Toggle(
                             "Connect Directly to Server",

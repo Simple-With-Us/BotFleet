@@ -46,6 +46,7 @@ final class Session: ObservableObject {
         case pairingChanged
     }
 
+    @Published private var hostContacts = HostContactHistory(defaults: .standard)
     @Published private(set) var state = CompanionState()
     @Published private(set) var connection: Connection?
     @Published private(set) var status: Status = .unpaired
@@ -750,6 +751,9 @@ final class Session: ObservableObject {
         }
         guard generation == launchGeneration else { return }
         if let saved {
+            hostContacts = hostContacts.retaining(
+                Set([saved.connection.id, saved.connection.bridgeConnection?.id].compactMap { $0 })
+            )
             // Same-container dual-compat: a standard-only blob is promoted
             // into the app-group suite so a later sibling install can import
             // it.  The copy stays on this actor, after the generation check.
@@ -785,6 +789,7 @@ final class Session: ObservableObject {
         switch decision {
         case .unpaired:
             restorePending = false
+            hostContacts = hostContacts.retaining([])
         case .waitForKeychain(let saved, let message):
             // Keep the connection and say why.  `.offline` rather than
             // `.unpaired` matters: the latter is what puts PairingView on
@@ -1009,6 +1014,7 @@ final class Session: ObservableObject {
         }
 
         try Keychain.save(paired.token, for: stored.id)
+        hostContacts = hostContacts.retaining([])
         // Write the first-pair education marker before making the connection
         // restorable. If the process stops between these writes, an orphan
         // marker is harmless while unpaired; the reverse order could restore
@@ -1140,6 +1146,7 @@ final class Session: ObservableObject {
         placementProbe?.cancel()
         placementProbe = nil
         CompanionConnectionStore.saveConnectionData(nil)
+        hostContacts = hostContacts.retaining([])
         UserDefaults.standard.removeObject(
             forKey: CompanionOnboardingPreferences.pendingNotificationOnboardingKey
         )
@@ -1403,6 +1410,11 @@ final class Session: ObservableObject {
                     screenBotIds: Array(screenWatchers.keys).sorted()
                 ) {
                     guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
+                    if case .hello = frame.frame {
+                        recordHostContact(for: route.authority.pairing)
+                    } else if status == .live {
+                        recordHostContact(for: route.authority.pairing, minimumInterval: 30)
+                    }
                     reconnectBackoff.reset()
 
                     // BF-2608: hold streamed deltas for one publish window.
@@ -1654,6 +1666,22 @@ final class Session: ObservableObject {
 
     // MARK: - Which address to dial
 
+    var selectedHostLastReached: Date? {
+        guard let pairing = connection?.pairing(activeID: client?.connection.id) else { return nil }
+        return lastReached(pairing)
+    }
+
+    func lastReached(_ pairing: Connection) -> Date? {
+        guard pairing.id == connection?.id || pairing.id == connection?.bridgeConnection?.id else { return nil }
+        return hostContacts.lastReached(pairing.id)
+    }
+
+    private func recordHostContact(for pairing: SendPairing, minimumInterval: TimeInterval = 0) {
+        guard holdsSendPairing(pairing),
+              let updated = hostContacts.recordingResponse(from: pairing.id, minimumInterval: minimumInterval) else { return }
+        hostContacts = updated
+    }
+
     /// The host selected for this session, with the saved pairing name during restore.
     var selectedHostName: String? {
         dialedHostName ?? connection?.name
@@ -1717,6 +1745,7 @@ final class Session: ObservableObject {
     private func dropServerPairing() {
         guard var mac = connection, let server = mac.bridgeConnection else { return }
         Keychain.remove(server.id)
+        hostContacts = hostContacts.forgetting(server.id)
         forgetServerSendState(for: server.id)
         forgetPushTokenReceipt(for: server.id)
         bridgeToken = nil
@@ -1734,6 +1763,7 @@ final class Session: ObservableObject {
             throw CancellationError()
         }
         try Keychain.save(token, for: server.id)
+        hostContacts = hostContacts.retaining([mac.id])
         if let previousID = mac.bridgeConnection?.id {
             forgetServerSendState(for: previousID)
             if previousID != server.id { forgetPushTokenReceipt(for: previousID) }
@@ -2032,9 +2062,11 @@ final class Session: ObservableObject {
         if updated.isAdditionalBridgeRoute(endpoint), var server = updated.bridgeConnection {
             // The typed address is the server's own: it moves the server's
             // route, and the Mac's pairing, routes and token stay out of it.
+            if server.baseURL != endpoint.baseURL { hostContacts = hostContacts.forgetting(server.id) }
             server.resetRoutePolicy(selecting: endpoint)
             updated.bridgeConnection = server
         } else {
+            if updated.baseURL != endpoint.baseURL { hostContacts = hostContacts.forgetting(updated.id) }
             updated.resetRoutePolicy(selecting: endpoint)
         }
         connection = updated

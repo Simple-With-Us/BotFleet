@@ -114,9 +114,43 @@ final class ServersCoordinatorTests: XCTestCase {
         model.test(host)
         try await settled(model)
         XCTAssertTrue(model.statuses[host.id]!.contains("fresh server token"))
+        XCTAssertNil(model.lastReached(host))
         let settings = try await store.settings()
         XCTAssertEqual(settings.saved.mode, .localOnly); XCTAssertEqual(settings.applied.mode, .localOnly)
         XCTAssertEqual(model.connectedRecordID, HostRecord.localID)
+    }
+
+    func testCancelledRemoteTestAndLocalTestKeepPreviousContactDates() async throws {
+        let store = FixtureHosts(), tokens = FixtureTokens(), held = HeldHandshake(), response = verified
+        let model = ServersCoordinator(store: store, tokens: tokens, handshake: { host, _ in
+            if host.isLocal || host.hostId == nil { return response }
+            return await held.run()
+        })
+        await model.load()
+        model.test(.thisMac)
+        try await settled(model)
+        XCTAssertNil(model.lastReached(.thisMac))
+
+        let host = await add(model)
+        model.test(host, token: RedactedSecret("fixture-only-token"))
+        try await settled(model)
+        let pinned = try XCTUnwrap(model.hosts.last)
+        let contact = try XCTUnwrap(model.lastReached(pinned))
+
+        model.test(pinned)
+        for _ in 0..<500 { if await held.started() { break }; await Task.yield() }
+        let started = await held.started()
+        XCTAssertTrue(started)
+        model.cancelTest(host.id)
+        await held.finish(response)
+        for _ in 0..<30 { await Task.yield() }
+        XCTAssertEqual(model.lastReached(pinned), contact)
+
+        let removed = await model.remove(pinned)
+        XCTAssertTrue(removed)
+        XCTAssertNil(model.lastReached(pinned))
+        let fresh = await add(model)
+        XCTAssertNil(model.lastReached(fresh))
     }
 
     func testVerifiedAddressRepairUsesOnlyFreshCredentialAndKeepsIdentity() async throws {
@@ -137,6 +171,7 @@ final class ServersCoordinatorTests: XCTestCase {
         model.test(host, token: RedactedSecret("fixture-old-token"))
         try await settled(model)
         let pinned = try XCTUnwrap(model.hosts.last)
+        let initialContact = try XCTUnwrap(model.lastReached(pinned))
         let newAddress = correctedOrigin.url.absoluteString
 
         let readsBeforeRepair = tokens.readCount
@@ -144,6 +179,7 @@ final class ServersCoordinatorTests: XCTestCase {
         XCTAssertFalse(noToken)
         XCTAssertTrue(model.errorMessage?.contains("fresh") == true)
         XCTAssertEqual(tokens.readCount, readsBeforeRepair)
+        XCTAssertEqual(model.lastReached(pinned), initialContact)
 
         model.connectedRecordID = pinned.id
         let active = await model.repairAddress(pinned, origin: newAddress, token: RedactedSecret("fixture-fresh-token"))
@@ -175,6 +211,11 @@ final class ServersCoordinatorTests: XCTestCase {
         XCTAssertEqual(corrected.hostId, pinned.hostId)
         XCTAssertEqual(corrected.origin, correctedOrigin)
         XCTAssertNotEqual(corrected.credentialAccount, pinned.credentialAccount)
+        XCTAssertNil(model.lastReached(pinned))
+        let correctedContact = try XCTUnwrap(model.lastReached(corrected))
+        model.recordHostContact(pinned)
+        XCTAssertEqual(model.lastReached(corrected), correctedContact)
+        XCTAssertNil(model.lastReached(pinned))
         XCTAssertNotNil(try tokens.read(for: corrected))
         XCTAssertNil(try tokens.read(for: pinned))
         let stale = await model.credential(for: pinned)
@@ -512,6 +553,7 @@ final class ServersCoordinatorTests: XCTestCase {
             for _ in 0..<30 { await Task.yield() }
             XCTAssertFalse(tokens.contains(host.id)); XCTAssertNil(model.hosts.last?.hostId)
             XCTAssertNil(model.statuses[host.id])
+            XCTAssertNil(model.lastReached(host))
         }
     }
     func testExactOriginConnectionHasNoAlternateEndpoints() throws {

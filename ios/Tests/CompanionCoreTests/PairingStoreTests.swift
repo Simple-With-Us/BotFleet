@@ -2,6 +2,36 @@ import XCTest
 @testable import CompanionCore
 
 final class PairingStoreTests: XCTestCase {
+    func testHostContactPersistsOnlyForItsPairingAndClearsWhenForgotten() throws {
+        let suiteName = "PairingStoreTests.hostContact.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let primary = UUID().uuidString
+        let bridge = UUID().uuidString
+        let replacement = UUID().uuidString
+        let first = Date(timeIntervalSinceReferenceDate: 4000)
+        let later = first.addingTimeInterval(31)
+
+        var history = HostContactHistory(defaults: defaults)
+        XCTAssertNil(history.recordingResponse(from: "https://old-address.invalid", at: first))
+        history = try XCTUnwrap(history.recordingResponse(from: primary, at: first))
+        XCTAssertNil(history.recordingResponse(from: primary, at: first.addingTimeInterval(5), minimumInterval: 30))
+        history = try XCTUnwrap(history.recordingResponse(from: primary, at: later, minimumInterval: 30))
+        XCTAssertNil(history.recordingResponse(from: primary, at: first))
+        history = try XCTUnwrap(history.recordingResponse(from: bridge, at: first))
+
+        let restored = HostContactHistory(defaults: defaults)
+        XCTAssertEqual(restored.lastReached(primary), later)
+        XCTAssertEqual(restored.lastReached(bridge), first)
+        XCTAssertNil(restored.lastReached(replacement))
+        history = history.forgetting(bridge)
+        XCTAssertNil(HostContactHistory(defaults: defaults).lastReached(bridge))
+        XCTAssertEqual(history.lastReached(primary), later)
+        let cleared = history.retaining([])
+        XCTAssertNil(cleared.lastReached(primary))
+        XCTAssertNil(HostContactHistory(defaults: defaults).lastReached(primary))
+    }
+
     func testAppGroupConstants() {
         XCTAssertEqual(CompanionAppGroup.suiteName, "group.app.botfleet")
         XCTAssertEqual(CompanionAppGroup.keychainAccessGroup, "CC8UTF7ATG.group.app.botfleet")

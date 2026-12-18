@@ -88,6 +88,52 @@ public enum CompanionConnectionStore {
     }
 }
 
+/// Local observation times. The persisted fields are locally generated
+/// pairing or credential-account identifiers and dates.
+public struct HostContactHistory {
+    private static let key = "host.lastAuthenticatedContact"
+    private let defaults: UserDefaults?
+    private var dates: [String: Date]
+
+    public init(defaults: UserDefaults? = nil) {
+        self.defaults = defaults
+        dates = defaults?.dictionary(forKey: Self.key) as? [String: Date] ?? [:]
+    }
+
+    public func lastReached(_ pairingID: String) -> Date? { dates[pairingID] }
+
+    /// Call after verifying that the response belongs to the current pairing.
+    public func recordingResponse(from pairingID: String, at date: Date = Date(),
+                                  minimumInterval: TimeInterval = 0) -> Self? {
+        guard UUID(uuidString: pairingID) != nil else { return nil }
+        if let previous = dates[pairingID], date <= previous.addingTimeInterval(minimumInterval) { return nil }
+        var updated = self
+        updated.dates[pairingID] = date
+        updated.persist()
+        return updated
+    }
+
+    public func forgetting(_ pairingID: String) -> Self {
+        guard dates[pairingID] != nil else { return self }
+        var updated = self
+        updated.dates.removeValue(forKey: pairingID)
+        updated.persist()
+        return updated
+    }
+
+    public func retaining(_ pairingIDs: Set<String>) -> Self {
+        var updated = self
+        updated.dates = dates.filter { pairingIDs.contains($0.key) }
+        if updated.dates != dates { updated.persist() }
+        return updated
+    }
+
+    private func persist() {
+        if dates.isEmpty { defaults?.removeObject(forKey: Self.key) }
+        else { defaults?.set(dates, forKey: Self.key) }
+    }
+}
+
 /// Custom URL schemes the companion registers. The renamed iOS app owns
 /// `botfleet-ios` so it is not racing the legacy `app.botfleet` install for
 /// `botfleet://` delivery; legacy stays registered as a fallback so older
