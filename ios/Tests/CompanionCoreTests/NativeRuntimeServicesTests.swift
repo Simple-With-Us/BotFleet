@@ -103,8 +103,9 @@ struct NativeRuntimeServicesTests {
         let wait = try await runtime.registerWait(
             botId: "bot-a", threadId: "thread-a", prompt: "continue", predicate: .botIdle
         )
-        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {
-            #expect(try await runtime.tick() == [wait.id])
+        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") { () async throws -> Void in
+            let accepted = try await runtime.tick()
+            #expect(accepted == [wait.id])
             await runtime.waitRegistry.waitForDispatches()
             #expect(await engineSwitch.waitingForDesktopConversation(botId: "bot-a") == 0)
             #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .held)
