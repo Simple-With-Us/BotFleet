@@ -67,6 +67,20 @@ actor NativeDesktopRoomService {
         return room
     }
 
+    /// Two actor snapshots supply the display list.  Save rechecks each selected bot.
+    func availableMembers(_ bots: [Bot]) async -> [Bot] {
+        guard !stopped, !Task.isCancelled else { return [] }
+        let owners = await engineSwitch.nativeBotIDs()
+        let registered = await executionContext.registeredThreadIDs()
+        guard !stopped, !Task.isCancelled else { return [] }
+        return bots.filter { bot in
+            let key = Data(bot.id.utf8)
+            return owners.contains(key) && registered[key] == Data(bot.threadId.utf8)
+                && bot.hidden != true && !bot.isOff
+                && !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot)
+        }
+    }
+
     func isAvailableMember(_ bot: Bot) async -> Bool {
         guard !stopped, bot.hidden != true, !bot.isOff,
               !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot),
@@ -75,9 +89,10 @@ actor NativeDesktopRoomService {
         return profile.id.utf8.elementsEqual(bot.id.utf8) && profile.threadId.utf8.elementsEqual(bot.threadId.utf8)
     }
 
+    @discardableResult
     func changeMembers(
         _ room: Room, members: [Bot], responder: GroupResponder? = nil, bulletin: String? = nil
-    ) async throws {
+    ) async throws -> Room {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
         guard !room.isWorking, rounds[room.id] == nil, preparing.insert(room.id).inserted else {
             throw NativeRoomOrganizationError.busy
@@ -93,7 +108,7 @@ actor NativeDesktopRoomService {
             }
         }
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
-        try await database.changeNativeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
+        return try await database.changeNativeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
     }
 
     func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {

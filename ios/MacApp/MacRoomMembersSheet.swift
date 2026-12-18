@@ -13,6 +13,8 @@ struct MacRoomMembersSheet: View {
     @State private var responder: GroupResponder
     @State private var bulletin: String
     @State private var originalBots: [Bot]?
+    @State private var loadID = UUID()
+    @State private var loadFailed = false
     @State private var saving = false
     @State private var failure: String?
 
@@ -80,7 +82,15 @@ struct MacRoomMembersSheet: View {
                 .disabled(!canEdit)
                 .padding(.trailing, 4)
             }
-            if let failure {
+            if loadFailed {
+                HStack {
+                    Text("No available bots could be loaded.").font(.callout)
+                    Button("Try Again") {
+                        loadFailed = false
+                        loadID = UUID()
+                    }
+                }
+            } else if let failure {
                 Text(failure).font(.callout).foregroundStyle(.red)
             } else if originalBots != nil && !saving {
                 if !canEdit {
@@ -103,19 +113,13 @@ struct MacRoomMembersSheet: View {
         .padding(22)
         .frame(width: 480, height: 580)
         .interactiveDismissDisabled(saving)
-        .task(id: route) {
+        .task(id: loadID) {
             guard originalBots == nil else { return }
             let bots = await session.availableRoomMembers(on: route)
-            guard !Task.isCancelled && route == session.archiveRoute else { return }
-            // An empty result is ambiguous: it is also what a transient
-            // availability failure returns.  Latch only a real roster and
-            // leave the sheet unlatched, with the failure shown, so the
-            // load can be retried by reopening the sheet.
-            if bots.isEmpty {
-                failure = "Couldn’t load the available bots.\u{00A0} Reopen Edit Members to try again."
-            } else {
-                originalBots = bots
-            }
+            guard !Task.isCancelled else { return }
+            guard route == session.archiveRoute else { dismiss(); return }
+            guard !bots.isEmpty else { loadFailed = true; return }
+            originalBots = bots
         }
         .onChange(of: session.archiveRoute) { _, current in
             if current != route && !saving { dismiss() }
@@ -130,7 +134,7 @@ struct MacRoomMembersSheet: View {
         }
         Text("Members").font(.subheadline.weight(.semibold))
         if originalBots == nil {
-            ProgressView("Checking Available Bots…").controlSize(.small)
+            if !loadFailed { ProgressView("Checking Available Bots…").controlSize(.small) }
         } else {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(missing, id: \.self) { id in
@@ -190,12 +194,16 @@ struct MacRoomMembersSheet: View {
 
     private func save() {
         let bots = candidates
-        guard canEdit, changed, validation(bots) == nil else { return }
+        guard canEdit, changed else { return }
+        if let warning = validation(bots) {
+            failure = warning
+            return
+        }
         // Keep the existing speaking order and append additions in roster order.
         let order = Self.uniqueIDs(room.memberIds + bots.map(\.id)).filter { selected.contains(Data($0.utf8)) }
         let members = order.compactMap { id in bots.first { $0.id.utf8.elementsEqual(id.utf8) } }
         guard members.count == selected.count else {
-            failure = "Remove unavailable bots before saving."
+            failure = "The available bots changed.\u{00A0} Check your selection and try again."
             return
         }
         let policy = responder

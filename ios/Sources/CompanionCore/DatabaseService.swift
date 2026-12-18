@@ -1707,7 +1707,8 @@ public actor DatabaseService {
 
     /// Apply a Mac window edit only if the displayed Room still owns its thread
     /// and the edited field still has the displayed value.
-    private func editNativeRoom(_ room: Room, apply: (Room) throws -> Void) throws {
+    @discardableResult
+    private func editNativeRoom(_ room: Room, apply: (Room) throws -> Void) throws -> Room {
         guard !room.isBotToBot, BotOrganize.isMessageId(room.id), BotOrganize.isMessageId(room.threadId) else {
             throw NativeRoomOrganizationError.unavailable
         }
@@ -1733,6 +1734,7 @@ public actor DatabaseService {
             throw error
         }
         for continuation in roomSettingsObservers.values { continuation.yield(saved) }
+        return saved
     }
 
     func changeNativeRoomOrganization(_ room: Room, change: NativeRoomOrganizationChange) throws {
@@ -1768,9 +1770,10 @@ public actor DatabaseService {
 
     /// The Room service reserves the round while this transaction verifies
     /// the editor’s original audience and the identities of the selected bots.
+    @discardableResult
     func changeNativeRoomMembers(
         _ room: Room, members: [Bot], responder: GroupResponder? = nil, bulletin: String? = nil
-    ) throws {
+    ) throws -> Room {
         try editNativeRoom(room) { current in
             guard current.hasSameNativeAudience(as: room) else {
                 throw NativeRoomOrganizationError.membershipChanged
@@ -1807,11 +1810,12 @@ public actor DatabaseService {
                     throw NativeRoomOrganizationError.unavailableMember
                 }
             }
-            if current.memberIds != ids {
+            if !current.memberIds.elementsEqual(ids, by: { $0.utf8.elementsEqual($1.utf8) }) {
                 let encoded = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
                 try writeNativeRoomSetting("$.memberIds", value: encoded, roomId: room.id, threadId: room.threadId)
             }
-            if policy != current.defaultResponder {
+            if policy.kind != current.defaultResponder.kind
+                || policy.botId.map({ Data($0.utf8) }) != current.defaultResponder.botId.map({ Data($0.utf8) }) {
                 try writeNativeRoomSetting("$.defaultResponder.kind", value: policy.kind, roomId: room.id, threadId: room.threadId)
                 try writeNativeRoomSetting("$.defaultResponder.botId", value: policy.botId, roomId: room.id, threadId: room.threadId)
             }

@@ -195,8 +195,15 @@ struct NativeDesktopRoomServiceTests {
         var wrongThread = c
         wrongThread.threadId = "other"
         #expect(await fixture.service.isAvailableMember(wrongThread) == false)
-        try await fixture.service.changeMembers(room, members: [b, c])
+        var hidden = b
+        hidden.hidden = true
+        var off = c
+        off.off = true
+        let available = await fixture.service.availableMembers([hidden, c, wrongThread, unregistered, off, b])
+        #expect(available.map(\.id) == ["c", "b"])
+        let committed = try await fixture.service.changeMembers(room, members: [b, c])
         let updated = try #require(try await fixture.database.loadNativeRoom(id: room.id))
+        #expect(committed.hasSameNativeAudience(as: updated))
         #expect(updated.memberIds == ["b", "c"])
         await #expect(throws: NativeRoomOrganizationError.membershipChanged) {
             _ = try await fixture.service.send(
@@ -214,7 +221,7 @@ struct NativeDesktopRoomServiceTests {
         #expect(await fixture.engine.inputs.isEmpty)
         let fresh = try await fixture.service.send(
             roomId: room.id, threadId: room.threadId, text: "New message",
-            userMessageId: "fresh-phone", expectedRoom: updated
+            userMessageId: "fresh-phone", expectedRoom: committed
         )
         for await _ in fresh.frames {}
         #expect(await fixture.engine.inputs.map(\.botId) == ["b", "c"])

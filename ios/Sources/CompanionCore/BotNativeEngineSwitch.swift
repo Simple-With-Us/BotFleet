@@ -113,6 +113,11 @@ public actor BotNativeEngineSwitchActor {
         owners[botId] ?? .nodeHarness
     }
 
+    /// Roster display only.  Transactional actions still check current ownership.
+    func nativeBotIDs() -> Set<Data> {
+        Set(owners.compactMap { id, owner in owner == .nativeSwift ? Data(id.utf8) : nil })
+    }
+
     /// Admits a turn only when `callerRuntime` is the current owner for `botId` and no
     /// ownership transition is in progress.  Throws `BotEngineSwitchError.runtimeFenced` otherwise.
     public func beginTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) throws {

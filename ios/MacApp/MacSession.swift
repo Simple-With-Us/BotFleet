@@ -3864,12 +3864,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // Capture the audience at Send, before attachment or transcript I/O.
         let expectedRoom: Room?
         if case .room(let id) = target.destination {
-            // A missing snapshot means no fence, not no send: the runtime
-            // re-checks the audience against the database before persisting.
-            let room = state.rooms.first(where: {
+            guard let room = state.rooms.first(where: {
                 $0.id.utf8.elementsEqual(id.utf8) && $0.threadId.utf8.elementsEqual(threadId.utf8)
-            })
-            expectedRoom = room?.supportsScopedMessagePins == true ? room : nil
+            }) else {
+                fleetActionErrorMessage = "The Room is unavailable.\u{00A0} Reopen it to check the members before sending.\u{00A0} Your draft is still here."
+                return false
+            }
+            expectedRoom = room.supportsScopedMessagePins == true ? room : nil
         } else {
             expectedRoom = nil
         }
@@ -5433,16 +5434,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     ) async throws {
         try requireBotConnection(generation)
         guard canEditRoomMembers(room), let nativeChat else { throw MacBotActionError.roomUnavailable }
-        try await nativeChat.changeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
+        let committed = try await nativeChat.changeRoomMembers(
+            room, members: members, responder: responder, bulletin: bulletin
+        )
         guard connectionGeneration == generation else { return }
-        // Fold the committed audience into the snapshot at once, so a send
-        // made before the room-settings observer delivers it is not fenced
-        // against the pre-edit Room.
-        var updated = room
-        updated.memberIds = members.map(\.id)
-        updated.defaultResponder = responder
-        updated.bulletin = bulletin
-        foldNativeRoomSettings(updated)
+        // The observer can arrive after dismissal or already have applied a later edit.
+        if let index = state.rooms.firstIndex(where: { $0.hasSameNativeAudience(as: room) }) {
+            var updated = state.rooms[index]
+            updated.memberIds = committed.memberIds
+            updated.defaultResponder = committed.defaultResponder
+            updated.bulletin = committed.bulletin
+            state.rooms[index] = updated
+        }
         fleetActionErrorMessage = nil
         fleetActionNotice = "Updated Room settings for \(room.name)."
     }
