@@ -531,12 +531,25 @@ struct NativeCompanionPairingContractTests {
         try await db.setNativeRoomMessagePin(
             roomId: room.id, threadId: room.threadId, pinnedMessageId: "replacement", expectedPinnedMessageId: "mine"
         )
-        #expect(try readRoom(await frames.next()).pinnedMessageId == "replacement")
+        let replacement = try readRoom(await frames.next())
+        #expect(replacement.pinnedMessageId == "replacement")
+        try await db.changeNativeRoomOrganization(replacement, change: .rename("Design Review"))
+        let renamed = try readRoom(await frames.next())
+        #expect(renamed.name == "Design Review")
+        #expect(renamed.pinnedMessageId == "replacement")
+        try await db.changeNativeRoomOrganization(renamed, change: .section("Launch"))
+        let moved = try readRoom(await frames.next())
+        #expect(moved.section == "Launch")
+        #expect(moved.name == "Design Review")
+        #expect(moved.pinnedMessageId == "replacement")
         #expect(await server.handleRequest(request(
             #"{"threadId":"room-thread","pinnedMessageId":null,"expectedPinnedMessageId":"mine"}"#
         )).statusCode == 409)
         try await client.setRoomMessagePin(id: room.id, threadId: room.threadId, pinnedMessageId: nil, expectedPinnedMessageId: "replacement")
-        #expect(try readRoom(await frames.next()).pinnedMessageId == nil)
+        let unpinned = try readRoom(await frames.next())
+        #expect(unpinned.pinnedMessageId == nil)
+        #expect(unpinned.name == "Design Review")
+        #expect(unpinned.section == "Launch")
         #expect(await server.revokeDevice(id: paired.device.id))
         #expect(await server.handleRequest(request(pin)).statusCode == 401)
         #expect(try await db.loadNativeRoom(id: room.id)?.pinnedMessageId == nil)

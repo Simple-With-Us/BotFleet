@@ -2916,8 +2916,10 @@ public actor NativeCompanionServer {
             broadcastNativeChatPayload(RuntimeEvent(
                 type: RuntimeEvent.nativeBotProfileChanged, threadId: profile.threadId, nativeBotProfile: profile
             ), kind: "runtime", key: "event")
-        case .roomMessagePin(var room):
-            guard let nativeChat else { return }
+        case .roomSettings(let update):
+            // A turn frame may already have projected a more recent edit.
+            guard let nativeChat, var room = try? await nativeChatRoom(update.id),
+                  room.threadId.utf8.elementsEqual(update.threadId.utf8) else { return }
             room.working = await nativeChat.activeDestinations().contains(.room(id: room.id, threadId: room.threadId))
             broadcastNativeChatPayload(room, kind: "group", key: "group")
         case .interaction(let frame):

@@ -265,7 +265,28 @@ private struct NativeRoomSettings: Codable {
     var defaultResponder: GroupResponder
     var bulletin: String
     var cwd: String?
+    var section: String? = nil
     var pinnedMessageId: String? = nil
+}
+
+public enum NativeRoomOrganizationChange: Sendable {
+    case rename(String)
+    case section(String?)
+}
+
+enum NativeRoomOrganizationError: LocalizedError, Equatable {
+    case unavailable, wrongThread, nameChanged, sectionChanged, invalidName, invalidSection
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "This Room is unavailable."
+        case .wrongThread: return "This Room switched conversations.\u{00A0} Open it again."
+        case .nameChanged: return "This Room’s name changed.\u{00A0} Open Rename Room again."
+        case .sectionChanged: return "This Room’s section changed.\u{00A0} Open Move To Section again."
+        case .invalidName: return "Enter a Room name between 1 and 100 characters."
+        case .invalidSection: return "Enter a section name between 1 and \(BotOrganize.sectionMaxLength) characters."
+        }
+    }
 }
 
 enum NativeRoomMessagePinError: Error, Equatable, LocalizedError {
@@ -291,7 +312,7 @@ public actor DatabaseService {
     private var db: OpaquePointer?
     private var visibleTranscriptIndex: OpaquePointer?
     private var profileObservers: [UUID: AsyncStream<NativeBotProfile>.Continuation] = [:]
-    private var roomPinObservers: [UUID: AsyncStream<Room>.Continuation] = [:]
+    private var roomSettingsObservers: [UUID: AsyncStream<Room>.Continuation] = [:]
     private let databasePath: String
 
     /// Opens the native store.
@@ -1147,7 +1168,7 @@ public actor DatabaseService {
                 rooms.append(Room(
                     id: id, threadId: threadId, name: settings.name, memberIds: settings.memberIds,
                     defaultResponder: settings.defaultResponder, bulletin: settings.bulletin, unread: false,
-                    createdAt: sqlite3_column_double(stmt, 3) * 1000, cwd: settings.cwd,
+                    createdAt: sqlite3_column_double(stmt, 3) * 1000, section: settings.section, cwd: settings.cwd,
                     supportsScopedMessagePins: true, pinnedMessageId: settings.pinnedMessageId
                 ))
             case SQLITE_DONE:
@@ -1159,16 +1180,110 @@ public actor DatabaseService {
     }
 
     public func nativeRoomMessagePinChanges() -> AsyncStream<Room> {
+        nativeRoomSettingsChanges()
+    }
+
+    /// Each snapshot includes the current name, section and message pin after commit.
+    public func nativeRoomSettingsChanges() -> AsyncStream<Room> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<Room>.makeStream(bufferingPolicy: .bufferingNewest(256))
-        roomPinObservers[id] = continuation
+        roomSettingsObservers[id] = continuation
         continuation.onTermination = { [weak self] _ in
-            Task { await self?.removeRoomPinObserver(id) }
+            Task { await self?.removeRoomSettingsObserver(id) }
         }
         return stream
     }
 
-    private func removeRoomPinObserver(_ id: UUID) { roomPinObservers.removeValue(forKey: id) }
+    private func removeRoomSettingsObserver(_ id: UUID) { roomSettingsObservers.removeValue(forKey: id) }
+
+    /// Apply a Mac window edit only if the displayed Room still owns its thread
+    /// and the edited field still has the displayed value.
+    func changeNativeRoomOrganization(_ room: Room, change: NativeRoomOrganizationChange) throws {
+        guard !room.isBotToBot, BotOrganize.isMessageId(room.id), BotOrganize.isMessageId(room.threadId) else {
+            throw NativeRoomOrganizationError.unavailable
+        }
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        let saved: Room
+        do {
+            guard let current = try loadNativeRoom(id: room.id), current.id.utf8.elementsEqual(room.id.utf8) else {
+                throw NativeRoomOrganizationError.unavailable
+            }
+            guard current.threadId.utf8.elementsEqual(room.threadId.utf8), try ownsNativeRoomThread(room.threadId) else {
+                throw NativeRoomOrganizationError.wrongThread
+            }
+            switch change {
+            case .rename(let raw):
+                let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.utf8.contains(0), !name.isEmpty, name.utf16.count <= 100 else {
+                    throw NativeRoomOrganizationError.invalidName
+                }
+                guard current.name.utf8.elementsEqual(room.name.utf8) else {
+                    throw NativeRoomOrganizationError.nameChanged
+                }
+                if !name.utf8.elementsEqual(current.name.utf8) {
+                    try writeNativeRoomSetting("$.name", value: name, roomId: room.id, threadId: room.threadId)
+                    try writeNativeRoomThreadTitle(name, threadId: room.threadId)
+                }
+            case .section(let raw):
+                let section = raw.flatMap(BotOrganize.sectionName(from:))
+                guard raw == nil || (raw?.utf8.contains(0) == false && section != nil) else {
+                    throw NativeRoomOrganizationError.invalidSection
+                }
+                let currentSection = current.section.map { Data($0.utf8) }
+                guard currentSection == room.section.map({ Data($0.utf8) }) else {
+                    throw NativeRoomOrganizationError.sectionChanged
+                }
+                if currentSection != section.map({ Data($0.utf8) }) {
+                    try writeNativeRoomSetting("$.section", value: section, roomId: room.id, threadId: room.threadId)
+                }
+            }
+            guard let updated = try loadNativeRoom(id: room.id) else {
+                throw NativeRoomOrganizationError.unavailable
+            }
+            try Task.checkCancellation()
+            try execute(sql: "COMMIT;")
+            saved = updated
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+        for continuation in roomSettingsObservers.values { continuation.yield(saved) }
+    }
+
+    private func ownsNativeRoomThread(_ threadId: String) throws -> Bool {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        SELECT 1 FROM threads WHERE id = ?1 AND bot_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM bots WHERE thread_id = ?1);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private func writeNativeRoomThreadTitle(_ title: String, threadId: String) throws {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "UPDATE threads SET title = ?2 WHERE id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (title as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else {
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
 
     func setNativeRoomMessagePin(
         roomId: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?,
@@ -1195,7 +1310,7 @@ public actor DatabaseService {
             else { throw NativeRoomMessagePinError.messageMissing }
             func commit() throws {
                 try Task.checkCancellation()
-                try writeNativeRoomMessagePin(roomId: roomId, threadId: threadId, pinnedMessageId: pinnedMessageId)
+                try writeNativeRoomSetting("$.pinnedMessageId", value: pinnedMessageId, roomId: roomId, threadId: threadId)
                 try execute(sql: "COMMIT;")
             }
             if let authorization { try authorization.perform(commit) } else { try commit() }
@@ -1205,7 +1320,7 @@ public actor DatabaseService {
             try? execute(sql: "ROLLBACK;")
             throw error
         }
-        for continuation in roomPinObservers.values { continuation.yield(saved) }
+        for continuation in roomSettingsObservers.values { continuation.yield(saved) }
     }
 
     /// Native rooms append to the last inserted row. Follow its parent chain
@@ -1240,12 +1355,12 @@ public actor DatabaseService {
         }
     }
 
-    private func writeNativeRoomMessagePin(roomId: String, threadId: String, pinnedMessageId: String?) throws {
+    private func writeNativeRoomSetting(_ path: String, value: String?, roomId: String, threadId: String) throws {
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let sql = """
-        UPDATE native_rooms SET settings_json = CASE WHEN ?3 IS NULL
-            THEN json_remove(settings_json, '$.pinnedMessageId')
-            ELSE json_set(settings_json, '$.pinnedMessageId', ?3) END
+        UPDATE native_rooms SET settings_json = CASE WHEN ?4 IS NULL
+            THEN json_remove(settings_json, ?3)
+            ELSE json_set(settings_json, ?3, ?4) END
         WHERE id = ?1 AND thread_id = ?2;
         """
         var stmt: OpaquePointer?
@@ -1255,10 +1370,11 @@ public actor DatabaseService {
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, (roomId as NSString).utf8String, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        if let pinnedMessageId {
-            sqlite3_bind_text(stmt, 3, (pinnedMessageId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (path as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let value {
+            sqlite3_bind_text(stmt, 4, (value as NSString).utf8String, -1, SQLITE_TRANSIENT)
         } else {
-            sqlite3_bind_null(stmt, 3)
+            sqlite3_bind_null(stmt, 4)
         }
         guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
