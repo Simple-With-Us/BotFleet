@@ -420,9 +420,34 @@ struct CodexAppServerRunnerQuestionTests {
         defer { fixture.finish() }
         _ = try await fixture.readThreadRequest(in: &stdin, experimental: true, resume: true)
         // The provider stays connected but never confirms the thread.
-        await expectUnconfirmedResume(events, engine: engine, backup: backup)
+        await expectUnconfirmedResume(events, engine: engine, backup: backup, code: "stall_timeout")
         let unexpectedRequest = await stdin.next()
         #expect(unexpectedRequest == nil)
+    }
+
+    @Test func plainResumeStopKeepsItsCancellationReason() async throws {
+        let fixture = CodexPresetFixture()
+        let runner = CodexAppServerRunner(launcher: fixture)
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let input = CodexPresetFixture.input
+        let stream = try await runner.sendTurn(input: TurnInput(
+            threadId: input.threadId, botId: input.botId, prompt: input.prompt,
+            resumeSessionId: CodexPresetFixture.providerThread
+        ))
+        defer { fixture.finish() }
+        _ = try await fixture.readThreadRequest(in: &stdin, experimental: false, resume: true)
+        await runner.cancelTurn(threadId: input.threadId)
+        var received: [TurnEvent] = []
+        for await event in stream { received.append(event) }
+        #expect(received == [.error(code: "cancelled", message: "Codex turn was cancelled")])
+    }
+
+    @Test func resumeTransportErrorsRemainTransientWithoutAuthorizingFailover() {
+        let verdict = TurnRetryClassifier.classify(
+            code: "connection_reset", message: "Connection lost", sawVisibleOutput: false, awaitingResume: true
+        )
+        #expect(verdict.isTransient)
+        #expect(!verdict.isFailoverEligible)
     }
 
     @Test func aCompletionFromBeforeTheResumedTurnCannotFinishIt() async throws {
@@ -479,13 +504,26 @@ struct CodexAppServerRunnerQuestionTests {
         }
         defer { timeout.cancel() }
         try fixture.respondBeforeEOF(to: request, reply: reply)
+        if reply == .prematureApproval {
+            let rejection = try await fixture.read(from: &stdin)
+            #expect(rejection["id"] as? Int == 43)
+            #expect(errorCode(rejection) == -32602)
+            #expect(rejection["result"] == nil)
+        }
         let unexpectedRequest = await stdin.next()
         #expect(unexpectedRequest == nil)
-        await expectUnconfirmedResume(events, engine: engine, backup: backup)
+        let code = switch reply {
+        case .refusal: "resume_failed"
+        case .errorNotification: "codex_error"
+        case .noReply: "eof_before_result"
+        default: "codex_resume_unconfirmed"
+        }
+        await expectUnconfirmedResume(events, engine: engine, backup: backup, code: code)
     }
 
     private func expectUnconfirmedResume(
-        _ events: AsyncStream<TurnEvent>, engine: EngineCoordinatorActor, backup: PresetBackupFixture
+        _ events: AsyncStream<TurnEvent>, engine: EngineCoordinatorActor, backup: PresetBackupFixture,
+        code: String = "codex_resume_unconfirmed"
     ) async {
         var errorCodes: [String] = []
         for await event in events {
@@ -495,7 +533,7 @@ struct CodexAppServerRunnerQuestionTests {
             default: break
             }
         }
-        #expect(errorCodes == ["codex_resume_unconfirmed"])
+        #expect(errorCodes == [code])
         #expect(await backup.sends == 0)
         #expect(await engine.activeTurnCount() == 0)
     }
