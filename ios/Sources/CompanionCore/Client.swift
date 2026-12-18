@@ -2099,6 +2099,36 @@ public struct CompanionClient: Sendable {
         }
     }
 
+    /// Check the exact question from the paired host before a manual retry.
+    public func stillHasPendingQuestion(_ target: PendingQuestionAnswer) async throws -> Bool {
+        guard connection.id.utf8.elementsEqual(target.pairingID) else { return false }
+        let threadID = String(decoding: target.threadID, as: UTF8.self)
+        let messageID = String(decoding: target.messageID, as: UTF8.self)
+        var request = try makeRequest("GET", "/api/threads/\(threadID)/messages", query: [
+            URLQueryItem(name: "around", value: messageID),
+            URLQueryItem(name: "limit", value: "1"),
+        ])
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await perform(request, followsRedirects: false)
+        if (response as? HTTPURLResponse)?.statusCode == 404 { return false }
+        try Self.check(response, data)
+        return target.isPending(in: try JSONDecoder().decode(ThreadPage.self, from: data).messages)
+    }
+
+    /// Only a fresh, explicit receipt confirms a typed or preset question answer.
+    public func answerPendingQuestion(_ target: PendingQuestionAnswer, choice: String) async throws -> Bool {
+        guard connection.id.utf8.elementsEqual(target.pairingID) else { return false }
+        let threadID = String(decoding: target.threadID, as: UTF8.self)
+        let requestID = String(decoding: target.requestID, as: UTF8.self)
+        let request = try makeRequest("POST", "/api/threads/\(threadID)/respond", body: [
+            "requestId": requestID, "behavior": "answer", "message": choice,
+        ])
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard let receipt = try? JSONDecoder().decode(LiveActivityApprovalReceipt.self, from: data) else { return false }
+        return LiveActivityApprovalAnswer.answer(choice).confirmed(by: receipt)
+    }
+
     /// A background answer needs a positive receipt before its card disappears.
     public func respondToLiveActivity(_ target: LiveActivityApprovalTarget, answer: LiveActivityApprovalAnswer) async throws -> Bool {
         var body: [String: Any] = ["requestId": target.requestID, "behavior": answer.behavior]
