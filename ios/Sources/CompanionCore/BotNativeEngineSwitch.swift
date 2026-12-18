@@ -140,9 +140,9 @@ public actor BotNativeEngineSwitchActor {
 
     /// Hold admission across the archive check and SQLite update.  A restore
     /// is safe during an existing turn and still serializes with a bot delete.
-    func updateDesktopThreadArchive(
-        botId: String, archiving: Bool, update: @Sendable (BotRuntimeOwner) async throws -> BotTask
-    ) async throws -> BotTask {
+    func updateDesktopThreadArchive<Result: Sendable>(
+        botId: String, archiving: Bool, update: @Sendable (BotRuntimeOwner) async throws -> Result
+    ) async throws -> Result {
         guard !transitioningBots.contains(botId) else { throw NativeDesktopThreadArchiveError.changed }
         if archiving && activeTurnsByBot[botId]?.isEmpty == false {
             throw NativeDesktopThreadArchiveError.working

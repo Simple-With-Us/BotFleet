@@ -57,6 +57,39 @@ private func encodedObject<T: Encodable>(_ value: T) throws -> [String: Any] {
 // MARK: - Pure rules
 
 final class BotOrganizeTests: XCTestCase {
+    func testVisibleSelectionSkipsArchivedBotsWithoutStealingFocusOnRestore() throws {
+        let hidden = try makeBot(id: "first", hidden: true)
+        let active = try makeBot(id: "active")
+        let other = try makeBot(id: "é")
+        XCTAssertNil(BotOrganize.visibleSelection(nil, among: [hidden]))
+        XCTAssertEqual(BotOrganize.visibleSelection(hidden.id, among: [hidden, active]), active)
+        XCTAssertEqual(BotOrganize.visibleSelection("e\u{301}", among: [active, other]), active)
+        let restored = try makeBot(id: hidden.id)
+        XCTAssertEqual(BotOrganize.visibleSelection(active.id, among: [restored, active]), active)
+    }
+
+    func testOrganizationProfileRoundTripAndLegacyProfilePreserveOtherState() throws {
+        var current = try makeBot(id: "bot", section: "Original")
+        current.pinnedMessageId = "message"
+        current.busy = true
+        var edited = try makeBot(id: "bot", hidden: true)
+        edited.unread = true
+        edited.pinned = true
+        let wire = try JSONEncoder().encode(NativeBotProfile(bot: edited, includesOrganization: true))
+        let event = try JSONDecoder().decode(NativeBotProfile.self, from: wire)
+        let applied = event.applying(to: current)
+        XCTAssertNil(applied.section)
+        XCTAssertTrue(applied.unread)
+        XCTAssertEqual(applied.hidden, true)
+        XCTAssertEqual(applied.pinned, true)
+        XCTAssertEqual(applied.pinnedMessageId, "message")
+        XCTAssertEqual(applied.busy, true)
+        let legacy = try JSONEncoder().encode(NativeBotProfile(bot: current))
+        XCTAssertEqual(try JSONDecoder().decode(NativeBotProfile.self, from: legacy).applying(to: applied), applied)
+        current.threadId = "replacement"
+        XCTAssertEqual(event.applying(to: current), current)
+    }
+
     func testArchiveIsBlockedForTheChiefOfStaff() throws {
         let chief = try makeBot(id: "a", chief: true)
         let other = try makeBot(id: "b")
