@@ -50,6 +50,61 @@ final class NativeBotMemoryFilesTests: XCTestCase {
         }
     }
 
+    func testRefreshAcceptsAnotherBotsFirstSaveAndPinsTheSharedParent() throws {
+        try withFixture(createWorkspace: false) { root, workspace in
+            let parent = workspace.deletingLastPathComponent()
+            try FileManager.default.removeItem(at: parent)
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let original = try files.read()
+            let other = NativeBotMemoryFiles(dataDirectory: root, botID: "other", threadID: "other-thread")
+            _ = try other.save(original: other.read(), text: "Other note")
+            let refreshed = try original.refreshingTopics(from: files.read())
+            XCTAssertFalse(refreshed.exists)
+            XCTAssertTrue(refreshed.topics.isEmpty)
+            XCTAssertThrowsError(try refreshed.refreshingTopics(from: original))
+            try FileManager.default.moveItem(at: parent, to: root.appendingPathComponent("prior"))
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try refreshed.refreshingTopics(from: files.read()))
+            XCTAssertThrowsError(try files.save(original: refreshed, text: "Replaced parent"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.path))
+        }
+    }
+
+    func testRefreshAfterParentCreationSupportsFirstSaveButCannotAdoptAnotherWriter() throws {
+        try withFixture(createWorkspace: false) { root, workspace in
+            let parent = workspace.deletingLastPathComponent()
+            try FileManager.default.removeItem(at: parent)
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let empty = try files.read()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+            let refreshed = try empty.refreshingTopics(from: files.read())
+            let saved = try files.save(original: refreshed, text: "First note")
+            XCTAssertEqual(try files.read().text, "First note")
+            XCTAssertThrowsError(try empty.refreshingTopics(from: saved))
+        }
+    }
+
+    func testRemovedWorkspaceReportsAConflictForTopicAndSave() throws {
+        for removeParent in [false, true] {
+            try withFixture { root, workspace in
+                let memory = workspace.appendingPathComponent("memory")
+                try FileManager.default.createDirectory(at: memory, withIntermediateDirectories: false)
+                try Data("topic".utf8).write(to: memory.appendingPathComponent("topic.md"))
+                let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+                let snapshot = try files.read()
+                let topic = try XCTUnwrap(snapshot.topics.first)
+                try FileManager.default.removeItem(at: removeParent ? workspace.deletingLastPathComponent() : workspace)
+                XCTAssertThrowsError(try files.readTopic(snapshot: snapshot, topic: topic)) {
+                    guard case NativeBotMemoryError.changed = $0 else { return XCTFail("Expected a topic conflict") }
+                }
+                XCTAssertThrowsError(try files.save(original: snapshot, text: "Stale edit")) {
+                    guard case NativeBotMemoryError.changed = $0 else { return XCTFail("Expected a save conflict") }
+                }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.path))
+            }
+        }
+    }
+
     func testFailedFirstSaveCanRetryWithTheSameSnapshot() throws {
         try withFixture(createWorkspace: false) { root, workspace in
             let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)

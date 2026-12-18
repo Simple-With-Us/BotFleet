@@ -62,10 +62,18 @@ public struct NativeBotMemorySnapshot: Sendable {
 
     /// Refresh topic metadata without rebasing an unsaved MEMORY.md draft.
     public func refreshingTopics(from updated: Self) throws -> Self {
-        guard workspace == updated.workspace, botID.utf8.elementsEqual(updated.botID.utf8),
+        guard botID.utf8.elementsEqual(updated.botID.utf8),
               threadID.utf8.elementsEqual(updated.threadID.utf8) else { throw NativeBotMemoryError.changed }
+        if workspace != updated.workspace {
+            // Another bot may have created the common parent while this bot
+            // still has no workspace.  Pin that parent for subsequent saves.
+            guard case .absent(let prior) = workspace, case .absent(let next) = updated.workspace,
+                  prior.root == next.root, prior.parent == nil, next.parent != nil else {
+                throw NativeBotMemoryError.changed
+            }
+        }
         return Self(text: text, topics: updated.topics, botID: botID, threadID: threadID,
-                    workspace: workspace, version: version)
+                    workspace: updated.workspace, version: version)
     }
 }
 
@@ -83,7 +91,7 @@ struct NativeBotMemoryFiles {
 
     func read() throws -> NativeBotMemorySnapshot {
         do {
-            return try withWorkspace { directory, identity in
+            return try inspectWorkspace { directory, identity in
                 try snapshot(directory, identity)
             }
         } catch let missing as MissingMemoryWorkspace {
@@ -225,6 +233,18 @@ struct NativeBotMemoryFiles {
     }
 
     private func withWorkspace<T>(
+        creating missing: MissingMemoryWorkspace? = nil, _ action: (Int32, MemoryNode) throws -> T
+    ) throws -> T {
+        // Only a fresh read can represent absence as an empty editor.  An
+        // operation on an existing snapshot must report a stale workspace.
+        do {
+            return try inspectWorkspace(creating: missing, action)
+        } catch is MissingMemoryWorkspace {
+            throw Failure.changed
+        }
+    }
+
+    private func inspectWorkspace<T>(
         creating missing: MissingMemoryWorkspace? = nil, _ action: (Int32, MemoryNode) throws -> T
     ) throws -> T {
         guard dataDirectory.isFileURL, dataDirectory.path.hasPrefix("/"), dataDirectory.path != "/",
