@@ -118,7 +118,10 @@ import {
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
 import { messageAttachmentRequest, serveMessageAttachment } from "./message-attachments.ts";
-import { activeBranchBody, conversationEditBody, runScopedConversationAction } from "./scoped-conversation-actions.ts";
+import {
+  activeBranchBody, branchReplyContext, conversationEditBody, conversationReplyTarget, quoteStillCurrent, replayPath, runScopedConversationAction,
+  scopedConversationHasPendingSends,
+} from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
@@ -1441,6 +1444,14 @@ const PLUGIN_PATH_PARAMS = z.tuple([PLUGIN_SLUG]);
 const PLUGIN_ITEM_PATH_PARAMS = z.tuple([PLUGIN_SLUG, PLUGIN_SLUG]);
 
 const CLIENT_NONCE_SCHEMA = z.uuid().length(36).optional();
+const REPLY_MESSAGE_ID = z.string().max(200).regex(/^[\w-]+$/);
+const SCOPED_REPLY_BODY = z.object({
+  text: z.string().trim().min(1).max(65_536),
+  threadId: REPLY_MESSAGE_ID,
+  replyToId: REPLY_MESSAGE_ID,
+  expectedReplyLeafId: REPLY_MESSAGE_ID,
+  idempotencyKey: z.uuid(),
+}).strict();
 const CLIENT_NONCE_ERROR = "clientNonce must be a UUID";
 // Request schema for the explicit per-context send route.  Bodies are
 // untrusted input; the handler only ever sees parsed values.
@@ -3539,6 +3550,7 @@ const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
     // Older hosts could accept a retained-thread send while dropping its comments.
     supportsFileComments: true,
     supportsScopedConversationActions: !placementRollbackReadOnly,
+    supportsScopedReplies: !placementRollbackReadOnly,
     avatarUrl: rest.avatarUrl ?? null,
     voices: rest.voices ?? null,
     // Which cloud computer this bot really uses, after the workspace default
@@ -4070,6 +4082,11 @@ function requestBehavior(value: unknown): "allow" | "deny" | "answer" | null {
 /** One HTTP reply, held so an idempotent retry can answer with the first. */
 type RouteReply = { status: number; body: Record<string, unknown> };
 
+function conversationWorkInProgress(bot: BotRecord): boolean {
+  return providerReloadInProgress || checkpointRestoreLeases.has(bot.id)
+    || !!bot.busy || !!activeTurnOwners.current(bot.threadId);
+}
+
 const scopedConversationActions: Parameters<typeof runScopedConversationAction>[0] = {
   store,
   hold(bot, switchOnly) {
@@ -4077,7 +4094,7 @@ const scopedConversationActions: Parameters<typeof runScopedConversationAction>[
     if (runtimeQuiescing || runtimeFencing || updateDrain.active) {
       return { status: 503, body: { error: "BotFleet is quiescing for an update." } };
     }
-    if (providerReloadInProgress || checkpointRestoreLeases.has(bot.id) || bot.busy || activeTurnOwners.current(bot.threadId)) {
+    if (conversationWorkInProgress(bot)) {
       return { status: 409, body: { error: "Wait for the current work to finish before changing conversation versions." } };
     }
     if (!switchOnly && botIsOff(bot)) return { status: 409, body: { error: BOT_OFF_REFUSAL, code: BOT_OFF_CODE } };
@@ -7921,17 +7938,14 @@ async function startTurn(
   // transcript for API-backed drivers: settled text turns on the ACTIVE
   // branch only — abandoned forks never reach the model
   const skipTranscript = new Set<string>([userMessage.id, ...(opts?.excludeMessageIds ?? [])]);
-  const activeMessages = store.activePath(threadId);
-  // A flat reply may deliberately point across a fork in the same thread.
-  // Resolve its quote from full storage, while the replay itself remains
-  // strictly limited to the selected branch below.
-  const messagesById = new Map(store.messagesFor(threadId).map((message) => [message.id, message]));
+  const activeMessages = replayPath(store.messagesFor(threadId), store.activeLeaf(threadId));
+  const quoteFor = branchReplyContext(activeMessages);
   let transcript = activeMessages
     .filter((m) => m.kind === "text" && m.text && !m.command && !skipTranscript.has(m.id))
     .slice(-40)
     .map((m) => ({
       role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
-      text: transcriptText(m, messagesById, cfg.profile?.name?.trim() || "User"),
+      text: transcriptText(m, quoteFor(m), cfg.profile?.name?.trim() || "User"),
     }));
   if (opts?.ephemeralDispatch) {
     store.setResumeCursor(bot.id, selection.instanceId, undefined, threadId);
@@ -9700,12 +9714,12 @@ const GROUP_CONTEXT_MESSAGES = 30;
 const MAX_GROUP_HOPS = 1;
 
 function serializeRoomContext(threadId: string, userName: string, preserveNewest = true): string {
-  const messages = store.messagesFor(threadId);
-  const messagesById = new Map(messages.map((message) => [message.id, message]));
+  const messages = replayPath(store.messagesFor(threadId), store.activeLeaf(threadId));
+  const quoteFor = branchReplyContext(messages);
   const lines = messages
     .filter((m) => m.kind === "text" && m.text)
     .slice(-GROUP_CONTEXT_MESSAGES)
-    .map((m) => `${m.role === "user" ? userName : m.role === "system" ? "Scheduled Run" : (m.from?.name ?? "Bot")}: ${transcriptText(m, messagesById, userName)}`);
+    .map((m) => `${m.role === "user" ? userName : m.role === "system" ? "Scheduled Run" : (m.from?.name ?? "Bot")}: ${transcriptText(m, quoteFor(m), userName)}`);
   return boundRoomContextLines(lines, preserveNewest);
 }
 
@@ -11506,11 +11520,11 @@ function roomSetupPending(group: GroupRecord): boolean {
   );
 }
 
-function resolveReplyTarget(threadId: string, value: unknown): Message | undefined {
+function resolveReplyTarget(threadId: string, value: unknown, beforeMessageId?: string): Message | undefined {
   if (value === undefined || value === null || value === "") return undefined;
   if (typeof value !== "string") throw Object.assign(new Error("replyToId must be a message id"), { status: 400 });
-  const target = store.messagesFor(threadId).find((message) => message.id === value);
-  if (!target || target.kind !== "text" || !target.text?.trim()) {
+  const target = conversationReplyTarget(store.messagesFor(threadId), store.activeLeaf(threadId), value, beforeMessageId);
+  if (!target) {
     throw Object.assign(new Error("the message being replied to is no longer available"), { status: 404 });
   }
   return target;
@@ -16349,8 +16363,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
 
-      const replyTo = resolveReplyTarget(group.threadId, body.replyToId);
       const reply = await replyOnce(scopedIdempotencyKey, async () => {
+        const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
         startGroupTurn(group.id, text, {
           replyTo,
           recording,
@@ -17667,6 +17681,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return json(res, 400, { error: "body must be a JSON object" });
       }
+      const scopedReply = body.expectedReplyLeafId === undefined ? undefined : SCOPED_REPLY_BODY.safeParse(body);
+      if (scopedReply && !scopedReply.success) return json(res, 400, { error: "Invalid reply selection." });
       const rawText = String(body.text ?? "").trim();
       if (!rawText) return json(res, 400, { error: "text required" });
       const bot = store.bot(m[1]);
@@ -17691,6 +17707,21 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         const replay = await replayMessageReply(scopedIdempotencyKey);
         if (replay) return json(res, replay.status, replay.body);
         return json(res, 409, { error: "the bot switched tasks before it could receive the message" });
+      }
+
+      // An accepted reply can outlive the in-memory receipt cache. Match
+      // the original selection and input before acknowledging a retry.
+      if (scopedReply?.success) {
+        const choice = scopedReply.data;
+        const prior = store.messagesFor(expectedThreadId).filter((row) => row.clientNonce === choice.idempotencyKey);
+        if (prior.length) {
+          const row = prior[0];
+          if (prior.length !== 1 || row.role !== "user" || row.kind !== "text" || row.queued || row.queueId === row.id
+            || row.replyToId !== choice.replyToId || row.parentId !== choice.expectedReplyLeafId || row.text !== choice.text) {
+            return json(res, 409, { error: "This reply identifier is already in use." });
+          }
+          return json(res, 202, { ok: true, replayed: true });
+        }
       }
 
       // Audit log the incoming message source
@@ -17756,7 +17787,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
 
       // Server-side loop breaker: drop duplicate echoes of the bot's own recent output
       const recentBotMessages = store.messagesFor(bot.threadId).slice(-5).filter((msg) => msg.role === "bot" && msg.text && !msg.command);
-      const isSelfEcho = recentBotMessages.some((msg) => {
+      const isSelfEcho = (!scopedReply || fromImessage || fromLinq) && recentBotMessages.some((msg) => {
         const botText = outboundImessageText(msg.text ?? "") ?? msg.text?.trim() ?? "";
         return botText === rawText || (rawText.length > 50 && botText.includes(rawText));
       });
@@ -17767,12 +17798,6 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
 
-      const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
-      // The comments ride with the message: the quotes as data, the notes as
-      // the person's own words.  A message with none reads exactly as it
-      // always did.
-      const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
-      const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
       // Text that arrived over iMessage or Linq came from somewhere the
       // harness did not choose: a stranger's phone, not the owner's
       // keyboard.  Running it as an ATTENDED turn let Auto mode and
@@ -17781,8 +17806,25 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // message dispatches unattended and the approval layer still asks.
       // An owner-typed message is untouched: it stays attended.
       const relaySourced = fromImessage || fromLinq;
-      const clientNonce = relaySourced ? undefined : nonce.data;
+      const clientNonce = relaySourced ? undefined : (scopedReply?.data?.idempotencyKey ?? nonce.data);
+      // A retry can carry the same UUID after the bot settles. Return before
+      // replyOnce caches a refusal. Its delivery closure starts synchronously,
+      // with no suspension between this check and the guarded leaf read.
+      if (scopedReply?.success && (
+        conversationWorkInProgress(bot) || updateDrain.active || runtimeFencing
+        || scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())
+      )) {
+        return json(res, 429, { error: "Wait for the conversation to settle, then retry your reply." });
+      }
       const deliver = async (): Promise<RouteReply> => {
+        // Resolving inside replyOnce preserves the receipt of a send that
+        // already succeeded before the user switched conversation versions.
+        if (scopedReply?.success && store.activeLeaf(expectedThreadId) !== scopedReply.data.expectedReplyLeafId) {
+          return { status: 409, body: { error: "The conversation changed.\u00A0 Select the message again." } };
+        }
+        const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
+        const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
+        const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
         // A recorded turn waits for idle because steering and queueing
         // cannot retain its audio attachment.
         if (recording && bot.busy) return { status: 409, body: { error: "wait for the current turn before sending a recording" } };
@@ -17812,7 +17854,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             const steered = await instance.adapter
               .steer(expectedThreadId, turnPrompt)
               .catch(() => false);
-            const ownsThread = queuedThreadStillOwned({ botId: bot.id, threadId: expectedThreadId });
+            // A declined steer can return after the turn settled and the user
+            // switched branches. Never queue its pre-expanded quote on a new path.
+            const ownsThread = queuedThreadStillOwned({ botId: bot.id, threadId: expectedThreadId })
+              && (!replyTo || quoteStillCurrent(store.messagesFor(expectedThreadId), store.activeLeaf(expectedThreadId), replyTo));
             if (steered) {
               // The provider accepted the steer even if the conversation was removed during the write.
               if (ownsThread) {
@@ -17983,15 +18028,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         console.warn(`[inbound-message] DROPPING duplicate self-echo for bot ${bot.name} (${bot.id})`);
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
-      const replyTo = resolveReplyTarget(targetThreadId, body.replyToId);
-      // The comments ride with the message: the quotes as data, the notes as
-      // the person's own words.  A message with none reads exactly as it
-      // always did.
-      const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
-      const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
       const relaySourced = fromImessage || fromLinq;
       const clientNonce = relaySourced ? undefined : nonce.data;
       const deliver = async (): Promise<RouteReply> => {
+        // Resolving inside replyOnce preserves the receipt of a send that
+        // already succeeded before the user switched conversation versions.
+        const replyTo = resolveReplyTarget(targetThreadId, body.replyToId);
+        const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
+        const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
         if (recording && bot.busy) return { status: 409, body: { error: "wait for the current turn before sending a recording" } };
         const holdForUpdate = !bot.busy && !recording && updateDrain.active;
         if (bot.busy || holdForUpdate) {
@@ -18098,10 +18142,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           error: `provider instance "${bot.modelSelection.instanceId}" is unavailable — pick another model in settings`,
         });
       }
+      if (scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())) {
+        return json(res, 409, { error: "Wait for queued messages before editing." });
+      }
+      // A stale quote must fail before branchMessage advances the saved leaf.
+      const replyTo = resolveReplyTarget(bot.threadId, source.replyToId, source.id);
       const message = store.branchMessage(bot.threadId, messageId, text);
       if (!message) return json(res, 404, { error: "no such message" });
       store.patchBot(bot.id, { rewound: true });
-      const replyTo = message.replyToId ? resolveReplyTarget(bot.threadId, message.replyToId) : undefined;
       await startTurn(bot.id, text, {
         userMessage: message,
         replyTo,
@@ -18124,6 +18172,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
       if (bot.busy) return json(res, 409, { error: "the bot is working — stop it before switching versions" });
+      if (scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())) {
+        return json(res, 409, { error: "Wait for queued messages before switching versions." });
+      }
       const leaf = store.setActiveLeaf(bot.threadId, body.messageId);
       if (!leaf) return json(res, 404, { error: "no such message" });
       // provider sessions still hold the other branch — next turn replays

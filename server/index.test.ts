@@ -4803,6 +4803,148 @@ describe("harness HTTP API", () => {
     expect(missing.status).toBe(404);
   });
 
+  it("accepts an intentional scoped reply that repeats a recent bot message", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const path = `/api/bots/${bot.id}`;
+    try {
+      const greeting = bot.messages.find((row: { role: string; text?: string }) => row.role === "bot" && row.text);
+      expect(greeting).toBeDefined();
+      expect((await api("PATCH", path, { modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } })).status).toBe(200);
+      const scoped = {
+        text: greeting.text, threadId: bot.threadId, replyToId: greeting.id,
+        expectedReplyLeafId: bot.activeLeafId, idempotencyKey: crypto.randomUUID(),
+      };
+      expect((await api("POST", `${path}/messages`, scoped)).status).toBe(202);
+      const snapshot = await api("GET", `/api/threads/${bot.threadId}/messages?limit=20`);
+      expect(snapshot.body.messages).toContainEqual(expect.objectContaining({
+        role: "user", text: greeting.text.trim(), replyToId: greeting.id, clientNonce: scoped.idempotencyKey,
+      }));
+    } finally {
+      await api("POST", `${path}/interrupt`, {});
+      await api("DELETE", path);
+    }
+  }, winSettleMs(20_000));
+
+  it("accepts only active branch reply targets on current and retained bot tasks", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const path = `/api/bots/${bot.id}`;
+    const messages = `${path}/messages`;
+    const transcript = async () =>
+      (await api("GET", `/api/threads/${bot.threadId}/messages?limit=200`)).body.messages as Array<{
+        id: string;
+        text?: string;
+        replyToId?: string;
+      }>;
+    const getBot = async () => (await api("GET", "/api/bots?messages=0")).body.bots.find(
+      (candidate: { id: string }) => candidate.id === bot.id,
+    );
+    const stopTurn = async () => {
+      expect((await api("POST", `${path}/interrupt`, {})).status).toBe(200);
+      await expect.poll(async () => (await getBot()).busy, { timeout: winSettleMs(5_000) }).toBe(false);
+    };
+    const acceptedMessage = async (text: string) => {
+      const row = (await transcript()).find((message) => message.text === text);
+      expect(row).toBeDefined();
+      return row!;
+    };
+    try {
+      expect((await api("PATCH", path, { modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } })).status).toBe(200);
+      const ancestorText = "Shared beginning of the conversation";
+      expect((await api("POST", messages, { text: ancestorText })).status).toBe(202);
+      await stopTurn();
+      const ancestor = await acceptedMessage(ancestorText);
+
+      const originalText = "First version of the question";
+      expect((await api("POST", messages, { text: originalText })).status).toBe(202);
+      await stopTurn();
+      const original = await acceptedMessage(originalText);
+
+      const reply = {
+        text: "Follow-up to the first version",
+        replyToId: original.id,
+        threadId: bot.threadId,
+        idempotencyKey: "first-version-reply",
+      };
+      const receipt = await api("POST", messages, reply);
+      expect(receipt.status).toBe(202);
+      await stopTurn();
+      const posted = await acceptedMessage(reply.text);
+      expect(posted.replyToId).toBe(original.id);
+
+      const replacementText = "Second version of the question";
+      expect((await api("POST", `${messages}/${original.id}/edit`, { text: replacementText })).status).toBe(202);
+      const running = await getBot();
+      expect(running.busy).toBe(true);
+      const activeReply = {
+        text: "Reply to the shared beginning", replyToId: ancestor.id,
+        threadId: bot.threadId, expectedReplyLeafId: running.activeLeafId, idempotencyKey: crypto.randomUUID(),
+      };
+      // A refused attempt must not consume this key or queue a second turn.
+      expect((await api("POST", messages, activeReply)).status).toBe(429);
+      await stopTurn();
+      const before = await transcript();
+      expect(before.filter((row) => row.text === activeReply.text)).toHaveLength(0);
+      expect(before).toContainEqual(posted);
+      const activeLeafId = (await getBot()).activeLeafId;
+      expect(activeLeafId).toBe((await acceptedMessage(replacementText)).id);
+
+      rmSync(fakeClaudeDump, { force: true });
+      const staleReply = { ...reply, text: "Reply composed on the first version", idempotencyKey: "stale-version-reply" };
+      expect((await api("POST", messages, staleReply)).status).toBe(404);
+      expect((await api("POST", `${messages}/${posted.id}/edit`, {
+        text: "Edit from the other branch",
+      })).status).toBe(404);
+      expect(await api("POST", messages, reply)).toEqual({
+        status: receipt.status,
+        body: { ...receipt.body, replayed: true },
+      });
+      expect(await transcript()).toEqual(before);
+      expect(await getBot()).toMatchObject({ activeLeafId, busy: false });
+      expect(existsSync(fakeClaudeDump)).toBe(false);
+
+      expect(bot.supportsScopedReplies).toBe(true);
+      expect(activeLeafId).toBe(activeReply.expectedReplyLeafId);
+      for (const invalid of [
+        { replyToId: null }, { expectedReplyLeafId: "" }, { busyDelivery: "steer" },
+        { idempotencyKey: undefined }, { threadId: undefined }, { clientNonce: activeReply.idempotencyKey },
+      ]) {
+        expect((await api("POST", messages, { ...activeReply, ...invalid })).status).toBe(400);
+      }
+      expect((await api("POST", messages, {
+        ...activeReply, expectedReplyLeafId: posted.id, idempotencyKey: crypto.randomUUID(),
+      })).status).toBe(409);
+      expect(await transcript()).toEqual(before);
+      expect((await api("POST", messages, activeReply)).status).toBe(202);
+      await expect.poll(() => existsSync(fakeClaudeDump), { timeout: winSettleMs(5_000) }).toBe(true);
+      await stopTurn();
+      expect(await acceptedMessage(activeReply.text)).toMatchObject({ replyToId: ancestor.id });
+      const confirmed = await transcript();
+      expect(confirmed.filter((row) => row.text === activeReply.text)).toHaveLength(1);
+      expect((await api("POST", messages, activeReply)).body).toMatchObject({ ok: true, replayed: true });
+      expect((await api("POST", messages, { ...activeReply, text: "Changed after receipt" })).status).toBe(409);
+      expect((await api("POST", messages, { ...activeReply, expectedReplyLeafId: posted.id })).status).toBe(409);
+      expect(await transcript()).toEqual(confirmed);
+
+      const task = await api("POST", `${path}/tasks`, { title: "Keep the branched task in history" });
+      expect(task.status).toBe(201);
+      expect((await getBot()).threadId).not.toBe(bot.threadId);
+      const retained = `${path}/threads/${bot.threadId}/messages`;
+      const beforeRetained = await transcript();
+      rmSync(fakeClaudeDump, { force: true });
+      expect((await api("POST", retained, staleReply)).status).toBe(404);
+      expect(await api("POST", retained, reply)).toEqual({
+        status: receipt.status,
+        body: { ...receipt.body, replayed: true },
+      });
+      expect(await transcript()).toEqual(beforeRetained);
+      expect((await getBot()).busy).toBe(false);
+      expect(existsSync(fakeClaudeDump)).toBe(false);
+    } finally {
+      await api("POST", `${path}/interrupt`, {});
+      await api("DELETE", path);
+    }
+  }, winSettleMs(30_000));
+
   it("hosts exact scoped edit with one durable acceptance and refuses a superseded leaf", async () => {
     const created = await api("POST", "/api/bots");
     const bot = created.body.bot;
