@@ -3,7 +3,9 @@ import SwiftUI
 /// A separate draft keeps attachments, voice input and existing text in the
 /// main composer intact. No automatic retry after an uncertain delivery.
 public struct HostedReplySheet: View {
-    private let target: HostedMessageReply
+    private let preview: String
+    private let retryWindow: Duration?
+    private let cancelOnDisappear: Bool
     private let send: @MainActor (String, String) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
@@ -12,16 +14,26 @@ public struct HostedReplySheet: View {
     @State private var warning: String?
     @State private var attempt: Attempt?
     @State private var needsSelection = false
+    @State private var sendTask: Task<Void, Never>?
 
     private struct Attempt {
         let id = UUID().uuidString
         let text: String
-        // Leave a margin inside the host's ten-minute receipt window.
-        let expires = ContinuousClock.now.advanced(by: .seconds(480))
+        let expires: ContinuousClock.Instant?
     }
 
     public init(target: HostedMessageReply, send: @escaping @MainActor (String, String) async throws -> Void) {
-        self.target = target
+        preview = target.preview
+        // Leave a margin inside the host's ten-minute receipt window.
+        retryWindow = .seconds(480)
+        cancelOnDisappear = false
+        self.send = send
+    }
+
+    public init(preview: String, send: @escaping @MainActor (String, String) async throws -> Void) {
+        self.preview = preview
+        retryWindow = nil
+        cancelOnDisappear = true
         self.send = send
     }
 
@@ -31,7 +43,7 @@ public struct HostedReplySheet: View {
                 Label("Replying To", systemImage: "arrowshape.turn.up.left")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text(verbatim: target.preview)
+                Text(verbatim: preview)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -74,6 +86,7 @@ public struct HostedReplySheet: View {
         }
         .interactiveDismissDisabled(sending || !draft.isEmpty)
         .onAppear { focused = true }
+        .onDisappear { sendTask?.cancel() }
         #if os(macOS)
         .frame(minWidth: 420, idealWidth: 500, minHeight: 330, idealHeight: 400)
         #endif
@@ -81,8 +94,8 @@ public struct HostedReplySheet: View {
 
     private func submit() {
         guard !sending, !needsSelection, let text = ScopedConversationActions.editedText(draft) else { return }
-        let current = attempt ?? Attempt(text: text)
-        guard ContinuousClock.now < current.expires else {
+        let current = attempt ?? Attempt(text: text, expires: retryWindow.map { ContinuousClock.now.advanced(by: $0) })
+        if let expires = current.expires, ContinuousClock.now >= expires {
             needsSelection = true
             warning = "Retry expired.\u{00A0} Check the conversation before sending again."
             return
@@ -90,8 +103,11 @@ public struct HostedReplySheet: View {
         attempt = current
         sending = true
         warning = nil
-        Task { @MainActor in
-            defer { sending = false }
+        let task = Task { @MainActor in
+            defer {
+                sending = false
+                sendTask = nil
+            }
             do {
                 try await send(current.text, current.id)
                 dismiss()
@@ -102,5 +118,6 @@ public struct HostedReplySheet: View {
                 warning = "Delivery is unconfirmed.\u{00A0} Check the conversation before retrying."
             }
         }
+        if cancelOnDisappear { sendTask = task }
     }
 }

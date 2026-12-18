@@ -500,6 +500,92 @@ struct NativeDesktopChatTests {
         #expect(try Data(contentsOf: URL(fileURLWithPath: generatedPath)) == data)
     }
 
+    private func localReply(chat: NativeDesktopChat) async throws -> NativeMacReplyRequest {
+        var state = CompanionState()
+        state.hydrate(try await chat.start().snapshot.fleet)
+        for await frame in try await chat.send(botId: "bot-a", threadId: "thread-a", text: "Earlier point") {
+            state.apply(frame)
+        }
+        let bot = try #require(state.bot("bot-a"))
+        let source = try #require(state.messages["thread-a"]?.first)
+        let index = NativeMessageReply.Index(bot: bot, state: state)
+        let reply = try #require(index.target(for: source))
+        return try #require(NativeMacReplyRequest(reply: reply, text: "Continue from here", requestID: UUID().uuidString))
+    }
+
+    @Test("A local reply dispatches one framed quote but stores only the words and source")
+    func nativeReplySeparatesPromptAndReceipt() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        let request = try await localReply(chat: chat)
+        #expect(try await !chat.hasStoredNativeMacReply(request))
+        var state = CompanionState()
+        for await frame in try await chat.sendFromMacWindow(reply: request, presetQuestions: NativeMacPresetQuestions()) {
+            state.apply(frame)
+        }
+        #expect(try await chat.hasStoredNativeMacReply(request))
+        let receipt = try #require(try await fixture.database.loadMessage(id: request.messageID))
+        #expect(receipt.content == request.text)
+        let stored = try #require(NativeDesktopFleetSource.message(from: receipt))
+        #expect(stored.replyToId == request.reply.sourceID)
+        #expect(stored.text == request.text)
+        #expect(state.messages["thread-a"]?.contains { $0.id == request.messageID } == true)
+        #expect(request.prompt.contains("Earlier point"))
+        #expect(request.prompt.contains(request.text))
+        #expect(await fixture.engine.boundPresets == [false, true])
+
+        for await _ in try await chat.sendFromMacWindow(reply: request, presetQuestions: NativeMacPresetQuestions()) {}
+        #expect(await fixture.engine.prompts == ["Earlier point", request.prompt])
+        #expect(try await fixture.database.loadRecentMessages(forThread: "thread-a").messages.count == 4)
+    }
+
+    @Test("A changed local conversation rejects a reply without a queue, provider call or notice")
+    func nativeReplyRejectsChangedConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        let request = try await localReply(chat: chat)
+        for await _ in try await chat.send(botId: "bot-a", threadId: "thread-a", text: "More recent point") {}
+        let before = try await fixture.database.loadRecentMessages(forThread: "thread-a").messages.map(\.id)
+        await #expect(throws: NativeDesktopChatError.self) {
+            _ = try await chat.sendFromMacWindow(reply: request, presetQuestions: NativeMacPresetQuestions())
+        }
+        let after = try await fixture.database.loadRecentMessages(forThread: "thread-a").messages.map(\.id)
+        #expect(before == after)
+        #expect(try await !chat.hasStoredNativeMacReply(request))
+        #expect(await fixture.engine.prompts == ["Earlier point", "More recent point"])
+    }
+
+    @Test("Only the active Mac window generation can stop its quoted reply")
+    func nativeReplyStopUsesTheWindowGeneration() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        let request = try await localReply(chat: chat)
+        await fixture.engine.holdReplies()
+        let stream = try await chat.sendFromMacWindow(reply: request, presetQuestions: NativeMacPresetQuestions())
+        var frames = stream.makeAsyncIterator()
+        while let frame = await frames.next() {
+            if case .runtime(let event) = frame, event.type == "content.delta" { break }
+        }
+        let activity = fixture.runtime.foregroundChat
+        let destination = NativeCompanionChat.Destination.bot(id: "bot-a", threadId: "thread-a")
+        let generation = try #require(activity.generation(for: destination))
+        #expect(await !activity.interrupt(destination, generation: UUID()))
+        await fixture.runtime.runtime.engineCoordinator.cancelTurn(threadId: "thread-a", userMessageId: request.messageID)
+        #expect(await fixture.engine.cancelledThreads.isEmpty)
+        let stopped = await activity.interrupt(destination, generation: generation)
+        if !stopped { await fixture.engine.complete(threadId: "thread-a") }
+        #expect(stopped)
+        while await frames.next() != nil {}
+        #expect(await fixture.engine.cancelledThreads == ["thread-a"])
+        #expect(activity.generation(for: destination) == nil)
+    }
+
     @Test("The Mac attachment check and dispatcher both refuse a stored archived conversation")
     func archivedMacConversationRefusesStagingAndDispatch() async throws {
         let fixture = try await makeFixture()
@@ -1324,6 +1410,7 @@ private actor ChatFixtureEngine: EngineDriver {
     static let id = EngineMatrixID.claude.rawValue
     nonisolated let engineId = ChatFixtureEngine.id
     private(set) var inputs: [TurnInput] = []
+    private(set) var boundPresets: [Bool] = []
     private(set) var cancelledThreads: [String] = []
     private var failure: EngineDriverError?
     private var pending: [String: AsyncStream<TurnEvent>.Continuation] = [:]
@@ -1338,6 +1425,8 @@ private actor ChatFixtureEngine: EngineDriver {
 
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
         inputs.append(input)
+        let scope = NativeCodexPresetScope.current
+        boundPresets.append(scope?.matches(input) == true && scope?.generation != nil && scope?.attempt != nil)
         if let failure { throw failure }
         if holdsReplies {
             let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
