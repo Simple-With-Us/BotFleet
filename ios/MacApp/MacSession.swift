@@ -5236,10 +5236,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return result
     }
 
-    func saveBotMemory(_ target: MacBotEditorTarget, original: NativeBotMemorySnapshot, text: String) async throws -> NativeBotMemorySnapshot {
+    /// A successful write remains committed if the window switches hosts.
+    /// Drop the result for a retired editor without reporting a failed save.
+    func saveBotMemory(
+        _ target: MacBotEditorTarget, original: NativeBotMemorySnapshot, text: String
+    ) async throws -> NativeBotMemorySnapshot? {
         let (store, bot) = try currentMemoryTarget(target)
         let result = try await store.saveBotMemory(for: bot, original: original, text: text)
-        guard try currentMemoryTarget(target).0 === store else { throw NativeBotMemoryError.changed }
+        guard let current = try? currentMemoryTarget(target), current.0 === store else { return nil }
         return result
     }
 

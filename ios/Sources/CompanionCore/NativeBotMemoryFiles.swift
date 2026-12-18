@@ -16,6 +16,17 @@ fileprivate struct MemoryNode: Hashable, Sendable {
     }
 }
 
+/// An absent workspace is scoped to the directories that were actually inspected.
+fileprivate struct MissingMemoryWorkspace: Error, Equatable {
+    let root: MemoryNode
+    let parent: MemoryNode?
+}
+
+fileprivate enum MemoryWorkspace: Equatable, Sendable {
+    case existing(MemoryNode)
+    case absent(MissingMemoryWorkspace)
+}
+
 fileprivate struct MemoryVersion: Hashable, Sendable {
     let node: MemoryNode
     let bytes: Int
@@ -46,7 +57,7 @@ public struct NativeBotMemorySnapshot: Sendable {
     public let topics: [NativeBotMemoryTopic]
     fileprivate let botID: String
     fileprivate let threadID: String
-    fileprivate let workspace: MemoryNode
+    fileprivate let workspace: MemoryWorkspace
     fileprivate let version: MemoryVersion?
 
     /// Refresh topic metadata without rebasing an unsaved MEMORY.md draft.
@@ -71,8 +82,13 @@ struct NativeBotMemoryFiles {
     private let directoryFlags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
 
     func read() throws -> NativeBotMemorySnapshot {
-        try withWorkspace(create: true) { directory, identity in
-            try snapshot(directory, identity)
+        do {
+            return try withWorkspace { directory, identity in
+                try snapshot(directory, identity)
+            }
+        } catch let missing as MissingMemoryWorkspace {
+            return NativeBotMemorySnapshot(text: "", topics: [], botID: botID, threadID: threadID,
+                                           workspace: .absent(missing), version: nil)
         }
     }
 
@@ -95,8 +111,16 @@ struct NativeBotMemoryFiles {
         beforeCommit: (() throws -> Void)? = nil
     ) throws -> NativeBotMemorySnapshot {
         guard text.utf8.count <= Self.byteLimit else { throw Failure.tooLarge }
-        return try withWorkspace { directory, identity in
-            try checkScope(original, identity)
+        guard original.botID.utf8.elementsEqual(botID.utf8),
+              original.threadID.utf8.elementsEqual(threadID.utf8) else { throw Failure.changed }
+        try Task.checkCancellation()
+        let missing: MissingMemoryWorkspace?
+        switch original.workspace {
+        case .absent(let scope): missing = scope
+        case .existing: missing = nil
+        }
+        return try withWorkspace(creating: missing) { directory, identity in
+            if missing == nil { try checkScope(original, identity) }
             guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw Failure.changed }
             defer { flock(directory, LOCK_UN) }
             let temporary = ".memory-\(UUID().uuidString)"
@@ -162,7 +186,7 @@ struct NativeBotMemoryFiles {
                 throw Failure.changed
             }
             return NativeBotMemorySnapshot(text: text, topics: original.topics, botID: botID,
-                                           threadID: threadID, workspace: identity, version: result.version)
+                                           threadID: threadID, workspace: .existing(identity), version: result.version)
         }
     }
 
@@ -170,20 +194,19 @@ struct NativeBotMemoryFiles {
         let file = try readFile(main, in: directory)
         let topics = try listTopics(in: directory)
         return NativeBotMemorySnapshot(text: file?.text ?? "", topics: topics, botID: botID,
-                                       threadID: threadID, workspace: identity, version: file?.version)
+                                       threadID: threadID, workspace: .existing(identity), version: file?.version)
     }
 
     private func checkScope(_ snapshot: NativeBotMemorySnapshot, _ identity: MemoryNode) throws {
         guard snapshot.botID.utf8.elementsEqual(botID.utf8), snapshot.threadID.utf8.elementsEqual(threadID.utf8),
-              identity == snapshot.workspace else { throw Failure.changed }
+              snapshot.workspace == .existing(identity) else { throw Failure.changed }
     }
 
     private func currentWorkspace() throws -> MemoryNode {
         try withWorkspace { _, identity in identity }
     }
 
-    private func childDirectory(_ name: String, in parent: Int32, create: Bool) throws -> Int32 {
-        if create, mkdirat(parent, name, 0o700) != 0, errno != EEXIST { throw Failure.unavailable }
+    private func childDirectory(_ name: String, in parent: Int32) throws -> Int32 {
         let fd = openat(parent, name, directoryFlags)
         guard fd >= 0 else { throw Failure.unavailable }
         var info = stat()
@@ -194,16 +217,46 @@ struct NativeBotMemoryFiles {
         return fd
     }
 
-    private func withWorkspace<T>(create: Bool = false, _ action: (Int32, MemoryNode) throws -> T) throws -> T {
+    private func isMissing(_ name: String, in parent: Int32) throws -> Bool {
+        var info = stat()
+        if fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return false }
+        guard errno == ENOENT else { throw Failure.unavailable }
+        return true
+    }
+
+    private func withWorkspace<T>(
+        creating missing: MissingMemoryWorkspace? = nil, _ action: (Int32, MemoryNode) throws -> T
+    ) throws -> T {
         guard dataDirectory.isFileURL, dataDirectory.path.hasPrefix("/"), dataDirectory.path != "/",
               !threadID.isEmpty, (1...128).contains(botID.utf8.count),
               botID.utf8.allSatisfy({ Self.word($0) || $0 == 45 }) else { throw Failure.unavailable }
         let root = Darwin.open(dataDirectory.path, directoryFlags)
         guard root >= 0 else { throw Failure.unavailable }
         defer { close(root) }
-        let parent = try childDirectory("workspaces", in: root, create: create)
+        var rootInfo = stat()
+        guard fstat(root, &rootInfo) == 0 else { throw Failure.unavailable }
+        let rootID = MemoryNode(rootInfo)
+        if let missing, missing.root != rootID { throw Failure.changed }
+        if try isMissing("workspaces", in: root) {
+            guard let missing else { throw MissingMemoryWorkspace(root: rootID, parent: nil) }
+            guard missing.parent == nil else { throw Failure.changed }
+            // The common parent can also appear when another bot saves its first note.
+            if mkdirat(root, "workspaces", 0o700) != 0, errno != EEXIST { throw Failure.unavailable }
+        }
+        let parent = try childDirectory("workspaces", in: root)
         defer { close(parent) }
-        let directory = try childDirectory(botID, in: parent, create: create)
+        var parentInfo = stat()
+        guard fstat(parent, &parentInfo) == 0 else { throw Failure.unavailable }
+        if let missing {
+            if let expected = missing.parent, expected != MemoryNode(parentInfo) { throw Failure.changed }
+            // Never adopt a bot folder another writer created after our empty read.
+            guard mkdirat(parent, botID, 0o700) == 0 else {
+                throw errno == EEXIST ? Failure.changed : Failure.unavailable
+            }
+        } else if try isMissing(botID, in: parent) {
+            throw MissingMemoryWorkspace(root: rootID, parent: MemoryNode(parentInfo))
+        }
+        let directory = try childDirectory(botID, in: parent)
         defer { close(directory) }
         var info = stat()
         guard fstat(directory, &info) == 0 else {
