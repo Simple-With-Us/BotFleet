@@ -91,7 +91,7 @@ struct NativeHostControlTests {
         }
         try await controlStatusEventually(fixture)
         #expect(await host.state == .running)
-        await host.shutdown()
+        try await host.shutdown()
     }
 
     @Test("The fifth connection is refused until an admitted client leaves")
