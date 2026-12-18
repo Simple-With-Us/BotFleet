@@ -864,18 +864,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Reload the job identities before the first write.  Even Stop All sends
     /// individual IDs so work that arrived after confirmation is never included.
-    func requestJobStops(_ selection: MacJobStopSelection) async throws -> Int {
+    func requestJobStops(_ selection: MacJobStopSelection) async throws -> MacJobStopReport {
         let target = selection.conversation
         guard canStopHostedJobs(selection), let client = harnessClient,
               selection.isCurrent(conversation: target, visit: selection.visit, jobs: hostedBackgroundJobs(for: target))
-        else { return 0 }
+        else { return .stale }
         let fresh = try await client.jobs(followsRedirects: false, requiringStopAcknowledgement: true)
         guard canStopHostedJobs(selection),
               selection.isCurrent(conversation: target, visit: selection.visit, jobs: fresh),
               selection.isCurrent(conversation: target, visit: selection.visit, jobs: hostedBackgroundJobs(for: target))
-        else { return 0 }
+        else { return .stale }
 
-        let accepted = await selection.submit(
+        let report = await selection.submit(
             current: { self.canStopHostedJobs(selection) },
             stillRunning: {
                 selection.stillMatches($0, preflight: fresh, live: self.hostedBackgroundJobs(for: target))
@@ -883,7 +883,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             send: { try await client.requestHostedJobStop($0) }
         )
         if isCurrentJobVisit(selection) { await loadHostedJobs(for: target) }
-        return accepted
+        return report
     }
 
     func isCurrentJobOutput(_ target: MacJobOutputTarget) -> Bool {
