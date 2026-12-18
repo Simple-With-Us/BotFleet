@@ -10,6 +10,13 @@ interface ProviderResponse {
   body: { cancel(): Promise<void> } | null;
 }
 
+export class ProviderResponseTooLargeError extends Error {
+  constructor() {
+    super("Provider response is too large");
+    this.name = "ProviderResponseTooLargeError";
+  }
+}
+
 export class ProviderRedirectError extends Error {
   readonly status: number;
 
@@ -54,7 +61,7 @@ export async function readProviderText(response: Response, maxBytes: number): Pr
       const { value, done } = await reader.read();
       if (done) return text + decoder.decode();
       bytes += value.byteLength;
-      if (bytes > maxBytes) throw new Error("Provider response is too large");
+      if (bytes > maxBytes) throw new ProviderResponseTooLargeError();
       text += decoder.decode(value, { stream: true });
     }
   } finally {

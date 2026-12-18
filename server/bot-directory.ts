@@ -1,4 +1,5 @@
-import { parseJson } from "./schema.ts";
+import { z } from "zod";
+import { cancelProviderBody, ProviderResponseTooLargeError, readProviderJson } from "./drivers/provider-http.ts";
 import type { ProjectProfile } from "./project-scout.ts";
 
 export const BOT_DIRECTORY_URL = "https://botdirectory.ai";
@@ -26,73 +27,56 @@ export interface MatchedDirectoryBot extends DirectoryBot {
 
 type Fetcher = typeof fetch;
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const DIRECTORY_TOO_LARGE = "The bot directory response is too large";
 
-function text(value: unknown, max: number): string | null {
-  if (typeof value !== "string" || !value.trim()) return null;
-  const normalized = value.trim();
-  return normalized.length > max ? null : normalized;
-}
+export const BotDirectoryResponseSchema = z.looseObject({
+  version: z.literal(1),
+  // Bound the work before copying an array of untrusted submissions.
+  bots: z.preprocess(
+    (items) => Array.isArray(items) ? items.slice(0, MAX_DIRECTORY_BOTS) : items,
+    z.array(z.unknown()),
+  ),
+});
+export type BotDirectoryResponse = z.infer<typeof BotDirectoryResponseSchema>;
 
-/** Validate the community-maintained index before any of it reaches the
- * renderer. Entries that do not parse are dropped, not fatal — one bad
- * community submission must not blank the whole directory. */
-export function parseBotDirectory(value: unknown): DirectoryBot[] {
-  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.bots)) {
-    throw new Error("The bot directory response is not supported");
-  }
+const directoryText = (limit: number) => z.string().trim().min(1).max(limit);
+const directoryEntry = z.object({
+  slug: directoryText(100).regex(/^[a-z0-9][a-z0-9-]*$/),
+  name: directoryText(100),
+  prompt: directoryText(4_000),
+  detailUrl: directoryText(300).startsWith(`${BOT_DIRECTORY_URL}/`),
+  category: directoryText(80).catch("").default(""),
+  integrations: z.unknown().transform((items) => {
+    const names: string[] = [];
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        if (typeof item !== "string") continue;
+        const name = item.trim();
+        if (name && name.length <= 80) names.push(name);
+        if (names.length === 20) break;
+      }
+    }
+    return names;
+  }).default([]),
+});
+
+function directoryBots(response: BotDirectoryResponse): DirectoryBot[] {
   const bots: DirectoryBot[] = [];
   const seen = new Set<string>();
-  for (const raw of value.bots.slice(0, MAX_DIRECTORY_BOTS)) {
-    if (!isRecord(raw)) continue;
-    const slug = text(raw.slug, 100);
-    if (!slug || !/^[a-z0-9][a-z0-9-]*$/.test(slug) || seen.has(slug)) continue;
-    const name = text(raw.name, 100);
-    const prompt = text(raw.prompt, 4_000);
-    if (!name || !prompt) continue;
-    const detailUrl = text(raw.detailUrl, 300);
-    if (!detailUrl || !detailUrl.startsWith(`${BOT_DIRECTORY_URL}/`)) continue;
-    seen.add(slug);
-    bots.push({
-      slug,
-      name,
-      category: text(raw.category, 80) ?? "",
-      integrations: Array.isArray(raw.integrations)
-        ? raw.integrations.flatMap((item) => text(item, 80) ?? []).slice(0, 20)
-        : [],
-      prompt,
-      detailUrl,
-    });
+  for (const raw of response.bots) {
+    const entry = directoryEntry.safeParse(raw);
+    if (!entry.success || seen.has(entry.data.slug)) continue;
+    seen.add(entry.data.slug);
+    bots.push(entry.data);
   }
   return bots;
 }
 
-/** Read the body in bounded chunks: an oversized or endless response is
- * rejected the moment it crosses the cap, never buffered whole first. */
-async function readBounded(response: Response, maxBytes: number): Promise<string> {
-  const oversized = () => new Error("The bot directory response is too large");
-  const announced = Number(response.headers.get("content-length") ?? 0);
-  if (announced > maxBytes) throw oversized();
-  if (!response.body) {
-    const raw = await response.text();
-    if (Buffer.byteLength(raw) > maxBytes) throw oversized();
-    return raw;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw oversized();
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
+/** One bad submission should leave the rest of the community directory usable. */
+export function parseBotDirectory(value: unknown): DirectoryBot[] {
+  const response = BotDirectoryResponseSchema.safeParse(value);
+  if (!response.success) throw new Error("The bot directory response is not supported");
+  return directoryBots(response.data);
 }
 
 export async function fetchBotDirectory(fetcher: Fetcher = fetch): Promise<DirectoryBot[]> {
@@ -101,8 +85,21 @@ export async function fetchBotDirectory(fetcher: Fetcher = fetch): Promise<Direc
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) throw new Error(`The bot directory returned HTTP ${response.status}`);
-  return parseBotDirectory(parseJson(await readBounded(response, MAX_DIRECTORY_BYTES)));
+  if (!response.ok) {
+    cancelProviderBody(response);
+    throw new Error(`The bot directory returned HTTP ${response.status}`);
+  }
+  if (Number(response.headers.get("content-length")) > MAX_DIRECTORY_BYTES) {
+    cancelProviderBody(response);
+    throw new Error(DIRECTORY_TOO_LARGE);
+  }
+  // The shared reader also limits unannounced bytes and decodes split UTF-8 markers.
+  try {
+    return parseBotDirectory(await readProviderJson(response, MAX_DIRECTORY_BYTES));
+  } catch (error) {
+    if (error instanceof ProviderResponseTooLargeError) throw new Error(DIRECTORY_TOO_LARGE, { cause: error });
+    throw error;
+  }
 }
 
 /** Rank directory bots against a scouted project: overlap between the
