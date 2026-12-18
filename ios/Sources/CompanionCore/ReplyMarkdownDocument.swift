@@ -11,7 +11,7 @@ public struct ReplyMarkdownDocument: FileDocument, Sendable {
 
     public init?(message: Message) {
         guard Self.canSave(message), let text = message.text else { return nil }
-        bytes = Data(text.utf8)
+        bytes = Data(ChatAttachments.markdownWithAttachmentNames(text).utf8)
     }
 
     public static func canSave(_ message: Message) -> Bool {
