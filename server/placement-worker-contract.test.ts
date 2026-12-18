@@ -103,6 +103,31 @@ async function setup(
   return { service, client, origin, credential, refusals, stored: store, cwd: dir };
 }
 
+/** Register the preferred server and record its capacity hold with the negotiated order. */
+function registerPreferredServerCapacityHold(
+  service: PlacementLeaseService,
+  wire: { controllerId: HostId; epoch: number; version: typeof PLACEMENT_WIRE_VERSION },
+): void {
+  const registered = service.register({
+    ...wire, hostId: controllerId, role: "controller", capabilities: ["shell"], sample,
+  });
+  expect(registered).toMatchObject({ ok: true, reply: { accepted: true, registrationId: expect.any(String) } });
+  if (!registered.ok || !registered.reply.accepted || !registered.reply.registrationId) {
+    throw new Error("preferred server registration omitted its heartbeat order receipt");
+  }
+  const registrationId = registered.reply.registrationId;
+  expect(service.heartbeat({
+    ...wire, hostId: controllerId, leases: [], sample: { ...sample, at: sample.at + 1 },
+    admission: { admit: false, reason: "fixture capacity hold" },
+    order: { registrationId: randomUUID(), sequence: 1 },
+  })).toMatchObject({ ok: false, reason: "A current worker registration is required" });
+  expect(service.heartbeat({
+    ...wire, hostId: controllerId, leases: [], sample: { ...sample, at: sample.at + 1 },
+    admission: { admit: false, reason: "fixture capacity hold" },
+    order: { registrationId, sequence: 1 },
+  })).toMatchObject({ ok: true });
+}
+
 it("real client, real boundary, real lease service, over node:http", async () => {
   const { service, client } = await setup(nodeHttpWorkerLink());
   service.enqueue({ controllerId, epoch: 0, version: PLACEMENT_WIRE_VERSION, jobId: "job-1", botId: "b", threadId: "t", cwd: "/fixture", timeoutMs: 60_000, command: "printf ok" });
@@ -139,6 +164,36 @@ it("negotiates opt-in heartbeat ordering across the authenticated worker route",
   expect(await client.heartbeat(heartbeat)).toMatchObject({ outcome: "refused", status: 409, registrationRequired: true });
   expect(await client.register({ capabilities, sample })).toMatchObject({ outcome: "accepted" });
   expect(await client.heartbeat({ ...heartbeat, sample })).toMatchObject({ outcome: "accepted" });
+});
+
+it("applies a preferred-server capacity hold only after the current ordered heartbeat", async () => {
+  const controller = { controllerId, epoch: 0 };
+  const wire = { ...controller, version: PLACEMENT_WIRE_VERSION };
+  const { service } = await setup(nodeHttpWorkerLink(), {
+    serverFirst: {
+      macWorkerId: workerId,
+      readMode: () => ({
+        controller, acknowledged: true, appliedAt: 1, reason: null,
+        record: { ...controller, mode: "serverFirst", serverId: controllerId, allowOverflowToThisMac: true },
+      }),
+    },
+  });
+  service.enqueue({ ...wire, jobId: "capacity-hold-job", botId: "fixture-bot", threadId: "fixture-thread", cwd: "/fixture", timeoutMs: 60_000, command: "printf portable" });
+
+  registerPreferredServerCapacityHold(service, wire);
+  const worker = service.register({
+    ...wire, hostId: workerId, role: "worker", capabilities: ["shell"], sample,
+  });
+  expect(worker).toMatchObject({ ok: true, reply: { accepted: true, registrationId: expect.any(String) } });
+  if (!worker.ok || !worker.reply.accepted || !worker.reply.registrationId) throw new Error("Mac worker registration omitted its heartbeat order receipt");
+  expect(service.heartbeat({
+    ...wire, hostId: workerId, leases: [], sample: { ...sample, at: sample.at + 1 }, admission: { admit: true },
+    order: { registrationId: worker.reply.registrationId, sequence: 1 },
+  })).toMatchObject({ ok: true });
+  expect(service.assign({ ...wire, hostId: workerId, jobId: "capacity-hold-job" })).toMatchObject({
+    ok: true, reply: { accepted: true, lease: { host: workerId } },
+  });
+  expect(service.job("capacity-hold-job")?.placedReason).toBe("server hold: fixture capacity hold");
 });
 
 // Node's fetch adds sec-fetch-mode, which the boundary treats as a browser.
@@ -307,12 +362,7 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).e
     await vi.waitFor(() => expect(frames.at(-1)).toMatchObject({ kind: "jobs", threadId, jobs: [initial] }));
 
     if (overflow) {
-      expect(service.register({ ...wire, hostId: controllerId, role: "controller", capabilities: ["shell"], sample }))
-        .toMatchObject({ ok: true, reply: { accepted: true } });
-      expect(service.heartbeat({
-        ...wire, hostId: controllerId, leases: [], sample: { ...sample, at: sample.at + 1 },
-        admission: { admit: false, reason: "fixture capacity hold" },
-      })).toMatchObject({ ok: true });
+      registerPreferredServerCapacityHold(service, wire);
     }
 
     const observedIntents: string[] = [];
