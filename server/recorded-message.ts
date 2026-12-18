@@ -37,6 +37,8 @@ export const scopedRecordingEditSchema = z.strictObject({
   }),
 });
 
+export type ScopedRecordingEdit = z.infer<typeof scopedRecordingEditSchema>;
+
 export function sameRecordingReview(current: RecordingReview | undefined, expected: RecordingReview | undefined): boolean {
   if (!current || !expected) return current === expected;
   return current.updatedAt === expected.updatedAt
