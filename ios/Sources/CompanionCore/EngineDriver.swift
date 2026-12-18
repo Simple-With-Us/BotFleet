@@ -1247,7 +1247,14 @@ public actor TurnDispatcherActor {
             if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
             let engineInput = engineIndex == 0 ? input : (input.macBackup?.freshAttempt(input) ?? input.forBackupEngine())
             let route = NativeEngineRoute(botId: input.botId, engineId: driver.engineId, modelId: engineInput.modelId)
-            if await recovery.hold(for: route) != nil { continue }
+            // A Codex resume is bound to the original provider until that
+            // provider confirms the saved thread, including watchdog failures.
+            let expectedResume = (driver is CodexAppServerRunner || driver.engineId == "codex")
+                ? engineInput.resumeSessionId : nil
+            if await recovery.hold(for: route) != nil {
+                if expectedResume != nil { break engineLoop }
+                continue
+            }
             updateCurrentEngine(threadId: input.threadId, generation: generation, engine: driver, modelId: engineInput.modelId)
 
             var attempt = 0
@@ -1271,6 +1278,7 @@ public actor TurnDispatcherActor {
                     guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation)
                     else { return .aborted }
                 }
+                var unconfirmedResume = expectedResume
                 var sawVisibleOutput = false
                 var terminalError: (code: String, message: String)?
                 var didComplete = false
@@ -1306,6 +1314,10 @@ public actor TurnDispatcherActor {
                             threadId: input.threadId
                         ) { event in
                             guard await self.dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return }
+                            if case .sessionStarted(let sessionID) = event, let expected = unconfirmedResume,
+                               sessionID.utf8.elementsEqual(expected.utf8) {
+                                unconfirmedResume = nil
+                            }
                             if event.producesVisibleOutput {
                                 sawVisibleOutput = true
                             }
@@ -1362,6 +1374,15 @@ public actor TurnDispatcherActor {
                 if windowApprovalAttempt?.finish() == true { sawVisibleOutput = true }
 
                 if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
+
+                if unconfirmedResume != nil, terminalError?.code != "cancelled" {
+                    await endUnanswered(
+                        threadId: input.threadId, code: "codex_resume_unconfirmed",
+                        message: "The provider did not confirm the requested conversation.",
+                        continuation: continuation
+                    )
+                    return .failed
+                }
 
                 if let err = terminalError, !didComplete {
                     // The watchdog can stop the event stream just before the
