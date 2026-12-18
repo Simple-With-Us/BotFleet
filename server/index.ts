@@ -464,7 +464,7 @@ import { fetchProviderModels, providerModelIds } from "./drivers/model-discovery
 import { flushNativeTee } from "./drivers/native.ts";
 import { mirrorActivity, mirrorReply, type CommsBus } from "./comms-visibility.ts";
 import { clipTaskLastMessage, DEFAULT_MAX_DEAD_SHARE, pruneDeadThreads, searchMessages } from "./message-db.ts";
-import { buildTurnPrompt, exportMessageSpeaker, promptWithReply, transcriptText } from "./replies.ts";
+import { buildTurnPrompt, exportTranscriptMarkdown, markdownWithAttachmentNames, promptWithReply, transcriptText } from "./replies.ts";
 import { lastInterruptedChatStarter, resumedDelegationChannel } from "./update-turn-starter.ts";
 import { createJobHost, type JobHost, type JobHostBody } from "./job-host.ts";
 import {
@@ -15365,7 +15365,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const title = bot
         ? (store.taskByThread(bot.id, threadId)?.title || bot.name)
         : (store.groupTaskByThread(group!.id, threadId)?.title || group!.name);
-      const filename = (title.replace(/[^\w\- ]+/g, "").trim() || "conversation").slice(0, 60);
+      const fileTitle = format === "markdown" ? markdownWithAttachmentNames(title) : title;
+      const filename = (fileTitle.replace(/[^\w\- ]+/g, "").trim() || "conversation").slice(0, 60);
       const messages = store.activePath(threadId);
       if (format === "json") {
         // pixels stripped — an export is for reading and archiving, and a
@@ -15378,21 +15379,11 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return res.end(JSON.stringify({ name: title, threadId, messages: slim }, null, 2));
       }
       const userName = cfg.profile?.name?.trim() || "User";
-      const lines: string[] = [`# ${title}`, ""];
-      for (const msg of messages) {
-        const who = exportMessageSpeaker(msg, userName, bot?.name);
-        if (msg.kind === "text" && msg.text) lines.push(`**${who}:**`, "", msg.text, "");
-        else if (msg.kind === "activity" && msg.tool) lines.push(`> ${msg.tool.name}`, "");
-        else if (msg.kind === "screen") lines.push("> [screen capture]", "");
-        else if (msg.kind === "options" && msg.card) {
-          lines.push(`> ${msg.card.title}${msg.card.answered ? ` — answered: ${msg.card.answered}` : ""}`, "");
-        }
-      }
       res.writeHead(200, {
         "content-type": "text/markdown; charset=utf-8",
         "content-disposition": `attachment; filename="${filename}.md"`,
       });
-      return res.end(lines.join("\n"));
+      return res.end(exportTranscriptMarkdown(title, messages, userName, bot?.name));
     }
 
     // ── channels (persisted internally as groups) ───────────────────────
