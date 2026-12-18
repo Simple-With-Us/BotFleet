@@ -59,15 +59,15 @@ private struct MacHostedResourceTriggersView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if (session.isLoadingResourceTriggers && session.resourceTriggers.isEmpty)
-                || (!session.hasLoadedResourceTriggers && session.resourceTriggerActionErrorMessage == nil) {
+                || (!session.hasLoadedResourceTriggers(on: target) && session.resourceTriggerActionErrorMessage == nil) {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel("Loading Resource Triggers")
-            } else if session.hasLoadedResourceTriggers && session.resourceTriggers.isEmpty {
+            } else if session.hasLoadedResourceTriggers(on: target) && session.resourceTriggers.isEmpty {
                 Text("No resource trigger yet.\u{00A0} A trigger starts a bot's work when \(session.routineHostLabel) gets into trouble.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else if session.hasLoadedResourceTriggers {
+            } else if session.hasLoadedResourceTriggers(on: target) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(session.resourceTriggers) { trigger in
@@ -154,7 +154,10 @@ private struct MacHostedResourceTriggersView: View {
             }
             .disabled(isWorking)
             .help(trigger.enabled ? "Stop this trigger from firing" : "Let this trigger fire again")
-            Button("Edit…") { session.presentResourceTriggerEditor(trigger, on: target) }
+            Button("Edit…") {
+                failure = nil
+                session.presentResourceTriggerEditor(trigger, on: target)
+            }
                 .disabled(isWorking)
                 .help("Change what this trigger watches and what it does")
             Button("Delete…", role: .destructive) { triggerToDelete = trigger }

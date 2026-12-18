@@ -149,7 +149,7 @@ struct MacWebhookEditorSheet: View {
 
 /// Why a webhook action could not reach the harness.
 enum MacWebhookActionError: LocalizedError {
-    case unavailable, connectionChanged, waitingForARequest
+    case unavailable, connectionChanged, rowUnavailable, busy, waitingForARequest
 
     var errorDescription: String? {
         switch self {
@@ -157,6 +157,10 @@ enum MacWebhookActionError: LocalizedError {
             return "Connect to a BotFleet Server to manage webhooks."
         case .connectionChanged:
             return "The connection changed.\u{00A0} Open the webhooks again."
+        case .rowUnavailable:
+            return "This webhook is no longer in the list.\u{00A0} Refresh Webhooks and try again."
+        case .busy:
+            return "This webhook already has an action in progress."
         case .waitingForARequest:
             return MacWebhook.waitingForARequest
         }
@@ -165,11 +169,10 @@ enum MacWebhookActionError: LocalizedError {
 
 /// What the editor sheet is editing, and the connection it belongs to.
 ///
-/// The generation fences the sheet:  a webhook saved after the window moved
-/// to another host is refused rather than written to the wrong fleet.
+/// The sheet is bound to the exact hosted panel that supplied its row.
 struct MacWebhookEditorTarget: Identifiable {
     let id = UUID()
-    let generation: UUID
+    let connection: MacAutomationPanelTarget
     var webhook: MacWebhook
 
     /// The form this sheet opens with.
