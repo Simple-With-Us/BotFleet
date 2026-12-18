@@ -246,6 +246,55 @@ public struct JobOutputResponse: Decodable, Sendable {
     }
 }
 
+/// One job selected in a Mac window on a particular hosted connection.
+public struct MacJobOutputTarget: Identifiable, Sendable {
+    public let id = UUID()
+    public let conversation: MacComposerTarget
+    public let jobID: String
+    public let label: String
+    private let botID: String
+
+    public init?(conversation: MacComposerTarget, job: JobSnapshot) {
+        if case .bot(let id) = conversation.destination, !id.utf8.elementsEqual(job.botId.utf8) { return nil }
+        guard conversation.address.host != .nativeThisMac,
+              job.threadId.utf8.elementsEqual(conversation.threadId.utf8),
+              job.id.utf8.starts(with: "job_".utf8),
+              (14...44).contains(job.id.utf8.count),
+              job.id.utf8.dropFirst(4).allSatisfy({
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+              })
+        else { return nil }
+        self.conversation = conversation
+        jobID = job.id
+        label = job.label
+        botID = job.botId
+    }
+
+    public func isCurrent(conversation: MacComposerTarget?, jobs: [JobSnapshot]) -> Bool {
+        self.conversation == conversation && jobs.contains(where: matches)
+    }
+
+    @MainActor
+    public func read(
+        whileCurrent isCurrent: () -> Bool, fetch: (String) async throws -> JobOutputResponse
+    ) async throws -> JobOutput? {
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+        let response = try await fetch(jobID)
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+        guard response.job.map(matches) == true else {
+            throw APIError.transport("The computer didn’t return output for the selected job.")
+        }
+        return response.output
+    }
+
+    private func matches(_ job: JobSnapshot) -> Bool {
+        job.id.utf8.elementsEqual(jobID.utf8) && job.threadId.utf8.elementsEqual(conversation.threadId.utf8)
+            && job.botId.utf8.elementsEqual(botID.utf8)
+    }
+}
+
 /// `{ jobs: [...] }` from `GET /api/jobs`.  A job the phone cannot read is
 /// left out rather than failing the list.
 public struct JobListResponse: Decodable, Sendable {
