@@ -5,6 +5,31 @@ public enum MacComposerHost: Hashable, Sendable {
     case nativeThisMac
     case server(recordID: String, hostID: String, origin: URL)
 
+    /// Server and record IDs are opaque and can have distinct Unicode spellings.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.nativeThisMac, .nativeThisMac): return true
+        case (.thisMac(let a), .thisMac(let b)): return a == b
+        case (.server(let record, let id, let url), .server(let otherRecord, let otherID, let otherURL)):
+            return url == otherURL && record.utf8.elementsEqual(otherRecord.utf8) && id.utf8.elementsEqual(otherID.utf8)
+        default: return false
+        }
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .nativeThisMac: hasher.combine(0)
+        case .thisMac(let url):
+            hasher.combine(1)
+            hasher.combine(url)
+        case .server(let record, let id, let url):
+            hasher.combine(2)
+            hasher.combine(Data(record.utf8))
+            hasher.combine(Data(id.utf8))
+            hasher.combine(url)
+        }
+    }
+
     public init?(record: HostRecord) {
         if record.isLocal {
             self = .thisMac(origin: record.origin.url)
