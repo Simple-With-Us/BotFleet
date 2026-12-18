@@ -21,6 +21,15 @@ public enum ThreadChatFacts {
         case unavailable = "Unavailable"
     }
 
+    /// A known conversation can still lack a route while changing hosts.
+    /// Room and bot tasks both carry their own archive state.
+    public static func sendAvailability(
+        task: BotTask?, showsComposer: Bool, hasRoute: Bool, connected: Bool, isOff: Bool
+    ) -> SendAvailability {
+        guard showsComposer, task?.archivedAt == nil else { return .readOnly }
+        return hasRoute && connected && !isOff ? .available : .unavailable
+    }
+
     public static func destinationDetails(
         hostName: String?,
         chatName: String?,
