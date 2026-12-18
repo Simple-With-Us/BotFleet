@@ -1523,6 +1523,9 @@ final class Session: ObservableObject {
                         continue
                     }
                     state.apply(frame)
+                    if case let .runtime(event) = frame.frame {
+                        refreshNativeApprovals(after: event, using: client, route: route)
+                    }
                     if case let .message(threadId, message) = frame.frame,
                        message.role == .bot, message.kind == .text,
                        let bot = state.bot(forThread: threadId),
@@ -2686,6 +2689,8 @@ final class Session: ObservableObject {
             macApprovalLinkResult = MacApprovalLinkResult(scope: scope, status: status)
             if status == .enabled {
                 await refreshMacApprovalLinkTokensIfEnabled(during: operation)
+            } else if enabled != true {
+                await reconcileNativeApprovalsAfterLinkChange(scope)
             }
         } catch is CancellationError {
             if isCurrentMacApprovalLink(scope) {
@@ -2701,6 +2706,16 @@ final class Session: ObservableObject {
                 ? "Allow notifications on this iPhone, then try again once its push token is ready."
                 : "Couldn’t confirm the change on both computers.\u{00A0} You can retry setup or turn it off."
             macApprovalLinkResult = MacApprovalLinkResult(scope: scope, status: status, error: message)
+        }
+    }
+
+    private func reconcileNativeApprovalsAfterLinkChange(_ scope: MacApprovalLinkScope) async {
+        guard let route = transcriptRoute, route.authority.pairing == scope.mac,
+              state.bots.contains(where: { !state.pendingNativeApprovalIDs(forThread: $0.threadId).isEmpty })
+        else { return }
+        for _ in 0..<2 {
+            guard isCurrentMacApprovalLink(scope), isCurrentTranscriptRoute(route),
+                  case .newerState? = try? await hydrateSnapshot() else { return }
         }
     }
 
@@ -3802,11 +3817,16 @@ final class Session: ObservableObject {
 
     private func loadTranscriptPage(in target: TranscriptTarget, before cursor: String?) async -> Bool {
         guard let client, isCurrentTranscript(target) else { return false }
+        let pendingNativeApprovals = cursor == nil ? state.pendingNativeApprovalIDs(forThread: target.threadID) : []
+        let hydrationToken = state.hydrationToken
         do {
             let page = try await client.messages(threadId: target.threadID, before: cursor)
             guard isCurrentTranscript(target) else { return false }
             if cursor == nil {
-                state.mergeLatestPage(page, intoThread: target.threadID)
+                state.mergeLatestPage(
+                    page, intoThread: target.threadID, pendingNativeApprovals: pendingNativeApprovals,
+                    approvalsIfUnchangedSince: hydrationToken
+                )
             } else {
                 state.prepend(page, toThread: target.threadID)
             }
@@ -3814,6 +3834,19 @@ final class Session: ObservableObject {
         } catch {
             if isCurrentTranscript(target) { recordActionError(error) }
             return false
+        }
+    }
+
+    private func refreshNativeApprovals(after event: RuntimeEvent, using client: CompanionClient, route: TranscriptRoute) {
+        guard ["turn.completed", "turn.failed", "turn.aborted"].contains(event.type),
+              state.bots.contains(where: { $0.threadId.utf8.elementsEqual(event.threadId.utf8) }) else { return }
+        let observed = state.pendingNativeApprovalIDs(forThread: event.threadId)
+        guard !observed.isEmpty else { return }
+        Task { [weak self] in
+            guard let self, self.isCurrentTranscriptRoute(route),
+                  let page = try? await client.messages(threadId: event.threadId, limit: 1),
+                  self.isCurrentTranscriptRoute(route) else { return }
+            self.state.reconcileNativeApprovals(forThread: event.threadId, observed: observed, latest: page.messages)
         }
     }
 

@@ -10,6 +10,36 @@ struct NativeApprovalActivityTests {
     private static let openedAt = Date(timeIntervalSince1970: 1_699_999_985.25)
 
     @Test
+    func neverOpensAnApprovalForATruncatedOperation() async throws {
+        let broker = NativeInteractiveApprovalBroker(timeout: .milliseconds(50))
+        let opened = await broker.openTurn(
+            threadID: Self.threadID, botID: "fixture", generation: UUID(), authorization: nil, isWindow: true
+        )
+        let turn = try #require(opened)
+        let operation = String(repeating: "💠", count: 1_024) + " extra"
+        let reply = await turn.request(tool: "shell", description: operation)
+        let after = await broker.pendingSnapshot()
+        #expect(reply == nil)
+        #expect(after.revision == 0)
+        await broker.closeTurn(turn)
+    }
+
+    @Test
+    func aPreviewThatChangesTheOperationRequiresReview() throws {
+        let bot = try Self.bot()
+        var card = Self.card()
+        for operation in ["first\nsecond", "tool \"a  b\"", "", String(repeating: "💠", count: 97)] {
+            card.card?.subtitle = operation
+            let payload = try #require(Self.payload(bot: bot, message: card))
+            let preview = try Self.decode(payload).contentState.line
+            #expect(preview.hasSuffix("…"))
+            #expect(preview.utf8.count <= 384)
+        }
+        let complete = String(repeating: "💠", count: 96)
+        #expect(NativeApprovalActivity.permissionPreview(complete) == complete)
+    }
+
+    @Test
     func startDecodesTheWidgetContractWithTheExactRecipientAndMessage() throws {
         let bot = try Self.bot()
         let card = Self.card()

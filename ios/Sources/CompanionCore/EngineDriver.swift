@@ -546,7 +546,7 @@ public actor TurnDispatcherActor {
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
         let foreground: NativeForegroundChatActivity?
-        let windowApprovalAuthorization: NativeApprovalAuthorization?
+        var windowApprovalAuthorization: NativeApprovalAuthorization?
         let roomInvocation: NativeRoomInvocationLifetime?
         var currentEngine: any EngineDriver
         var currentModelId: String?
@@ -815,7 +815,6 @@ public actor TurnDispatcherActor {
 
         let generation = UUID()
         let foreground = origin.isMacWindow && transcriptOwner == .dispatcher ? foreground : nil
-        let windowApprovalAuthorization = foreground.map { _ in NativeApprovalAuthorization() }
         var presetScope: NativeCodexPresetScope?
         if transcriptOwner == .dispatcher, origin.userMessageId == nil,
            var requested = NativeCodexPresetScope.current, requested.generation == nil, requested.matches(input) {
@@ -836,13 +835,18 @@ public actor TurnDispatcherActor {
                 scope = nil
             }
             let destination = NativeCompanionChat.Destination(botId: input.botId, threadId: input.threadId)
-            let broker = await self.windowApprovalBroker(for: destination, threadId: input.threadId, generation: generation)
+            let broker: NativeCompanionChat?
             let windowInteraction: NativeInteractiveApprovalBroker.Turn?
-            if let broker, let scope, let windowApprovalAuthorization {
-                windowInteraction = await broker.openWindowInteraction(
-                    destination, generation: generation, authorization: windowApprovalAuthorization, questions: scope.questions
+            if let scope {
+                let authorization = scope.questions.windowApprovalAuthorization
+                broker = await self.prepareWindowApprovalBroker(
+                    for: destination, generation: generation, authorization: authorization
+                )
+                windowInteraction = await broker?.openWindowInteraction(
+                    destination, generation: generation, authorization: authorization, questions: scope.questions
                 )
             } else {
+                broker = nil
                 windowInteraction = nil
             }
             let ending = await NativeInteractiveApprovalBroker.$providerTurn.withValue(windowInteraction ?? NativeInteractiveApprovalBroker.providerTurn) {
@@ -873,7 +877,7 @@ public actor TurnDispatcherActor {
             origin: origin,
             transcriptOwner: transcriptOwner,
             foreground: foreground,
-            windowApprovalAuthorization: windowApprovalAuthorization,
+            windowApprovalAuthorization: nil,
             roomInvocation: transcriptOwner == .room ? NativeRoomLaunchAuthority.current?.lifetime : nil,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
@@ -895,12 +899,15 @@ public actor TurnDispatcherActor {
     }
 
     // A task with a weak dispatcher capture can start on another executor.
-    // Read the foreground only after admission has registered this generation.
-    private func windowApprovalBroker(
-        for destination: NativeCompanionChat.Destination, threadId: String, generation: UUID
+    // Install the exact window gate after binding the scope and before opening the broker.
+    private func prepareWindowApprovalBroker(
+        for destination: NativeCompanionChat.Destination, generation: UUID, authorization: NativeApprovalAuthorization
     ) -> NativeCompanionChat? {
-        guard let active = activeTurns[threadId], active.generation == generation else { return nil }
-        return active.foreground?.approvalBroker(for: destination, generation: generation)
+        let threadId = destination.threadId
+        guard let active = activeTurns[threadId], active.generation == generation,
+              let broker = active.foreground?.approvalBroker(for: destination, generation: generation) else { return nil }
+        activeTurns[threadId]?.windowApprovalAuthorization = authorization
+        return broker
     }
 
     private func updateCurrentEngine(threadId: String, generation: UUID, engine: any EngineDriver, modelId: String?) {
