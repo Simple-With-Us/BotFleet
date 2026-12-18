@@ -106,7 +106,10 @@ export class StdioMcp {
     // A server that starts and then dies emits `exit`, never `error`; without
     // settling on it, an in-flight init/listTools would hang the extension
     // load for the whole turn.
-    this.child.on("exit", (code) => this.closeWithError(new Error(`MCP server exited (code ${code ?? "?"})`)));
+    this.child.on("exit", (code, signal) => {
+      const reason = signal ? `signal ${signal}` : `code ${code ?? "?"}`;
+      this.closeWithError(new Error(`MCP server exited (${reason})`));
+    });
     // A write to a dead child errors asynchronously on the stream; an
     // unhandled stream error would kill the pi process (the same hazard
     // spawnCli documents for driver-spawned children in procs.ts).

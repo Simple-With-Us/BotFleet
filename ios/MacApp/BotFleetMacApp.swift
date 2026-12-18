@@ -243,16 +243,13 @@ struct BotFleetMacApp: App {
                 .keyboardShortcut("r", modifiers: [.command])
                 .help("Refresh the connection to the fleet shown in this window")
 
-                //  The window lists the fleet's routines here (BF-2769).  A
-                //  routine is a schedule the harness keeps, so the row is off
-                //  where there is no harness to ask.
                 Button("Routines…") {
                     session.presentRoutines()
                 }
-                .disabled(!session.canManageRoutines)
+                .disabled(!session.canListRoutines)
                 .help(session.canManageRoutines
-                    ? "List, make and change this fleet's routines"
-                    : "Connect to a BotFleet Server to manage routines.")
+                    ? "Manage the routines on this connection"
+                    : session.canListRoutines ? "View routines saved on This Mac" : "Connect to view routines")
 
                 //  The window lists the fleet's resource triggers here.  A
                 //  trigger watches this computer and starts a bot's work,

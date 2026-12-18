@@ -11,7 +11,7 @@
 //
 // Usage:
 //   node server/testing/placement-worker-child.ts <fixture-config.json>
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { spawnJobProcess } from "../jobs/runner.ts";
 import { PlacementReportSpool } from "../placement-report-spool.ts";
 import { createPlacementWorkerJobs } from "../placement-worker-jobs.ts";
@@ -19,6 +19,7 @@ import { nodeHttpWorkerLink, PlacementWorkerClient } from "../placement-worker-c
 import { PlacementWorkerRuntime, type PlacementWorkerClientLike } from "../placement-worker-runtime.ts";
 import type { CapacitySample } from "../../shared/placement.ts";
 import { readFixtureConfig, readFixtureCredential } from "./placement-two-process-config.ts";
+import { writePlacementFixtureFile } from "./placement-fixture-file.ts";
 
 /** What this process saw cross the process boundary. */
 interface WorkerObservation {
@@ -164,7 +165,7 @@ async function main(): Promise<void> {
     if (!pulled.jobId) throw new Error("the controller offered this worker no assignment");
     await runtime.waitForJob(pulled.jobId);
 
-    writeFileSync(config.workerSummaryFile, `${JSON.stringify({
+    writePlacementFixtureFile(config.workerSummaryFile, `${JSON.stringify({
       pid: process.pid,
       controllerId: config.controllerId,
       workerId: config.workerId,
@@ -174,7 +175,7 @@ async function main(): Promise<void> {
       spawns: observed.spawns,
       registered: runtime.isRegistered(),
       pendingReports: spool.pending().length,
-    }, null, 2)}\n`, { mode: 0o600 });
+    }, null, 2)}\n`);
   } finally {
     clearInterval(hold);
   }

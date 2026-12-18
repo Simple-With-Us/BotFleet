@@ -15,7 +15,6 @@
 //
 // It reads no environment value and holds no credential:  the presented
 // secret stays in the worker half, and only its digest reaches this file.
-import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { PLACEMENT_WIRE_VERSION } from "../../shared/placement.ts";
 import { PlacementLeaseService } from "../placement-leases.ts";
@@ -24,6 +23,7 @@ import { openPlacementStore } from "../placement-store.ts";
 import { createWorkerRequestBoundary, type WorkerAuthorization } from "../placement-worker-auth.ts";
 import { createWorkerTransport } from "../placement-worker-routes.ts";
 import { quoteShellSegment, readFixtureConfig } from "./placement-two-process-config.ts";
+import { writePlacementFixtureFile } from "./placement-fixture-file.ts";
 import { closeWorkerServer, listenOnLoopback, readWorkerBody } from "./placement-worker-link.ts";
 
 /** The statuses a lease settles into. */
@@ -94,7 +94,7 @@ async function main(): Promise<void> {
   // The ready file is the only signal the producer waits for:  it appears
   // after the job is queued and the socket is listening, so the worker never
   // starts against a controller that is not there yet.
-  writeFileSync(config.controllerReadyFile, `${port}\n`, { mode: 0o600 });
+  writePlacementFixtureFile(config.controllerReadyFile, `${port}\n`);
 
   const deadline = Date.now() + config.timeoutMs;
   let job = leases.job(config.jobId);
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
     throw new Error(`the fixture job did not settle: ${job.status}`);
   }
 
-  writeFileSync(config.controllerSummaryFile, `${JSON.stringify({
+  writePlacementFixtureFile(config.controllerSummaryFile, `${JSON.stringify({
     pid: process.pid,
     controllerId: config.controllerId,
     workerId: config.workerId,
@@ -118,7 +118,7 @@ async function main(): Promise<void> {
     status: job.status,
     reportStatus: job.report?.status ?? null,
     exitCode: job.report?.exitCode ?? null,
-  }, null, 2)}\n`, { mode: 0o600 });
+  }, null, 2)}\n`);
 
   await closeWorkerServer(server);
   store.close();

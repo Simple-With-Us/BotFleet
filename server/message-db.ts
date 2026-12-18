@@ -30,6 +30,12 @@ export type ActiveLeafBatchRow = z.infer<typeof ActiveLeafBatchRow>;
 
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 
+// Use the same whitespace as String.trim() in both the lookup and index.
+const WRITTEN_USER_TEXT =
+  "role = 'user' AND kind = 'text' AND trim(text, " +
+  "char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, " +
+  "8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)) <> ''";
+
 let handle: DatabaseSync | null = null;
 let handlePath: string | null = null;
 
@@ -76,9 +82,18 @@ function open(): DatabaseSync {
       PRIMARY KEY (thread_id, id)
     );
     CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
+    CREATE INDEX IF NOT EXISTS messages_written_user_text ON messages(thread_id, at DESC)
+      WHERE ${WRITTEN_USER_TEXT};
     CREATE TABLE IF NOT EXISTS thread_state (
       thread_id TEXT PRIMARY KEY,
       active_leaf_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS conversation_action_receipts (
+      thread_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      leaf_id TEXT NOT NULL,
+      PRIMARY KEY (thread_id, request_id)
     );
     CREATE TABLE IF NOT EXISTS running_helpers (
       thread_id TEXT NOT NULL,
@@ -405,6 +420,23 @@ export function firstUserText(threadId: string, legacyFile: string): string | nu
   }
 }
 
+/** Latest written user text among the supplied threads, with ties left in
+ * the caller's order. Each candidate reads at most one indexed timestamp. */
+export function mostRecentlyWrittenThread(threadIds: readonly string[]): string | null {
+  if (!threadIds.length) return null;
+  const latest = db().prepare(
+    `SELECT at FROM messages WHERE thread_id = ? AND ${WRITTEN_USER_TEXT}
+      AND typeof(at) = 'integer' AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 1`,
+  );
+  let best: { threadId: string; at: number } | null = null;
+  for (const threadId of threadIds) {
+    const row = latest.get(threadId, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    if (typeof row?.at !== "number" || !Number.isSafeInteger(row.at)) continue;
+    if (!best || row.at > best.at) best = { threadId, at: row.at };
+  }
+  return best?.threadId ?? null;
+}
+
 export interface ThreadTailRows extends ThreadRows {
   /** `true` means older rows exist beyond this page; `false` means the SQL
    * read returned the complete thread. Absent for a full legacy import.
@@ -573,14 +605,35 @@ export function insertMessage(threadId: string, message: Message): void {
   syncRunningHelper(threadId, message);
 }
 
-/** Persist a new message and the branch head as one crash-safe mutation. */
-export function appendMessage(threadId: string, message: Message): void {
+export interface ConversationActionKey {
+  requestId: string;
+  fingerprint: string;
+}
+
+const ConversationActionReceipt = z.strictObject({ fingerprint: z.string(), leafId: z.string() });
+
+export function readConversationActionReceipt(threadId: string, requestId: string) {
+  const row = db().prepare(`
+    SELECT fingerprint, leaf_id AS leafId FROM conversation_action_receipts WHERE thread_id = ? AND request_id = ?
+  `).get(threadId, requestId);
+  return row ? ConversationActionReceipt.parse(row) : undefined;
+}
+
+function saveConversationActionReceipt(threadId: string, leafId: string, key: ConversationActionKey): void {
+  db().prepare(`
+    INSERT INTO conversation_action_receipts (thread_id, request_id, fingerprint, leaf_id) VALUES (?, ?, ?, ?)
+  `).run(threadId, key.requestId, key.fingerprint, leafId);
+}
+
+/** Persist a new message, the branch head, and any action receipt together. */
+export function appendMessage(threadId: string, message: Message, key?: ConversationActionKey): void {
   const database = db();
   const previousSummary = threadSummaryCache.get(threadId);
   database.exec("BEGIN IMMEDIATE");
   try {
     insertMessage(threadId, message);
     setActiveLeaf(threadId, message.id);
+    if (key) saveConversationActionReceipt(threadId, message.id, key);
     database.exec("COMMIT");
     if (previousSummary) {
       cacheThreadSummary(threadId, {
@@ -714,10 +767,24 @@ export function setActiveLeaf(threadId: string, leafId: string | null): void {
   activePathCache.delete(threadId);
 }
 
+export function switchConversationBranch(threadId: string, leafId: string, key: ConversationActionKey): void {
+  const database = db();
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    setActiveLeaf(threadId, leafId);
+    saveConversationActionReceipt(threadId, leafId, key);
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function deleteThread(threadId: string): void {
   db().prepare("DELETE FROM messages WHERE thread_id = ?").run(threadId);
   db().prepare("DELETE FROM thread_state WHERE thread_id = ?").run(threadId);
   db().prepare("DELETE FROM running_helpers WHERE thread_id = ?").run(threadId);
+  db().prepare("DELETE FROM conversation_action_receipts WHERE thread_id = ?").run(threadId);
   activePathCache.delete(threadId);
   threadSummaryCache.delete(threadId);
 }
@@ -838,11 +905,13 @@ export function pruneDeadThreads(
   let threadStateDeleted = 0;
   const deleteMessages = database.prepare("DELETE FROM messages WHERE thread_id = ?");
   const deleteState = database.prepare("DELETE FROM thread_state WHERE thread_id = ?");
+  const deleteReceipts = database.prepare("DELETE FROM conversation_action_receipts WHERE thread_id = ?");
   database.exec("BEGIN IMMEDIATE");
   try {
     for (const threadId of dead) {
       messagesDeleted += Number(deleteMessages.run(threadId).changes ?? 0);
       threadStateDeleted += Number(deleteState.run(threadId).changes ?? 0);
+      deleteReceipts.run(threadId);
     }
     database.exec("COMMIT");
     for (const threadId of dead) {

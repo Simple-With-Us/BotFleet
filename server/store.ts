@@ -22,7 +22,7 @@ import { pickBotName } from "./names.ts";
 import { redactSecretsInText } from "./redact.ts";
 import { botAvatarProfile, type BotAvatarCrop, type BotAvatarRecolorable } from "../shared/bot-avatar.ts";
 import { isSnoozeExpired, SNOOZE_UNTIL_ACTIVITY } from "../shared/thread-snooze.ts";
-import { applyArchive } from "../shared/thread-archive.ts";
+import { applyArchive, isThreadArchived } from "../shared/thread-archive.ts";
 import { withoutNestedFallbacks } from "../shared/model-limits.ts";
 import type { BotVoices } from "../shared/bot-voice.ts";
 import type { SignInRequestCardData } from "../shared/sign-in-request.ts";
@@ -303,6 +303,19 @@ export interface GroupTaskRecord {
   pinnedMessageId?: string;
   /** Explicit App binding preserved when a private task moves into a room. */
   workspaceContext?: TaskWorkspaceContext;
+}
+
+type TaskFallback = "recently-written" | "task-order";
+
+/** Deletion reopens a visible conversation. Internal merges preserve their
+ * established ordering while they fold multiple tasks into a destination. */
+function replacementTask<T extends Pick<GroupTaskRecord, "threadId" | "archivedAt">>(
+  remaining: readonly T[], fallback: TaskFallback,
+): T | undefined {
+  if (fallback === "task-order") return remaining[0];
+  const visible = remaining.filter((task) => !isThreadArchived(task.archivedAt));
+  const recent = mdb.mostRecentlyWrittenThread(visible.map((task) => task.threadId));
+  return visible.find((task) => task.threadId === recent) ?? visible[0] ?? remaining[0];
 }
 
 /** A room: a shared thread where several bots + the user talk. Plain
@@ -1803,7 +1816,7 @@ export class Store {
       into.automationKeyAliases = aliases.size > 0 ? [...aliases] : undefined;
     }
 
-    return this.deleteTask(botId, fromThreadId);
+    return this.deleteTask(botId, fromThreadId, "task-order");
   }
 
   /** Fold one of a room's conversations into another.  Direct-message
@@ -1835,7 +1848,7 @@ export class Store {
       ]);
     }
 
-    return this.deleteGroupTask(groupId, fromThreadId);
+    return this.deleteGroupTask(groupId, fromThreadId, "task-order");
   }
 
   /** Fold every extra bot and room conversation into the active thread.
@@ -2035,14 +2048,16 @@ export class Store {
     return { group, bot };
   }
 
-  deleteGroupTask(groupId: string, threadId: string): GroupRecord | null {
+  deleteGroupTask(groupId: string, threadId: string, fallback: TaskFallback = "recently-written"): GroupRecord | null {
     const group = this.group(groupId);
     if (!group || group.dm || !group.tasks || group.tasks.length < 2) return null;
     if (!group.tasks.some((task) => task.threadId === threadId)) return null;
-    group.tasks = group.tasks.filter((task) => task.threadId !== threadId);
+    const remaining = group.tasks.filter((task) => task.threadId !== threadId);
+    if (!remaining.length) return null;
+    const next = group.threadId === threadId ? replacementTask(remaining, fallback) : undefined;
+    group.tasks = remaining;
     this.deleteThreadRecord(threadId);
-    if (group.threadId === threadId) {
-      const next = group.tasks[0]!;
+    if (next) {
       group.threadId = next.threadId;
       group.pinnedCwd = next.pinnedCwd;
       group.pinnedMessageId = next.pinnedMessageId;
@@ -2432,7 +2447,7 @@ export class Store {
    * source's role, automationSource, and sender. A branched delegation is
    * rerun directly, not mirrored into its former bot-to-bot channel, so it
    * must not claim a peer-thread link to an exchange that never happened. */
-  branchMessage(threadId: string, sourceId: string, text: string): Message | null {
+  branchMessage(threadId: string, sourceId: string, text: string, key?: mdb.ConversationActionKey): Message | null {
     const t = this.thread(threadId);
     const source = t.messages.find((m) => m.id === sourceId);
     // A recorded utterance keeps its original bytes and recognition result.
@@ -2454,7 +2469,7 @@ export class Store {
         !isDelegationMessage({ role: source.role, text: source.text, automationSource: source.automationSource })
         ? { ...source.comm } : undefined,
     };
-    mdb.appendMessage(threadId, full);
+    mdb.appendMessage(threadId, full, key);
     t.messages.push(full);
     this.threads.recordAppend(threadId);
     t.activeLeafId = full.id;
@@ -2464,19 +2479,33 @@ export class Store {
 
   /** Point the visible conversation at the branch containing `messageId`,
    * descending to that branch's most recently active leaf. */
-  setActiveLeaf(threadId: string, messageId: string): string | null {
+  setActiveLeaf(threadId: string, messageId: string, key?: mdb.ConversationActionKey): string | null {
     const t = this.thread(threadId);
-    if (!t.messages.some((m) => m.id === messageId)) return null;
-    let cur = messageId;
-    for (;;) {
-      const children = t.messages.filter((m) => m.parentId === cur);
-      if (!children.length) break;
-      cur = children.reduce((a, b) => (b.at >= a.at ? b : a)).id;
+    let found = false;
+    const newestChild = new Map<string, Message>();
+    for (const row of t.messages) {
+      if (row.id === messageId) found = true;
+      if (row.parentId == null) continue;
+      const previous = newestChild.get(row.parentId);
+      // Match the old descent: a later row wins ties in insertion order.
+      if (!previous || row.at >= previous.at) newestChild.set(row.parentId, row);
     }
-    t.activeLeafId = cur;
-    mdb.setActiveLeaf(threadId, cur);
-    this.emit({ type: "thread", threadId, activeLeafId: cur });
-    return cur;
+    if (!found) return null;
+    let cur = messageId;
+    const visited = new Set<string>();
+    while (!visited.has(cur)) {
+      visited.add(cur);
+      const child = newestChild.get(cur);
+      if (!child) {
+        if (key) mdb.switchConversationBranch(threadId, cur, key);
+        else mdb.setActiveLeaf(threadId, cur);
+        t.activeLeafId = cur;
+        this.emit({ type: "thread", threadId, activeLeafId: cur });
+        return cur;
+      }
+      cur = child.id;
+    }
+    return null;
   }
 
   /** A restart drops the in-memory helper tracker.  Any card still marked
@@ -3510,16 +3539,25 @@ export class Store {
     this.emit({ type: "bot", botId });
   }
 
-  /** Delete a task and its transcript. A bot always keeps one. */
-  deleteTask(botId: string, threadId: string): BotRecord | null {
+  /** Delete a task and its transcript while keeping at least one task.
+   * Merges keep their established fallback order. */
+  deleteTask(
+    botId: string,
+    threadId: string,
+    fallback: TaskFallback = "recently-written",
+  ): BotRecord | null {
     const bot = this.bot(botId);
     if (!bot || !bot.tasks || bot.tasks.length < 2) return null;
     if (!bot.tasks.some((t) => t.threadId === threadId)) return null;
-    bot.tasks = bot.tasks.filter((t) => t.threadId !== threadId);
+
+    const remaining = bot.tasks.filter((t) => t.threadId !== threadId);
+    if (!remaining.length) return null;
+    const next = bot.threadId === threadId ? replacementTask(remaining, fallback) : undefined;
+    bot.tasks = remaining;
     this.deleteThreadRecord(threadId);
-    if (bot.threadId === threadId) {
-      bot.threadId = bot.tasks[0]!.threadId;
-      bot.resumeCursors = { ...bot.tasks[0]!.resumeCursors };
+    if (next) {
+      bot.threadId = next.threadId;
+      bot.resumeCursors = { ...next.resumeCursors };
     }
     this.saveBots();
     this.emit({ type: "bot", botId });

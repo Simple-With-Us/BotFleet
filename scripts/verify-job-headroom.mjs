@@ -9,6 +9,7 @@ import { DEFAULT_ADMISSION } from "../server/jobs/admission.ts";
 import { DEFAULT_JOBS_SETTINGS, JobRegistry } from "../server/jobs/registry.ts";
 import { readExitFile, spawnJobProcess } from "../server/jobs/runner.ts";
 import { createHostResourcesResponder, ownCgroupDirectory } from "../server/host-resources.ts";
+import { JOB_MEMORY_LIMIT_REASON, jobExitChip, jobStatusLine } from "../shared/jobs.ts";
 
 const CGROUP_ROOT = "/sys/fs/cgroup/";
 const CPU_QUOTA_PERCENT = 10;
@@ -97,9 +98,9 @@ export function verifyFixtureStop(terminal, exitFileCode) {
   if (terminal.code !== FIXTURE_OOM_SENTINEL || terminal.signal !== null || exitFileCode !== FIXTURE_OOM_SENTINEL) {
     throw new Error("The actual job wrapper did not return the fixture's memory-stop status");
   }
-  // The Python workload returns this sentinel after the verified kernel kill.
-  // It carries no implication about how the production registry classifies it.
-  return { evidence: "local cgroup OOM kill", wrapperExitCode: terminal.code, grandchildSignal: "SIGKILL" };
+  // The wrapper sentinel only corroborates its own completion. The registry
+  // needs the launcher's independent kernel observation to classify the stop.
+  return terminal.code;
 }
 
 export function fixtureJobRegistry(scratch, spawn) {
@@ -187,11 +188,12 @@ if child == 0:
         print(str(error), file=sys.stderr, flush=True)
         os._exit(2)
 
-write_marker("ready", {"ps": [os.getpid(), child]})
+write_marker("ready", {})
+# Keep the child wait status available in /proc until the supervisor reads it.
+os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+wait_for("collected")
 _, status = os.waitpid(child, 0)
 exit_status = os.waitstatus_to_exitcode(status)
-write_marker("result", {"grandchildStatus": exit_status})
-wait_for("collected")
 sys.exit(${FIXTURE_OOM_SENTINEL} if exit_status == -9 else 1)
 `;
 
@@ -261,6 +263,25 @@ function unitCommand(unit, scratch) {
   ].map(shellQuote).join(" ");
 }
 
+export function parseUnitIdentity(stdout) {
+  const fields = stdout.trim().split("\n").map((line) => /^([A-Za-z]+)=(.+)$/.exec(line));
+  if (fields.length !== 3 || fields.some((parts) => !parts)) throw new Error("Missing systemd job unit identity");
+  const identity = z.strictObject({
+    MainPID: kernelUnsigned.refine((pid) => pid > 1),
+    ControlGroup: z.string().regex(/^\/[^\n]+$/),
+    InvocationID: z.string().regex(/^[\da-f]{32}$/i),
+  }).parse(Object.fromEntries(fields.map(([, key, value]) => [key, value])));
+  return { mainPid: identity.MainPID, controlGroup: identity.ControlGroup, invocationId: identity.InvocationID };
+}
+
+function inspectUnit(unit, env) {
+  const result = spawnSync("/usr/bin/systemctl", ["--user", "show", "--no-pager", "--property=MainPID,ControlGroup,InvocationID", "--", unit], {
+    env, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 1_000,
+  });
+  if (result.status !== 0) throw new Error("The user manager could not identify the fixture unit");
+  return parseUnitIdentity(result.stdout);
+}
+
 async function exercise(signal) {
   if (process.platform !== "linux") throw new Error("This fixture requires Linux with systemd and cgroup v2");
   const uid = process.getuid();
@@ -276,6 +297,7 @@ async function exercise(signal) {
   let log;
   let exitPath;
   let child;
+  let memoryObservation;
   let exit;
   let jobId;
   let complete = false;
@@ -291,10 +313,6 @@ async function exercise(signal) {
     }
     throw new Error("Timed out collecting the isolated fixture results");
   };
-  const marker = (name) => until(() => {
-    const path = join(scratch, name);
-    return existsSync(path) ? JSON.parse(read(path)) : undefined;
-  });
 
   try {
     signal.throwIfAborted();
@@ -302,9 +320,12 @@ async function exercise(signal) {
     registry = fixtureJobRegistry(scratch, (spec) => {
       log = spec.logPath;
       exitPath = spec.exitPath;
-      const spawned = spawnJobProcess({ ...spec, env: { ...env, BOTFLEET_JOB_ID: spec.env.BOTFLEET_JOB_ID }, cpuSeconds: 8, shell: "/bin/sh" });
+      const spawned = spawnJobProcess({ ...spec, env: { ...env, BOTFLEET_JOB_ID: spec.env.BOTFLEET_JOB_ID }, cpuSeconds: 8, shell: "/bin/sh" }, {
+        name: unit, inspect: () => inspectUnit(unit, env),
+      });
       if (spawned.ok) {
         child = spawned.child;
+        memoryObservation = spawned.memoryObservation;
         child.once("exit", (code, childSignal) => { exit = { code, signal: childSignal }; });
         child.once("error", (error) => { exit = { code: null, signal: error.code ?? "spawn failed" }; });
       }
@@ -317,19 +338,18 @@ async function exercise(signal) {
     jobId = started.job.id;
     const hostId = started.job.host;
     if (!hostId?.startsWith("server:")) throw new Error("The registry did not create an isolated Linux job");
-    const { ps } = await marker("ready");
-    if (!Array.isArray(ps) || ps.length !== 2 || ps[0] === ps[1] || !ps.every((pid) => Number.isSafeInteger(pid) && pid > 1)) {
-      throw new Error("Invalid fixture process ownership record");
-    }
-    const [jobPid, grandchildPid] = ps;
+    await until(() => existsSync(join(scratch, "ready")) ? true : undefined);
+    const baseline = memoryObservation?.captureBaseline();
+    if (!baseline) throw new Error("Could not bind the job and its workload to their dedicated kernel cgroup");
+    const { mainPid: jobPid, workloadPid: grandchildPid } = baseline;
     const cgroup = read(`/proc/${jobPid}/cgroup`);
     const directory = fixtureCgroup(cgroup, mountinfo, supervisorCgroup, unit);
     const jobMountinfo = read(`/proc/${jobPid}/mountinfo`);
-    if (ownCgroupDirectory(cgroup, jobMountinfo) !== directory) {
+    if (baseline.directory !== directory || ownCgroupDirectory(cgroup, jobMountinfo) !== directory) {
       throw new Error("The fixture job and supervisor resolve different cgroup paths");
     }
     const identity = groupIdentity(directory);
-    assertMembers(directory, ps);
+    assertMembers(directory, [jobPid, grandchildPid]);
     const grandchildProc = read(`/proc/${grandchildPid}/status`);
     if (read(`/proc/${grandchildPid}/cgroup`) !== cgroup || !new RegExp(`^PPid:[ \\t]+${jobPid}$`, "m").test(grandchildProc)) {
       throw new Error("The allocator is not a child of the fixture job in its cgroup");
@@ -346,8 +366,7 @@ async function exercise(signal) {
     }
     writeFileSync(join(scratch, "run"), "", { mode: 0o600, flag: "wx" });
 
-    const { grandchildStatus } = await marker("result");
-    assertMembers(directory, [jobPid]);
+    const grandchildStatus = await until(() => memoryObservation.captureWorkloadStop());
     const after = readCounters(readGroup);
     if (groupIdentity(directory) !== identity || read("/proc/self/cgroup") !== supervisorCgroup) {
       throw new Error("The fixture cgroup or the supervisor's scope changed during the test");
@@ -361,13 +380,30 @@ async function exercise(signal) {
     writeFileSync(join(scratch, "collected"), "", { mode: 0o600, flag: "wx" });
     const terminal = await until(() => exit);
     const exitFileCode = readExitFile(exitPath);
-    const fixtureStop = verifyFixtureStop(terminal, exitFileCode);
+    const wrapperExitCode = verifyFixtureStop(terminal, exitFileCode);
     const registryClassification = observeJobClassification(registry.get(jobId), jobId, exitFileCode);
+    if (registryClassification.status !== "killed" || registryClassification.killedBy !== "limit"
+        || registryClassification.reason !== JOB_MEMORY_LIMIT_REASON || registryClassification.signal !== "SIGKILL") {
+      throw new Error("The registry did not classify the observed job-local memory kill");
+    }
+    const reopened = fixtureJobRegistry(scratch, () => { throw new Error("The reopened fixture must not start work"); });
+    try {
+      const persistedJob = reopened.get(jobId);
+      const persisted = observeJobClassification(persistedJob, jobId, exitFileCode);
+      if (JSON.stringify(persisted) !== JSON.stringify(registryClassification)) {
+        throw new Error("The job-local memory classification did not survive reopening the registry");
+      }
+      if (jobExitChip(persistedJob) !== "Memory limit reached"
+        || !jobStatusLine(persistedJob, Date.now()).includes("stopped by: memory limit")) {
+        throw new Error("The reopened job does not display its memory limit stop");
+      }
+    } finally { reopened.dispose(); }
     await until(() => existsSync(directory) ? undefined : true, { allowTerminal: true });
     complete = true;
     return {
       kind: "isolated-job-cgroup", unit, runtimeLimitSeconds: RUNTIME_LIMIT_SECONDS, limits, before, after, delta,
-      fixtureStop, registryClassification,
+      fixtureStop: { evidence: "local cgroup OOM kill", wrapperExitCode, grandchildSignal: registryClassification.signal },
+      registryClassification, registryClassificationPersisted: true,
       resourceReadback: { fixtureJobBefore: resourceBefore, fixtureJobAfter: resourceAfter, supervisor: supervisorReadback },
       supervisor: { pid: process.pid, outsideJobCgroup: true, survived: true },
       unitCollected: true, productionJobEnforcementVerified: false,
