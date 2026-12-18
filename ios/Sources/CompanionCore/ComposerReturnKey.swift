@@ -33,4 +33,16 @@ public enum ComposerReturnKey: String, CaseIterable, Sendable, Codable {
     public func sendsOnReturn(shiftHeld: Bool) -> Bool {
         self == .sendsMessage && !shiftHeld
     }
+
+    public enum Action: Equatable, Sendable {
+        case submit, consume, passToEditor
+    }
+
+    /// A repeated submit key must not edit a /new draft while a read or
+    /// insertion owns it.  Explicit newline gestures still belong to the editor.
+    public func action(shiftHeld: Bool, canSend: Bool, newConversation: Bool) -> Action {
+        guard sendsOnReturn(shiftHeld: shiftHeld) else { return .passToEditor }
+        if canSend { return .submit }
+        return newConversation ? .consume : .passToEditor
+    }
 }
