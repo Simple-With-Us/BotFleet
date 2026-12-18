@@ -3597,9 +3597,14 @@ final class Session: ObservableObject {
 
     func markRead(in target: TranscriptTarget) async {
         guard isCurrentTranscript(target) else { return }
+        let nativeThreadId = state.conversationBranchesSupported ? nil : target.threadID
+        if nativeThreadId != nil, case let .bot(id) = target.owner {
+            guard let current = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  current.threadId.utf8.elementsEqual(target.threadID.utf8), current.hidden != true else { return }
+        }
         await perform(quietly: true, from: target.route) {
             switch target.owner {
-            case .bot(let id): try await $0.markRead(botId: id)
+            case .bot(let id): try await $0.markRead(botId: id, nativeThreadId: nativeThreadId)
             case .room(let id): try await $0.markRead(roomId: id)
             }
         }

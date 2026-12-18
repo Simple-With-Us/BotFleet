@@ -891,6 +891,22 @@ public actor DatabaseService {
         for continuation in profileObservers.values { continuation.yield(profile) }
     }
 
+    /// A phone can acknowledge only the displayed main conversation.
+    func markPairedNativeBotRead(
+        botId: String, threadId: String, authorization: NativeBotProfileAuthorization
+    ) throws {
+        try authorization.perform {
+            guard let current = try nativeBotOrganizationRecords(id: botId).first?.bot,
+                  current.id.utf8.elementsEqual(botId.utf8), current.hidden != true,
+                  current.threadId.utf8.elementsEqual(threadId.utf8) else {
+                throw NativeBotOrganizationError.unavailable
+            }
+            if current.unread {
+                _ = try changeNativeBotOrganization(current, patch: .init(unread: false))
+            }
+        }
+    }
+
     func changeNativeBotOrganization(_ original: Bot, patch: BotOrganizePatch) throws -> Bot {
         guard patch.pinnedMessageId == nil, patch.chiefOfStaff == nil else {
             throw NativeBotOrganizationError.unsupportedChange
@@ -973,12 +989,12 @@ public actor DatabaseService {
             case .clear:
                 name = nil
             }
-            let sectionKey = name.map { Data($0.utf8) }
-            if current.chiefOfStaff == true, BotOrganize.normalizedSection(current.section).map({ Data($0.utf8) }) != sectionKey {
+            // Match the sidebar's canonical String equality for display sections.
+            if current.chiefOfStaff == true, BotOrganize.normalizedSection(current.section) != name {
                 let roster = try nativeBotOrganizationRecords()
                 if roster.contains(where: { candidate in
                     !candidate.bot.id.utf8.elementsEqual(current.id.utf8) && candidate.bot.chiefOfStaff == true
-                        && BotOrganize.normalizedSection(candidate.bot.section).map { Data($0.utf8) } == sectionKey
+                        && BotOrganize.normalizedSection(candidate.bot.section) == name
                 }) {
                     throw NativeBotOrganizationError.chiefConflict
                 }
