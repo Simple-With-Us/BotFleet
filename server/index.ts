@@ -19539,7 +19539,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const threadId = url.searchParams.get("threadId");
       if (threadId !== null && !/^[\w-]+$/.test(threadId)) return json(res, 400, { error: "threadId must be an id" });
       const jobs = jobRegistry.list(threadId === null ? {} : { threadId }).filter((job) => threadIsKnown(job.threadId));
-      return json(res, 200, { jobs });
+      return json(res, 200, { jobs, supportsConfirmedStop: true });
     }
     if (method === "POST" && path === "/api/jobs/stop") {
       const body = await readBody(req);
@@ -19574,10 +19574,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       if (method === "POST" && action === "/stop") {
         if (!isJobActive(job)) return json(res, 409, { error: "the job already ended", job });
-        // The owner's Stop: SIGTERM, then SIGKILL after 5 s.  Answered at
-        // once; the frame shows `stopping`, then `killed`.
-        void jobRegistry.kill(jobId, "owner");
-        return json(res, 202, { job: jobRegistry.get(jobId) });
+        // A 409 means the job already ended to older clients.  Keep a refusal
+        // distinct even if the controller still reports the same active job.
+        const decision = await jobRegistry.requestOwnerStop(jobId);
+        if (!decision.ok || !decision.job) {
+          return json(res, 422, { accepted: false, error: "The computer could not confirm this stop request." });
+        }
+        return json(res, 202, { accepted: true, job: decision.job });
       }
       return json(res, 405, { error: "method not allowed" });
     }

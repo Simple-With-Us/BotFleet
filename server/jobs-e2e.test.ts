@@ -275,9 +275,11 @@ posixOnly("background jobs on an HTTP-lane bot", () => {
       expect(await waitForIdle(bot.id)).toBeTruthy();
       const long = await until(async () => (await jobsOf(bot.threadId)).find((job) => job.status === "running" && job.id !== retry!.id));
       expect(long, `the second job never ran. stderr:\n${stderr}`).toBeTruthy();
+      expect((await api("GET", "/api/jobs")).body.supportsConfirmedStop).toBe(true);
       const requestsBeforeStop = chatRequests().length;
       const stopped = await api("POST", `/api/jobs/${long!.id}/stop`);
       expect(stopped.status).toBe(202);
+      expect(stopped.body).toMatchObject({ accepted: true, job: { id: long!.id, threadId: bot.threadId, botId: bot.id, startedAt: long!.startedAt } });
       const killedFrame = await until(() =>
         frames.find((frame) => frame.jobs.some((job) => job.id === long!.id && job.status === "killed")),
       );

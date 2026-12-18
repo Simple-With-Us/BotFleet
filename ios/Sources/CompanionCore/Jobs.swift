@@ -364,17 +364,19 @@ public struct MacJobOutputTarget: Identifiable, Sendable {
 /// left out rather than failing the list.
 public struct JobListResponse: Decodable, Sendable {
     public var jobs: [JobSnapshot]
+    public var supportsConfirmedStop: Bool
 
     private struct Lossy: Decodable {
         let value: JobSnapshot?
         init(from decoder: Decoder) throws { value = try? JobSnapshot(from: decoder) }
     }
 
-    private enum CodingKeys: String, CodingKey { case jobs }
+    private enum CodingKeys: String, CodingKey { case jobs, supportsConfirmedStop }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         jobs = try container.decodeIfPresent([Lossy].self, forKey: .jobs)?.compactMap(\.value) ?? []
+        supportsConfirmedStop = (try? container.decode(Bool.self, forKey: .supportsConfirmedStop)) ?? false
     }
 }
 

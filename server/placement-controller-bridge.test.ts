@@ -20,7 +20,7 @@ import { removeTempDir } from "./testing/cleanup.ts";
 import { openControllerEpochStore } from "./placement-identity.ts";
 import { PlacementLeaseService } from "./placement-leases.ts";
 import { PlacementModeStore } from "./placement-mode-store.ts";
-import { PlacementPayloadSpool } from "./placement-payloads.ts";
+import { PLACEMENT_QUEUE_WINDOW_MS, PlacementPayloadSpool } from "./placement-payloads.ts";
 import { openPlacementStore, type PlacementStore } from "./placement-store.ts";
 import { PlacementControllerBridge, type PlacementBridgeView } from "./placement-controller-bridge.ts";
 import { DEFAULT_JOBS_SETTINGS, JobRegistry, type JobRegistryDeps } from "./jobs/registry.ts";
@@ -62,7 +62,7 @@ afterEach(async () => {
 
 /** The bridge over a real lease service, with the mode record written the
  *  way the owner writes it. */
-function fixture(options: { mode?: "localOnly" | "serverFirst"; acknowledge?: boolean; durableJobs?: boolean } = {}) {
+function fixture(options: { mode?: "localOnly" | "serverFirst"; acknowledge?: boolean; durableJobs?: boolean; now?: () => number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bf-placement-bridge-"));
   made.push(dir);
   const authority = options.durableJobs ? openPlacementStore(dir, controllerId) : undefined;
@@ -74,6 +74,7 @@ function fixture(options: { mode?: "localOnly" | "serverFirst"; acknowledge?: bo
     controllerStore: epochStore,
     store: authority,
     payloads: authority ? new PlacementPayloadSpool(dir) : undefined,
+    now: options.now,
   });
   const store = new PlacementModeStore(join(dir, "jobs"), {
     controller: () => leases.controller(),
@@ -747,6 +748,19 @@ describe("the registry under the bridge", () => {
     expect(await registry.kill(job.id, "owner")).toEqual({ ok: false, job: null, error: "no such job" });
   });
 
+  it("refuses an owner stop if the queued job expires during the decision", async () => {
+    let now = Date.now();
+    const { bridge } = fixture({ durableJobs: true, now: () => now });
+    const { registry, root, children } = registryHarness({ placementBridge: bridge });
+    const started = registry.start({ botId: "bot_1", threadId: "thread_1", command: "true", cwd: root, onComplete: "notice" });
+    if (!started.ok) throw new Error(started.error);
+    const { id } = started.job;
+    expect(registry.get(id)).toMatchObject({ id, status: "queued" });
+    now += PLACEMENT_QUEUE_WINDOW_MS;
+    expect(await registry.requestOwnerStop(id)).toMatchObject({ ok: false, job: { id, status: "lost" } });
+    expect(children).toHaveLength(0);
+  });
+
   it("shows a leased Stop as pending until its worker reports the result", async () => {
     const { bridge, leases } = fixture({ durableJobs: true });
     const { registry, root, children } = registryHarness({ placementBridge: bridge });
@@ -766,7 +780,7 @@ describe("the registry under the bridge", () => {
     expect(heartbeat(3, [leaseId])).toMatchObject({ ok: true });
     expect(registry.get(job.id)).toMatchObject({ status: "running", host: macHost, leaseId, epoch: fence.epoch });
 
-    expect(await registry.kill(job.id, "owner")).toMatchObject({ ok: true, job: { status: "stopping", reason: "Stopped by the owner" } });
+    expect(await registry.requestOwnerStop(job.id)).toMatchObject({ ok: true, job: { status: "stopping", reason: "Stopped by the owner" } });
     expect(heartbeat(4, [leaseId])).toMatchObject({ reply: { pendingStops: [leaseId] } });
     const held = { ...worker, jobId: job.id, leaseId };
     expect(leases.stopReceipt(held)).toMatchObject({ reply: { accepted: true } });
