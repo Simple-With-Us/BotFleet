@@ -116,6 +116,86 @@ struct NativeMacChatAttachmentTests {
         #expect(ChatAttachments.split(prompt).images.count == 1)
     }
 
+    private func streamingMessageFile(in base: URL) async throws -> (
+        store: NativeMacChatAttachmentStore, saved: URL, message: Message, bytes: Data
+    ) {
+        let directory = base.appendingPathComponent("attachments", isDirectory: true)
+        let store = NativeMacChatAttachmentStore(directory: directory)
+        let bytes = Data(repeating: 65, count: 512 * 1_024)
+            + Data(repeating: 66, count: 512 * 1_024) + Data([67, 68, 69])
+        let batch = try await store.save([PendingChatAttachment(name: "report.txt", mime: "text/plain", data: bytes)])
+        let attached = try #require(batch.attachments.first)
+        let saved = URL(fileURLWithPath: attached.path)
+        var message = Message(id: "message-a", role: .bot, kind: .text, at: 1)
+        message.text = ChatAttachments.composeMessage(
+            text: "Report", attachments: [.init(kind: .file, path: "/api/attachments/\(saved.lastPathComponent)")]
+        )
+        return (store, saved, message, bytes)
+    }
+
+    @Test @MainActor func messageFileReportsPartialProgressAndReturnsExactBytes() async throws {
+        let base = try fixtureDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fixture = try await streamingMessageFile(in: base)
+        var samples: [(received: Int, total: Int)] = []
+
+        let result = try await fixture.store.messageFile(
+            named: fixture.saved.lastPathComponent, threadId: "thread-a", referencedBy: fixture.message
+        ) { received, total in
+            samples.append((received, total))
+        }
+
+        #expect(result?.data == fixture.bytes)
+        #expect(result?.mime == "text/plain")
+        #expect(samples.map(\.received) == [0, 512 * 1_024, 1_024 * 1_024])
+        #expect(samples.allSatisfy { $0.total == fixture.bytes.count })
+    }
+
+    @Test @MainActor func messageFileCancellationStopsAfterFirstPartialSample() async throws {
+        let base = try fixtureDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fixture = try await streamingMessageFile(in: base)
+        var samples: [Int] = []
+
+        let download = Task {
+            try await fixture.store.messageFile(
+                named: fixture.saved.lastPathComponent, threadId: "thread-a", referencedBy: fixture.message
+            ) { received, _ in
+                samples.append(received)
+                if received > 0 {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+
+        await #expect(throws: CancellationError.self) { _ = try await download.value }
+        #expect(samples == [0, 512 * 1_024])
+    }
+
+    @Test @MainActor func messageFileRejectsAReplacementDuringPartialProgress() async throws {
+        let base = try fixtureDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fixture = try await streamingMessageFile(in: base)
+        let replacement = Data(repeating: 90, count: fixture.bytes.count)
+        var replaced = false
+
+        let result = try await fixture.store.messageFile(
+            named: fixture.saved.lastPathComponent, threadId: "thread-a", referencedBy: fixture.message
+        ) { received, _ in
+            guard received > 0, !replaced else { return }
+            do {
+                try replacement.write(to: fixture.saved, options: .atomic)
+                replaced = true
+            } catch {
+                Issue.record("Could not replace the attachment fixture: \(error)")
+            }
+        }
+
+        #expect(replaced)
+        #expect(try Data(contentsOf: fixture.saved) == replacement)
+        #expect(result == nil)
+    }
+
     @Test func messageFilesRejectLinksNonregularFilesAndOverLimitData() async throws {
         let base = try fixtureDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: base) }

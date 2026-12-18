@@ -216,7 +216,8 @@ public struct NativeMacChatAttachmentStore: Sendable {
     /// The caller has already pinned this content to an owned database row.
     /// Only this store's own file entries can satisfy the stored reference.
     @concurrent func messageFile(
-        named name: String, threadId: String, referencedBy message: Message
+        named name: String, threadId: String, referencedBy message: Message,
+        progress: ConversationAttachmentProgressHandler? = nil
     ) async throws -> (data: Data, mime: String)? {
         guard let mime = ConversationAttachment.mime(for: name) else { return nil }
         let paths = [directory.appendingPathComponent(name).path, "/api/attachments/\(name)"]
@@ -232,7 +233,24 @@ public struct NativeMacChatAttachmentStore: Sendable {
         defer { try? handle.close() }
         guard let original = messageFileMetadata(descriptor, name: name, in: parent),
               original.st_size > 0, original.st_size <= off_t(ChatAttachments.fileMaxBytes) else { return nil }
-        let data = try MacSelectedAttachment.readBoundedFile(handle, size: original.st_size, limit: ChatAttachments.fileMaxBytes)
+        let size = Int(original.st_size)
+        var data = Data()
+        data.reserveCapacity(size)
+        await progress?(0, size)
+        while data.count < size {
+            try Task.checkCancellation()
+            let block = 512 * 1_024
+            let count = min(block - data.count % block, size - data.count)
+            guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { return nil }
+            data.append(chunk)
+            // The window reports completion only after file and message revalidation.
+            if data.count < size, data.count.isMultiple(of: block), let progress {
+                try Task.checkCancellation()
+                await progress(data.count, size)
+            }
+        }
+        try Task.checkCancellation()
+        if let excess = try handle.read(upToCount: 1), !excess.isEmpty { return nil }
         try Task.checkCancellation()
         guard data.count == Int(original.st_size),
               let current = messageFileMetadata(descriptor, name: name, in: parent),
