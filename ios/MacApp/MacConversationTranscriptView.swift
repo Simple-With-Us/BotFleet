@@ -426,7 +426,7 @@ struct MacConversationTranscriptView: View {
     @ViewBuilder
     private func transcriptRow(
         _ item: TranscriptItem,
-        replyTarget: (Message) -> ReplyTarget?,
+        replyTarget: @escaping (Message) -> ReplyTarget?,
         messageIndices: [String: Int],
         projection: MacConversationProjection,
         versionGroups: MacVersionGroups,
@@ -465,7 +465,6 @@ struct MacConversationTranscriptView: View {
             let context = session.conversationContext(
                 for: message, threadId: threadId, projection: projection, versionGroups: versionGroups
             )
-            let replyAction: (() -> Void)? = replyTarget(message).map { reply in { openReply(reply) } }
             let bubble = MacMessageBubbleView(
                 message: message,
                 target: target,
@@ -492,7 +491,9 @@ struct MacConversationTranscriptView: View {
                 onConversationAction: { action in
                     Task { await session.performConversationAction(action, context: context, target: target) }
                 },
-                onReply: replyAction
+                makeReplyAction: {
+                    replyTarget(message).map { reply in { openReply(reply) } }
+                }
             )
             let isUser = message.role == .user
             VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {

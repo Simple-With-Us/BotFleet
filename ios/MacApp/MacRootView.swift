@@ -2250,7 +2250,8 @@ struct MacMessageBubbleView: View {
     var actionContext: MacConversationActionContext?
     /// Runs one conversation action against the harness.
     var onConversationAction: ((MacConversationAction) -> Void)?
-    var onReply: (() -> Void)?
+    // Build the exact quote only when a menu or accessibility action asks for it.
+    var makeReplyAction: (() -> (() -> Void)?)?
 
     @State private var editRequest: MacMessageEditRequest?
     @State private var replyMarkdownDocument: ReplyMarkdownDocument?
@@ -2312,7 +2313,7 @@ struct MacMessageBubbleView: View {
                         in: RoundedRectangle(cornerRadius: isUser ? 10 : 12)
                     )
                     .contextMenu {
-                        if let onReply {
+                        if let onReply = makeReplyAction?() {
                             Button("Reply…", systemImage: "arrowshape.turn.up.left", action: onReply)
                         }
                         let raw = shownText
@@ -2379,7 +2380,7 @@ struct MacMessageBubbleView: View {
                         }
                     }
                     .accessibilityActions {
-                        if let onReply {
+                        if let onReply = makeReplyAction?() {
                             Button("Reply…", action: onReply)
                         }
                         if ReplyMarkdownDocument.canSave(message) {

@@ -162,12 +162,16 @@ final class NativeMessageReplyTests: XCTestCase {
         state.apply(.messagePatch(threadId: bot.threadId, message: approval))
         XCTAssertNil(NativeMessageReply.Index(bot: bot, state: state).target(for: source))
 
+        let openReply = try XCTUnwrap(NativeMessageReply.Index(bot: bot, state: initial).target(for: source))
+        XCTAssertTrue(openReply.isWaitingForIdle(in: state))
         approval.card?.answered = "Allow Once"
         state.apply(.messagePatch(threadId: bot.threadId, message: approval))
         let index = NativeMessageReply.Index(bot: bot, state: state)
         XCTAssertEqual(index.target(for: source)?.leafID, source.id)
         XCTAssertNil(index.target(for: notice))
         XCTAssertNil(index.target(for: approval))
+        XCTAssertFalse(openReply.isWaitingForIdle(in: state))
+        XCTAssertTrue(openReply.isCurrent(bot: bot, state: state))
     }
 
     func testReplyTargetsOnlyPlainUnqueuedUserOrBotText() throws {
