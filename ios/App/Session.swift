@@ -131,6 +131,9 @@ final class Session: ObservableObject {
     private var voiceTask: Task<Void, Never>?
     private var voiceGeneration = UUID()
     private var voicePlayer: AVAudioPlayer?
+    private var replyVoiceThreadID: String?
+    private var replyVoicePause: VoicePlaybackPause?
+    private var resumeHostedClip = false
     /// Completion of the hosted clip that is playing.  Held so stopVoice()
     /// can end the wait: AVAudioPlayer.stop() sends no delegate callback.
     private var voicePlayback: ClipPlayback?
@@ -146,6 +149,8 @@ final class Session: ObservableObject {
     /// screenshot with no paired computer.  Nil everywhere else.
     private var previewVoiceOptions: [Voice]?
     @Published private(set) var speakingMessageId: String?
+    @Published private(set) var voiceReplyPaused = false
+    @Published private(set) var speakingDraftOwner: UUID?
 
     @Published private(set) var nativeChatTextOnly: Bool?
     @Published private(set) var supportsNativeBotProfile = false
@@ -184,6 +189,7 @@ final class Session: ObservableObject {
                 }
             }
             if hostChanged {
+                if previousPairing != nil, nextPairing != nil, voiceTask != nil { stopVoice() }
                 resetAvatarCache()
                 vmHostGeneration &+= 1
                 localVmStatus = nil
@@ -291,6 +297,7 @@ final class Session: ObservableObject {
     /// cannot write the previous computer's provider map onto a new pairing.
     private var pairingGeneration = 0 {
         didSet {
+            if voiceTask != nil { stopVoice() }
             chatDraftRecoveryGeneration &+= 1
             resetChatCapabilities()
         }
@@ -609,8 +616,11 @@ final class Session: ObservableObject {
     }
 
     /// Karaoke fixture only (`-karaoke-demo`): show a reply as being read
-    /// aloud, so its bubble wears Stop Voice.
+    /// aloud, so its bubble wears playback controls.
     func debugSetSpeaking(_ messageId: String?) {
+        replyVoiceThreadID = messageId.flatMap { id in
+            state.messages.first { _, rows in rows.contains { $0.id == id } }?.key
+        }
         speakingMessageId = messageId
     }
 
@@ -1481,6 +1491,7 @@ final class Session: ObservableObject {
                        message.role == .bot, message.kind == .text,
                        let bot = state.bot(forThread: threadId),
                        bot.speechDevices?.contains("iphone") == true,
+                       speakingDraftOwner == nil, !voiceReplyPaused,
                        UIApplication.shared.applicationState == .active,
                        !(message.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         playVoice(message, threadId: threadId)
@@ -4041,26 +4052,103 @@ final class Session: ObservableObject {
         }
     }
 
-    func stopVoice() {
+    func stopVoice(stoppingSynthesizer: Bool = true) {
         let wasPlaying = voiceTask != nil || voicePlayer != nil || PersonalVoiceService.shared.isSpeaking
         voiceGeneration = UUID()
+        replyVoicePause?.stop()
+        replyVoicePause = nil
+        replyVoiceThreadID = nil
         voiceTask?.cancel()
         voiceTask = nil
         voicePrefetch?.cancel()
         voicePrefetch = nil
         voicePlayer?.stop()
         voicePlayer = nil
+        resumeHostedClip = false
         voicePlayback?.finish(false)
         voicePlayback = nil
-        PersonalVoiceService.shared.stop()
+        if stoppingSynthesizer { PersonalVoiceService.shared.stop() }
         // The highlight follows the voice: an early stop clears it at once.
         // A reply read to the end keeps its short linger.
         KaraokeCenter.shared.stop()
         speakingMessageId = nil
+        voiceReplyPaused = false
+        speakingDraftOwner = nil
         // The interruption belonged to the read that just ended.  Left set,
         // its late end would stop the next read.
         voiceInterrupted = false
-        if wasPlaying { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        if wasPlaying, !PersonalVoiceService.shared.isSpeaking {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    func isReadingReply(_ messageID: String, threadID: String) -> Bool {
+        speakingMessageId?.utf8.elementsEqual(messageID.utf8) == true
+            && replyVoiceThreadID?.utf8.elementsEqual(threadID.utf8) == true
+    }
+
+    func toggleReplyPause(_ messageID: String, threadID: String) {
+        guard isReadingReply(messageID, threadID: threadID), let pause = replyVoicePause else { return }
+        if pause.isPausedByListener {
+            pause.release(.listener)
+            voiceReplyPaused = false
+            if !pause.isHeld { resumeReplyAudio(pause) }
+        } else {
+            pause.hold(.listener)
+            voiceReplyPaused = true
+            if let voicePlayer, voicePlayer.isPlaying {
+                resumeHostedClip = true
+                voicePlayer.pause()
+            }
+            KaraokeCenter.shared.active?.setPlaybackPaused(true)
+            PersonalVoiceService.shared.updateUserPause(pause)
+        }
+    }
+
+    func stopReplyVoice(_ messageID: String, threadID: String) {
+        if isReadingReply(messageID, threadID: threadID) { stopVoice() }
+    }
+
+    private func resumeReplyAudio(_ pause: VoicePlaybackPause) {
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            if resumeHostedClip, voicePlayback?.hasFinished == false,
+               let voicePlayer, !voicePlayer.play() {
+                throw APIError.transport("Voice clip could not be played.")
+            }
+            resumeHostedClip = false
+            KaraokeCenter.shared.active?.setPlaybackPaused(false)
+            PersonalVoiceService.shared.updateUserPause(pause)
+        } catch {
+            stopVoice()
+            recordActionError(error)
+        }
+    }
+
+    func readDraftAloud(_ text: String, owner: UUID) {
+        if speakingDraftOwner == owner { stopVoice(); return }
+        let segments = SpeechProjection.segments(fromDraft: text)
+        guard !segments.isEmpty else { return }
+        stopVoice()
+        speakingDraftOwner = owner
+        let generation = voiceGeneration
+        voiceTask = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                if UIApplication.shared.applicationState == .active {
+                    try await PersonalVoiceService.shared.speakDraft(segments: segments)
+                }
+            } catch {
+                if self?.voiceGeneration == generation, !Task.isCancelled {
+                    self?.actionError = "This iPhone couldn’t read the draft aloud."
+                }
+            }
+            if self?.voiceGeneration == generation { self?.stopVoice(stoppingSynthesizer: false) }
+        }
+    }
+
+    func stopDraftVoice(owner: UUID) {
+        if speakingDraftOwner == owner { stopVoice() }
     }
 
     /// Runs `work` with background execution time.  The `audio` background
@@ -4081,7 +4169,7 @@ final class Session: ObservableObject {
     /// reply starts in seconds instead of waiting on every clip (which the
     /// companion's 30-second header deadline used to turn into a 504).
     func playVoice(_ message: Message, threadId: String) {
-        if speakingMessageId == message.id { stopVoice(); return }
+        if isReadingReply(message.id, threadID: threadId) { return }
         stopVoice()
         let bot = state.bot(forThread: threadId)
         let voiceId = bot?.voice(for: .iphone)
@@ -4089,12 +4177,15 @@ final class Session: ObservableObject {
         // A Personal Voice can still read from the local projection without
         // a client; a hosted voice cannot.
         guard personal || client != nil else { return }
+        let pause = VoicePlaybackPause()
+        replyVoicePause = pause
+        replyVoiceThreadID = threadId
         speakingMessageId = message.id
         let generation = voiceGeneration
         let client = self.client
         voiceTask = Task { [weak self] in
-            await self?.readAloud(message, threadId: threadId, botId: bot?.id, voiceId: voiceId, client: client)
-            if self?.voiceGeneration == generation { self?.stopVoice() }
+            await self?.readAloud(message, threadId: threadId, botId: bot?.id, voiceId: voiceId, client: client, pause: pause)
+            if self?.voiceGeneration == generation { self?.stopVoice(stoppingSynthesizer: false) }
         }
     }
 
@@ -4103,12 +4194,13 @@ final class Session: ObservableObject {
         threadId: String,
         botId: String?,
         voiceId: String?,
-        client: CompanionClient?
+        client: CompanionClient?,
+        pause: VoicePlaybackPause
     ) async {
         let engine: VoiceTelemetry.Engine = BotVoice.isPersonalVoiceId(voiceId) ? .personal : .hosted
         do {
             if let voiceId, engine == .personal {
-                try await speakOnDevice(message, threadId: threadId, botId: botId, voiceId: voiceId, client: client)
+                try await speakOnDevice(message, threadId: threadId, botId: botId, voiceId: voiceId, client: client, pause: pause)
                 return
             }
             guard let client else { return }
@@ -4130,10 +4222,10 @@ final class Session: ObservableObject {
                 let reading = personalReading(answer, message: message)
                 try await speakPersonal(
                     reading.segments, voiceId: answer.voice ?? voiceId ?? "", botId: botId,
-                    karaoke: reading.script.map { (message, $0) }
+                    karaoke: reading.script.map { (message, $0) }, pause: pause
                 )
             } else {
-                try await playHostedClips(answer, threadId: threadId, message: message, client: client)
+                try await playHostedClips(answer, threadId: threadId, message: message, client: client, pause: pause)
             }
         } catch {
             guard !isCancellation(error), !Task.isCancelled else { return }
@@ -4152,7 +4244,8 @@ final class Session: ObservableObject {
         threadId: String,
         botId: String?,
         voiceId: String,
-        client: CompanionClient?
+        client: CompanionClient?,
+        pause: VoicePlaybackPause
     ) async throws {
         var answered: MessageVoice?
         var speakWith = voiceId
@@ -4175,7 +4268,7 @@ final class Session: ObservableObject {
                 guard answer.speaksOnDevice else {
                     // The computer resolved a hosted voice for this iPhone;
                     // this phone's copy of the bot is older.  Play its clips.
-                    try await playHostedClips(answer, threadId: threadId, message: message, client: client)
+                    try await playHostedClips(answer, threadId: threadId, message: message, client: client, pause: pause)
                     return
                 }
                 answered = answer
@@ -4187,7 +4280,7 @@ final class Session: ObservableObject {
             reading.segments,
             voiceId: speakWith,
             botId: botId,
-            karaoke: reading.script.map { (message, $0) }
+            karaoke: reading.script.map { (message, $0) }, pause: pause
         )
     }
 
@@ -4210,8 +4303,10 @@ final class Session: ObservableObject {
         _ segments: [SpeechSegment],
         voiceId: String,
         botId: String?,
-        karaoke follow: (message: Message, script: KaraokeScript)? = nil
+        karaoke follow: (message: Message, script: KaraokeScript)? = nil,
+        pause: VoicePlaybackPause
     ) async throws {
+        try await pause.waitUntilPlaying()
         let service = PersonalVoiceService.shared
         if service.authorizationStatus == .notDetermined {
             _ = await service.requestAuthorization()
@@ -4230,7 +4325,7 @@ final class Session: ObservableObject {
             )
             karaoke?.setChunks(segments.map(\.text))
         }
-        _ = try await service.speak(segments: segments, voiceId: voiceId) { [weak karaoke] progress in
+        _ = try await service.speak(segments: segments, voiceId: voiceId, playbackPause: pause) { [weak karaoke] progress in
             karaoke?.liveWord(chunk: progress.segment, location: progress.location, at: progress.at)
         }
         // A stopped read already cleared it; finish only a read that ended.
@@ -4259,11 +4354,13 @@ final class Session: ObservableObject {
         _ answer: MessageVoice,
         threadId: String,
         message: Message,
-        client: CompanionClient
+        client: CompanionClient,
+        pause: VoicePlaybackPause
     ) async throws {
         let messageId = message.id
         let total = answer.clipCount
         guard total > 0 else { return }
+        try await pause.waitUntilPlaying()
         let audioSession = AVAudioSession.sharedInstance()
         try audioSession.setCategory(.playback, mode: .spokenAudio)
         try audioSession.setActive(true)
@@ -4293,7 +4390,7 @@ final class Session: ObservableObject {
                 if !isCancellation(error) { VoiceTelemetry.audioRequestFailed(error, stage: "clip", engine: .hosted) }
                 throw error
             }
-            try Task.checkCancellation()
+            try await pause.waitUntilPlaying()
             if index + 1 < total {
                 next = prefetchClip(index + 1, threadId: threadId, messageId: messageId, client: client)
             }
@@ -4352,6 +4449,7 @@ final class Session: ObservableObject {
         if voicePlayback === playback {
             voicePlayback = nil
             voicePlayer = nil
+            resumeHostedClip = false
         }
         try Task.checkCancellation()
         guard finished else { throw APIError.transport("Voice clip could not be played.") }
@@ -4375,7 +4473,7 @@ final class Session: ObservableObject {
         ) { [weak self] note in
             let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             MainActor.assumeIsolated {
-                guard let self, self.speakingMessageId != nil,
+                guard let self, self.speakingMessageId != nil || self.speakingDraftOwner != nil,
                       reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) == .oldDeviceUnavailable
                 else { return }
                 self.stopVoice()
@@ -4386,7 +4484,13 @@ final class Session: ObservableObject {
     private func handleVoiceInterruption(typeRaw: UInt?, optionsRaw: UInt?) {
         guard let type = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) else { return }
         if type == .began {
+            if speakingDraftOwner != nil { stopVoice(); return }
             voiceInterrupted = speakingMessageId != nil
+            if let pause = replyVoicePause {
+                pause.hold(.interruption)
+                if voicePlayback?.hasFinished == false { resumeHostedClip = true }
+                KaraokeCenter.shared.active?.setPlaybackPaused(true)
+            }
             return
         }
         // Only an interruption a read saw begin; a stale end must not stop
@@ -4396,11 +4500,20 @@ final class Session: ObservableObject {
         guard speakingMessageId != nil else { return }
         // The system already paused the player when the interruption began.
         guard AVAudioSession.InterruptionOptions(rawValue: optionsRaw ?? 0).contains(.shouldResume) else {
-            stopVoice()
+            if let pause = replyVoicePause, pause.isPausedByListener {
+                pause.release(.interruption)
+            } else {
+                stopVoice()
+            }
             return
         }
-        try? AVAudioSession.sharedInstance().setActive(true)
-        voicePlayer?.play()
+        if let pause = replyVoicePause {
+            pause.release(.interruption)
+            if !pause.isHeld { resumeReplyAudio(pause) }
+        } else {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            voicePlayer?.play()
+        }
     }
 
     func playRecording(_ message: Message, threadId: String) {
@@ -6430,6 +6543,7 @@ private final class VoiceBackgroundTime {
 private final class ClipPlayback: NSObject, AVAudioPlayerDelegate {
     private var result: Bool?
     private var waiter: CheckedContinuation<Bool, Never>?
+    var hasFinished: Bool { result != nil }
 
     func wait() async -> Bool {
         if let result { return result }

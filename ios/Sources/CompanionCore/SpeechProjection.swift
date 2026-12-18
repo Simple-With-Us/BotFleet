@@ -27,6 +27,13 @@ public enum SpeechProjection {
     /// The harness caps an utterance at 320 characters; stay there.
     public static let maxSegmentCharacters = 320
 
+    /// Drafts are the person's own words, with no reply or attachment syntax
+    /// interpreted. Chunking keeps long drafts playable entirely on-device.
+    public static func segments(fromDraft draft: String) -> [SpeechSegment] {
+        PersonalVoiceChunker.chunk(text: draft, maxCharacters: maxSegmentCharacters)
+            .map { SpeechSegment(text: $0) }
+    }
+
     /// The harness's utterances, packed into fewer, longer utterances for a
     /// synthesizer.  The harness collapses paragraphs before splitting, so
     /// these carry no paragraph breaks.
