@@ -242,6 +242,115 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertNil(ThreadChatFacts.startedDate(of: nil))
     }
 
+    func testDestinationDetailsUseTheDisplayedThreadConfiguration() throws {
+        let bot = try JSONDecoder().decode(Bot.self, from: Data("""
+        {
+            "id": "b1", "threadId": "main", "name": "Scout", "title": "", "description": "",
+            "notifications": true, "color": "blue", "unread": false, "createdAt": 1,
+            "modelSelection": {"instanceId": "claude", "model": "sonnet"},
+            "activeModelSelection": {"instanceId": "muse", "model": "running-main"},
+            "tasks": [
+                {"threadId": "main", "title": "Main", "createdAt": 1},
+                {"threadId": "retained", "title": "Retained", "createdAt": 2,
+                 "modelSelection": {"instanceId": "worker", "model": "gpt-5.5"},
+                 "activeModelSelection": {"instanceId": "muse", "model": "running-retained"}},
+                {"threadId": "inherited", "title": "Inherited", "createdAt": 3,
+                 "activeModelSelection": {"instanceId": "muse", "model": "running-inherited"}}
+            ]
+        }
+        """.utf8))
+        let drivers = ["claude": "claude", "worker": "codex", "muse": "muse"]
+        func details(_ id: String, _ sending: ThreadChatFacts.SendAvailability) -> [ThreadChatFacts.Row] {
+            ThreadChatFacts.destinationDetails(
+                hostName: " Build Server ", chatName: bot.name, threadID: id,
+                threadTitle: ThreadChatFacts.task(in: bot.tasks, threadId: id)?.title,
+                bot: bot, driverKinds: drivers, sending: sending
+            )
+        }
+
+        XCTAssertEqual(details("retained", .readOnly), [
+            .init(label: "Host", value: "Build Server"),
+            .init(label: "Chat", value: "Scout"),
+            .init(label: "Thread", value: "Retained"),
+            .init(label: "Thread ID", value: "retained"),
+            .init(label: "Send To", value: "Read-Only"),
+            .init(label: "Configured Model", value: "gpt-5.5"),
+            .init(label: "Configured Engine", value: "Codex")
+        ])
+        for id in ["main", "inherited"] {
+            XCTAssertEqual(Array(details(id, .available).suffix(3)), [
+                .init(label: "Send To", value: "This Thread"),
+                .init(label: "Configured Model", value: "sonnet"),
+                .init(label: "Configured Engine", value: "Claude")
+            ])
+        }
+        XCTAssertFalse(details("missing", .unavailable).contains { $0.label.hasPrefix("Configured") })
+
+        let native = ThreadChatFacts.destinationDetails(
+            hostName: "This Mac", chatName: bot.name, threadID: "main", threadTitle: nil,
+            bot: bot, driverKinds: [:], usesNativeMacEngine: true, sending: .available
+        )
+        XCTAssertEqual(native.last, .init(label: "Configured Engine", value: "Claude Code"))
+    }
+
+    func testComposerRouteMustMatchExactlyOneDisplayedOwnerAndThread() {
+        let bot = MacComposerDraftAddress(host: .nativeThisMac, destination: .bot("Café"), threadId: "main")
+        let room = MacComposerDraftAddress(host: .nativeThisMac, destination: .room("Café"), threadId: "main")
+        func matches(_ address: MacComposerDraftAddress?, _ botID: String?, _ roomID: String?, _ thread: String = "main") -> Bool {
+            ThreadChatFacts.matchesConversation(address, threadID: thread, botID: botID, roomID: roomID)
+        }
+        XCTAssertTrue(matches(bot, "Café", nil))
+        XCTAssertTrue(matches(room, nil, "Café"))
+        XCTAssertFalse(matches(nil, "Café", nil))
+        XCTAssertFalse(matches(bot, "Café", "Café"))
+        XCTAssertFalse(matches(bot, "Cafe\u{301}", nil))
+        XCTAssertFalse(matches(bot, nil, "Café"))
+        XCTAssertFalse(matches(room, nil, "Café", "older"))
+        XCTAssertFalse(matches(room, nil, "Another Room"))
+    }
+
+    func testDestinationNeedsAnActiveRouteAndRespectsArchivedRoomTasks() {
+        var roomTask = task()
+        func sending(composer: Bool = true, route: Bool = true, live: Bool = true, off: Bool = false) -> ThreadChatFacts.SendAvailability {
+            ThreadChatFacts.sendAvailability(
+                task: roomTask, showsComposer: composer, hasRoute: route, connected: live, isOff: off
+            )
+        }
+        XCTAssertEqual(sending(), .available)
+        XCTAssertEqual(sending(route: false), .unavailable)
+        XCTAssertEqual(sending(live: false), .unavailable)
+        XCTAssertEqual(sending(off: true), .unavailable)
+        XCTAssertEqual(sending(composer: false), .readOnly)
+        roomTask.archivedAt = 123
+        XCTAssertEqual(sending(), .readOnly)
+        XCTAssertEqual(sending(route: false), .readOnly)
+        let rows = ThreadChatFacts.destinationDetails(
+            hostName: "This Mac", chatName: "Planning Room", threadID: roomTask.threadId,
+            threadTitle: roomTask.title, bot: nil, driverKinds: [:], sending: sending()
+        )
+        XCTAssertTrue(rows.contains(.init(label: "Thread", value: "Thread")))
+        XCTAssertTrue(rows.contains(.init(label: "Send To", value: "Read-Only")))
+    }
+
+    func testRoomDestinationOmitsUnknownFieldsAndEndpointCredentials() {
+        let details = ThreadChatFacts.destinationDetails(
+            hostName: "https://user:example@fleet.invalid/route?token=example",
+            chatName: "Planning Room", threadID: "room-thread", threadTitle: "  ",
+            bot: nil, driverKinds: [:], sending: .unavailable
+        )
+        let strip = ThreadChatFacts.make(
+            status: nil, model: nil, engine: nil, task: nil, startedText: nil,
+            destinationDetails: details
+        )
+        XCTAssertTrue(strip.hasContent)
+        XCTAssertEqual(strip.details, [
+            .init(label: "Chat", value: "Planning Room"),
+            .init(label: "Thread ID", value: "room-thread"),
+            .init(label: "Send To", value: "Unavailable")
+        ])
+        XCTAssertFalse(strip.accessibilityLabel.contains("example"))
+    }
+
     func testMessageCaptionShowsTimeAndToolWithoutTheLog() {
         XCTAssertEqual(
             ThreadChatFacts.messageCaption(role: .user, speakerName: "ignored", time: "3:42 PM", toolName: nil, toolDuration: nil),

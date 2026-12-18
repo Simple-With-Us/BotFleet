@@ -204,6 +204,9 @@ final class Session: ObservableObject {
                 isControllingRemoteVm = false
                 chatDraftRecoveryGeneration &+= 1
                 notificationHostGeneration &+= 1
+                instanceDriverKinds = [:]
+                cachedInstances = []
+                instanceRoster.reset()
                 notificationRetry = nil
                 linkedTranscriptTarget = nil
                 if notificationChat != nil { notificationChat = nil }
@@ -1661,6 +1664,9 @@ final class Session: ObservableObject {
     var selectedHostName: String? {
         dialedHostName ?? connection?.name
     }
+
+    /// The name on the active dial, without the saved-pairing restore fallback.
+    var dialedChatHostName: String? { dialedHostName }
 
     /// Host kind follows the pairing in use, including a server in the
     /// primary slot and a server-only pairing restored before the stream starts.
@@ -5687,17 +5693,16 @@ final class Session: ObservableObject {
     func instances() async -> [Instance] {
         guard let client else { return [] }
         let generation = pairingGeneration
+        let hostGeneration = notificationHostGeneration
         do {
             let list = try await client.instanceList()
-            guard pairingGeneration == generation else { return list.instances }
+            guard pairingGeneration == generation, notificationHostGeneration == hostGeneration else { return [] }
             // A fetch older than the roster already held answers with the newer one.
             return applyInstances(list.instances, describedAt: list.describedAt) ? list.instances : cachedInstances
         } catch {
+            guard pairingGeneration == generation, notificationHostGeneration == hostGeneration else { return [] }
             recordActionError(error)
-            if pairingGeneration == generation && !cachedInstances.isEmpty {
-                return cachedInstances
-            }
-            return []
+            return cachedInstances
         }
     }
 
@@ -5709,9 +5714,10 @@ final class Session: ObservableObject {
     func warmInstanceDriverKinds() async {
         guard let client else { return }
         let generation = pairingGeneration
+        let hostGeneration = notificationHostGeneration
         do {
             let list = try await client.instanceList()
-            guard pairingGeneration == generation else { return }
+            guard pairingGeneration == generation, notificationHostGeneration == hostGeneration else { return }
             applyInstances(list.instances, describedAt: list.describedAt)
         } catch {
             // Quiet: connectivity / cancel while the roster is open.
