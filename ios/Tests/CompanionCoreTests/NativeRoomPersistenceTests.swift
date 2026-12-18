@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import CompanionCore
 
@@ -137,6 +138,81 @@ struct NativeRoomPersistenceTests {
         }
         #expect(try await database.loadAllMessages(forThread: room.threadId).isEmpty)
         #expect(try await database.loadAllMessages(forThread: "bot-thread") == [original])
+    }
+
+    @Test("Native Room pins survive reopen and refuse stale, foreign, and inactive-branch messages")
+    func nativeRoomMessagePinOwnership() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("room-pins.sqlite").path
+        let room = makeRoom()
+        let foreign = makeRoom(id: "foreign-room", threadId: "foreign-thread")
+        let first = userMessage(threadId: room.threadId)
+        let second = botMessage(threadId: room.threadId)
+        do {
+            let database = try DatabaseService(path: path)
+            try await database.insertNativeRoom(room)
+            try await database.insertNativeRoom(foreign)
+            try await database.saveNativeRoomMessage(first, roomId: room.id)
+            try await database.saveNativeRoomMessage(second, roomId: room.id)
+            try await database.saveNativeRoomMessage(.init(
+                id: "foreign", threadId: foreign.threadId, role: "user", content: "Another Room", createdAt: 1
+            ), roomId: foreign.id)
+            var raw: OpaquePointer?
+            try #require(sqlite3_open_v2(path, &raw, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            defer { sqlite3_close(raw) }
+            try #require(sqlite3_exec(raw, """
+            UPDATE native_rooms SET settings_json = json_set(settings_json, '$.futureRoomSetting', 'retained')
+            WHERE id = 'room-a';
+            """, nil, nil, nil) == SQLITE_OK)
+            try await database.setNativeRoomMessagePin(
+                roomId: room.id, threadId: room.threadId, pinnedMessageId: second.id, expectedPinnedMessageId: nil
+            )
+            var row: OpaquePointer?
+            let sql = "SELECT json_extract(settings_json, '$.futureRoomSetting') FROM native_rooms WHERE id = 'room-a';"
+            try #require(sqlite3_prepare_v2(raw, sql, -1, &row, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(row) }
+            try #require(sqlite3_step(row) == SQLITE_ROW)
+            #expect(String(cString: sqlite3_column_text(row, 0)) == "retained")
+        }
+
+        let database = try DatabaseService(path: path)
+        let fleet = try await NativeDesktopFleetSource(database: database).snapshot()
+        let reopened = try #require(fleet.fleet.groups.first { $0.id == room.id })
+        #expect(reopened.pinnedMessageId == second.id)
+        #expect(reopened.supportsScopedMessagePins == true)
+        #expect(reopened.memberIds == room.memberIds)
+        #expect(reopened.bulletin == room.bulletin)
+
+        func pin(_ next: String?, expecting previous: String?, in thread: String = "room-thread") async throws {
+            try await database.setNativeRoomMessagePin(
+                roomId: room.id, threadId: thread, pinnedMessageId: next, expectedPinnedMessageId: previous
+            )
+        }
+        await #expect(throws: NativeRoomMessagePinError.pinChanged) { try await pin(nil, expecting: first.id) }
+        await #expect(throws: NativeRoomMessagePinError.wrongThread) {
+            try await pin(nil, expecting: second.id, in: foreign.threadId)
+        }
+        await #expect(throws: NativeRoomMessagePinError.messageMissing) { try await pin("foreign", expecting: second.id) }
+        // A stored sibling stays outside the active path after the new reply.
+        try await database.insertMessage(.init(
+            id: "active-sibling", threadId: room.threadId, role: "assistant", content: "New active reply",
+            createdAt: 1_700_000_300, metadataJSON: #"{"parentId":"user-message"}"#
+        ))
+        await #expect(throws: NativeRoomMessagePinError.messageMissing) { try await pin(nil, expecting: second.id) }
+        let revoked = NativeBotProfileAuthorization()
+        revoked.invalidate()
+        await #expect(throws: NativeBotProfileAuthorization.Revoked.self) {
+            try await database.setNativeRoomMessagePin(
+                roomId: room.id, threadId: room.threadId, pinnedMessageId: first.id,
+                expectedPinnedMessageId: second.id, authorization: revoked
+            )
+        }
+        #expect(try await database.loadNativeRoom(id: room.id)?.pinnedMessageId == second.id)
+        try await pin(first.id, expecting: second.id)
+        try await pin(nil, expecting: first.id)
+        #expect(try await DatabaseService(path: path).loadNativeRoom(id: room.id)?.pinnedMessageId == nil)
     }
 
     private func makeRoom(id: String = "room-a", threadId: String = "room-thread") -> Room {

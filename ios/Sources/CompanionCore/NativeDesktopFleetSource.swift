@@ -127,6 +127,7 @@ public struct NativeDesktopFleetSource: Sendable {
                 ))
                 continue
             }
+            room.supportsScopedMessagePins = nil
             do {
                 let page = try await transcriptPage(threadId: room.threadId, limit: messageLimit, prefetched: transcriptPages)
                 room.messages = page.messages

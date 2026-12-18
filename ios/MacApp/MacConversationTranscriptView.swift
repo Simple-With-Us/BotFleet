@@ -117,6 +117,12 @@ struct MacConversationTranscriptView: View {
                             }
                         }
                     }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if let message = session.pinnedRoomMessage(in: messages, target: target),
+                           let action = session.roomMessagePinTarget(for: message, in: target) {
+                            pinnedRoomBanner(message, action: action, newest: newest)
+                        }
+                    }
                     .coordinateSpace(name: TranscriptScrollSpace.viewport)
                     .modifier(MacTranscriptScrollAnchors { driver, settled in
                         updateScrollPhase(driver, settled: settled, newest: newest, proxy: proxy)
@@ -158,6 +164,34 @@ struct MacConversationTranscriptView: View {
                 }
             }
         }
+    }
+
+    private func pinnedRoomBanner(_ message: Message, action: MacSession.RoomMessagePinTarget, newest: String?) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                cancelPendingFollow()
+                scrollTracking.historyRestore = nil
+                scrollTracking.follow.leaveBottom(newestSettledId: newest)
+                messageToRestore = message.id
+            } label: {
+                Label(BotOrganize.pinnedText(message), systemImage: "pin.fill")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .help("Jump to the pinned message")
+            Spacer(minLength: 0)
+            Button {
+                Task { await session.applyRoomMessagePin(action) }
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Unpin Message")
+            .help("Unpin Message")
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 8)
+        .background(.bar)
     }
 
     private func loadVersion(_ leaf: String) async {

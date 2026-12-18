@@ -103,17 +103,20 @@ function ClusterLabel({ bot, name, color }: { bot?: Bot; name: string; color: st
   );
 }
 
-/** Pin toggle for one room message — one pin per room, patchGroup path. */
+/** Pin toggle for the conversation and pin displayed at render time. */
 function PinToggle({ group, message }: { group: Group; message: Message }) {
   const { dispatch } = useStore();
+  if (!group.supportsScopedMessagePins) return null;
   const pinned = group.pinnedMessageId === message.id;
   return (
     <button
       onClick={() =>
         dispatch({
-          type: "patchGroup",
+          type: "setGroupMessagePin",
           groupId: group.id,
-          patch: { pinnedMessageId: pinned ? "" : message.id },
+          threadId: group.threadId,
+          pinnedMessageId: pinned ? null : message.id,
+          expectedPinnedMessageId: group.pinnedMessageId ?? null,
         })
       }
       aria-label={pinned ? "Unpin message" : "Pin message"}
@@ -1478,14 +1481,22 @@ export function GroupView({ group }: { group: Group }) {
                 <span className="shrink-0 text-[11.5px] font-medium text-accent">{sender}</span>
                 <span className="truncate text-[12.5px] text-ink-secondary" title={text}>{text}</span>
               </button>
-              <button
-                onClick={() => dispatch({ type: "patchGroup", groupId: group.id, patch: { pinnedMessageId: "" } })}
-                aria-label="Unpin Message"
-                title="Unpin"
-                className="shrink-0 rounded p-0.5 text-ink-secondary hover:bg-raised hover:text-ink"
-              >
-                <X size={13} />
-              </button>
+              {group.supportsScopedMessagePins && (
+                <button
+                  onClick={() => dispatch({
+                    type: "setGroupMessagePin",
+                    groupId: group.id,
+                    threadId: group.threadId,
+                    pinnedMessageId: null,
+                    expectedPinnedMessageId: pinned.id,
+                  })}
+                  aria-label="Unpin Message"
+                  title="Unpin"
+                  className="shrink-0 rounded p-0.5 text-ink-secondary hover:bg-raised hover:text-ink"
+                >
+                  <X size={13} />
+                </button>
+              )}
             </div>
           </div>
         );

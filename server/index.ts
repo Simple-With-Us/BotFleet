@@ -3606,6 +3606,7 @@ function publicGroupState(group: GroupRecord) {
     ...group,
     memberIds,
     supportsFileComments: true,
+    supportsScopedMessagePins: true,
     working: groupIsWorking(group),
     workingThreadIds: [...new Set(Array.from(groupTurnOperations.get(group.id) ?? [], (operation) => operation.threadId))],
     ...(tasks ? { tasks } : {}),
@@ -3681,7 +3682,9 @@ store.onChange((change) => {
       break;
     case "group": {
       const group = store.group(change.groupId);
-      if (group) broadcast({ kind: "group", group: publicGroupState(group) });
+      if (group) {
+        broadcast({ kind: "group", group: { ...publicGroupState(group), pinnedMessageId: group.pinnedMessageId ?? null } });
+      }
       break;
     }
     case "group.deleted":
@@ -16017,6 +16020,23 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const fresh = groupWithThread(updated);
       broadcast({ kind: "group", group: fresh });
       return json(res, 200, { group: fresh });
+    }
+
+    m = path.match(/^\/api\/groups\/([\w-]+)\/message-pin$/);
+    if (m && method === "PATCH") {
+      const id = z.string().regex(/^[\w-]+$/);
+      const parsed = z.object({
+        threadId: id,
+        pinnedMessageId: id.nullable(),
+        expectedPinnedMessageId: id.nullable(),
+      }).strict().safeParse(await readBody(req));
+      if (!parsed.success || (parsed.data.pinnedMessageId === null && parsed.data.expectedPinnedMessageId === null)) {
+        return json(res, 400, { error: "a room pin needs a conversation and both pin values" });
+      }
+      const { threadId, pinnedMessageId, expectedPinnedMessageId } = parsed.data;
+      const result = store.setGroupMessagePin(m[1], threadId, pinnedMessageId, expectedPinnedMessageId);
+      if (!result.ok) return json(res, result.status, { error: result.error });
+      return json(res, 200, { ok: true });
     }
 
     m = path.match(/^\/api\/groups\/([\w-]+)$/);

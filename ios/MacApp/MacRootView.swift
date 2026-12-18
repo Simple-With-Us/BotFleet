@@ -1999,6 +1999,12 @@ struct MacMessageBubbleView: View {
                                 .help("Add the message as a quote in your draft")
                             }
                         }
+                        if let pin = attachmentSession.roomMessagePinTarget(for: message, in: target) {
+                            Button(pin.clearsPin ? "Unpin Message" : "Pin Message",
+                                   systemImage: pin.clearsPin ? "pin.slash" : "pin") {
+                                Task { await attachmentSession.applyRoomMessagePin(pin) }
+                            }
+                        }
                         if let actionContext {
                             MacConversationActionMenu.items(
                                 context: actionContext,

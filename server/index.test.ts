@@ -1891,6 +1891,62 @@ describe("harness HTTP API", () => {
     expect(after.body.hits.find((h: { botId?: string }) => h.botId === bot.id)).toBeUndefined();
   });
 
+  it("scopes room message pins and stale unpin requests to the displayed conversation", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Exact pins", memberIds: [bot.id] })).body.group;
+    const roomPath = `/api/groups/${room.id}`;
+    const setPin = (threadId: string, pinnedMessageId: string | null, expectedPinnedMessageId: string | null) =>
+      api("PATCH", `${roomPath}/message-pin`, { threadId, pinnedMessageId, expectedPinnedMessageId });
+    const send = async (threadId: string, text: string): Promise<string> => {
+      expect((await api("POST", `${roomPath}/messages`, { threadId, text })).status).toBe(202);
+      const transcript = await api("GET", `/api/threads/${threadId}/messages`);
+      return transcript.body.messages.find((message: { text?: string }) => message.text === text).id;
+    };
+    const switchRoom = (threadId: string) => api("POST", `${roomPath}/tasks/${threadId}`, {});
+    try {
+      expect(room.supportsScopedMessagePins).toBe(true);
+      expect((await api("PATCH", `${roomPath}/setup`, { action: "skip" })).status).toBe(200);
+      expect((await api("PATCH", roomPath, { defaultResponder: { kind: "mentions" } })).status).toBe(200);
+      const firstThread: string = room.threadId;
+      const first = await send(firstThread, "First message");
+      const replacement = await send(firstThread, "Another message in the first conversation");
+      expect(await setPin(firstThread, first, null)).toEqual({ status: 200, body: { ok: true } });
+      expect((await setPin(firstThread, replacement, first)).status).toBe(200);
+      expect((await setPin(firstThread, null, first)).status).toBe(409);
+      expect((await setPin(firstThread, first, null)).status).toBe(409);
+
+      const created = await api("POST", `${roomPath}/tasks`, { title: "Another conversation" });
+      expect(created.status).toBe(201);
+      const secondThread: string = created.body.task.threadId;
+      const second = await send(secondThread, "Message in the second conversation");
+      expect((await setPin(secondThread, first, null)).status).toBe(404);
+      expect((await setPin(secondThread, second, null)).status).toBe(200);
+      expect((await setPin(firstThread, null, replacement)).status).toBe(409);
+      expect((await setPin(bot.threadId, null, second)).status).toBe(409);
+      expect((await setPin(secondThread, null, replacement)).status).toBe(409);
+      expect((await api("PATCH", `${roomPath}/message-pin`, { threadId: secondThread, pinnedMessageId: null })).status).toBe(400);
+
+      expect((await switchRoom(firstThread)).body.group.pinnedMessageId).toBe(replacement);
+      expect((await switchRoom(secondThread)).body.group.pinnedMessageId).toBe(second);
+      const sse = await openSse(`${BASE}/api/events`);
+      try {
+        expect((await setPin(secondThread, null, second)).status).toBe(200);
+        const cleared = await sse.until((frame) =>
+          frame.kind === "group" && frame.group.id === room.id && frame.group.threadId === secondThread
+            && frame.group.pinnedMessageId === null,
+        );
+        expect(cleared.group.pinnedMessageId).toBeNull();
+      } finally {
+        sse.close();
+      }
+      expect((await switchRoom(firstThread)).body.group.pinnedMessageId).toBe(replacement);
+      expect((await switchRoom(secondThread)).body.group).not.toHaveProperty("pinnedMessageId");
+    } finally {
+      await api("DELETE", roomPath);
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  });
+
   it("stores a room reply as a flat reference and rejects foreign targets", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
     const foreign = (await api("POST", "/api/bots")).body.bot;

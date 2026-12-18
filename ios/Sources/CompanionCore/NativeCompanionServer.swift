@@ -9,7 +9,7 @@ import Glibc
 import Network
 #endif
 
-/// Linearizes a profile commit with persisted revocation of its paired device.
+/// Linearizes a paired display-metadata commit with persisted device revocation.
 final class NativeBotProfileAuthorization: @unchecked Sendable {
     struct Revoked: Error {}
     private let lock = NSLock()
@@ -1556,6 +1556,8 @@ public actor NativeCompanionServer {
                     if limit > 0 {
                         Self.projectApprovals(await approvalMessages(), into: &fleet)
                     }
+                } else {
+                    for index in fleet.groups.indices { fleet.groups[index].supportsScopedMessagePins = nil }
                 }
                 guard authenticatedDevice(request)?.id == device.id else {
                     return .error(401, "pair this device from Phone settings in BotFleet on your computer")
@@ -1643,6 +1645,14 @@ public actor NativeCompanionServer {
                     botId: botId, request: request, deviceId: device.id, acceptedByListener: generation
                 )
             }
+            if method == "PATCH", nativeChat != nil, let roomId = matchNativeRoomMessagePin(path) {
+                guard generation == nil || generation == activeListenerGeneration else {
+                    return .error(503, "Reconnect to the Mac to change this pin.")
+                }
+                return await handleNativeRoomMessagePin(
+                    roomId: roomId, request: request, deviceId: device.id, acceptedByListener: generation
+                )
+            }
             if method == "DELETE", let waitId = matchNativeWaitDeleteRoute(path: path) {
                 return await handleCancelNativeWait(id: waitId)
             }
@@ -1658,6 +1668,53 @@ public actor NativeCompanionServer {
     }
 
     // MARK: - Route Handlers
+
+    private func matchNativeRoomMessagePin(_ path: String) -> String? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0].isEmpty, parts[1] == "api", parts[2] == "groups", parts[4] == "message-pin",
+              Self.isValidPairedChatIdentifier(String(parts[3])) else { return nil }
+        return String(parts[3])
+    }
+
+    private func handleNativeRoomMessagePin(
+        roomId: String, request: CompanionHTTPRequest, deviceId: String, acceptedByListener generation: UInt64?
+    ) async -> CompanionHTTPResponse {
+        guard request.queryItems.isEmpty, let data = request.body, data.count <= 4_096,
+              let fields = try? JSONDecoder().decode(NativeRoomMessagePinBody.self, from: data),
+              Self.isValidPairedChatIdentifier(fields.threadID),
+              fields.pinnedMessageId != nil || fields.expectedPinnedMessageId != nil,
+              [fields.pinnedMessageId, fields.expectedPinnedMessageId].compactMap({ $0 })
+                  .allSatisfy(Self.isValidPairedChatIdentifier) else {
+            return .error(400, "A room pin needs a conversation and both pin values.")
+        }
+        // Pin writes share the revocation and listener fence used by profile writes.
+        let authorization = profileAuthorizations[deviceId] ?? NativeBotProfileAuthorization()
+        profileAuthorizations[deviceId] = authorization
+        do {
+            try await database.setNativeRoomMessagePin(
+                roomId: roomId, threadId: fields.threadID, pinnedMessageId: fields.pinnedMessageId,
+                expectedPinnedMessageId: fields.expectedPinnedMessageId, authorization: authorization
+            )
+            guard authenticatedDevice(request)?.id == deviceId else { return .error(401, "Pair this device again.") }
+            guard profileAuthorizations[deviceId] === authorization,
+                  generation == nil || generation == activeListenerGeneration else {
+                return .error(503, "Reconnect to the Mac to change this pin.")
+            }
+            return .json(200, ["ok": true])
+        } catch is NativeBotProfileAuthorization.Revoked {
+            return authenticatedDevice(request)?.id == deviceId
+                ? .error(503, "Reconnect to the Mac to change this pin.")
+                : .error(401, "Pair this device again.")
+        } catch let error as NativeRoomMessagePinError {
+            switch error {
+            case .invalidIDs: return .error(400, error.localizedDescription)
+            case .roomMissing, .messageMissing: return .error(404, error.localizedDescription)
+            case .wrongThread, .pinChanged: return .error(409, error.localizedDescription)
+            }
+        } catch {
+            return .error(500, "The Mac couldn’t save this pin.")
+        }
+    }
 
     private func matchNativeBotProfile(_ path: String) -> String? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
@@ -2490,6 +2547,8 @@ public actor NativeCompanionServer {
         static let threadID = Self(stringValue: "threadId")
         static let text = Self(stringValue: "text")
         static let requestID = Self(stringValue: "idempotencyKey")
+        static let pinnedMessageID = Self(stringValue: "pinnedMessageId")
+        static let expectedPinnedMessageID = Self(stringValue: "expectedPinnedMessageId")
 
         static func decodeFields(_ decoder: Decoder, allowing keys: Self...) throws -> KeyedDecodingContainer<Self> {
             let fields = try decoder.container(keyedBy: Self.self)
@@ -2497,6 +2556,19 @@ public actor NativeCompanionServer {
                 throw NativeChatBodyFailure.unsupportedFields
             }
             return fields
+        }
+    }
+
+    private struct NativeRoomMessagePinBody: Decodable {
+        let threadID: String
+        let pinnedMessageId: String?
+        let expectedPinnedMessageId: String?
+
+        init(from decoder: Decoder) throws {
+            let fields = try NativeChatBodyKey.decodeFields(decoder, allowing: .threadID, .pinnedMessageID, .expectedPinnedMessageID)
+            threadID = try fields.decode(String.self, forKey: .threadID)
+            pinnedMessageId = try fields.decode(String?.self, forKey: .pinnedMessageID)
+            expectedPinnedMessageId = try fields.decode(String?.self, forKey: .expectedPinnedMessageID)
         }
     }
 
@@ -2725,6 +2797,10 @@ public actor NativeCompanionServer {
             broadcastNativeChatPayload(RuntimeEvent(
                 type: RuntimeEvent.nativeBotProfileChanged, threadId: profile.threadId, nativeBotProfile: profile
             ), kind: "runtime", key: "event")
+        case .roomMessagePin(var room):
+            guard let nativeChat else { return }
+            room.working = await nativeChat.activeDestinations().contains(.room(id: room.id, threadId: room.threadId))
+            broadcastNativeChatPayload(room, kind: "group", key: "group")
         case .interaction(let frame):
             // Only the turn broker may mint interactive cards. Preserve the
             // plain-text-only projection of all raw provider frames below.

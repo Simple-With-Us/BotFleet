@@ -73,6 +73,7 @@ actor NativeCompanionChat {
         case busy(Destination, Bool)
         case foregroundTerminal(Destination, NativeForegroundChatActivity.Ending)
         case profile(NativeBotProfile)
+        case roomMessagePin(Room)
         case frame(Frame)
         // Only this actor can project provider permissions and questions as paired cards.
         case interaction(Frame)
@@ -144,6 +145,7 @@ actor NativeCompanionChat {
     private let approvals = NativeInteractiveApprovalBroker()
     private var foregroundObserver: Task<Void, Never>?
     private var profileObserver: Task<Void, Never>?
+    private var roomPinObserver: Task<Void, Never>?
     private var approvalSubscription: Task<AsyncStream<NativeInteractiveApprovalBroker.Event>, Never>?
     private var approvalObserver: Task<Void, Never>?
     private var projectedInteractions: [String: InteractionCard] = [:]
@@ -328,12 +330,24 @@ actor NativeCompanionChat {
                 }
             }
         }
+        if roomPinObserver == nil {
+            let changes = await database.nativeRoomMessagePinChanges()
+            if roomPinObserver == nil {
+                roomPinObserver = Task { [weak self] in
+                    for await room in changes {
+                        guard let self, !Task.isCancelled else { return }
+                        await self.publish(.roomMessagePin(room))
+                    }
+                }
+            }
+        }
         return stream
     }
 
     deinit {
         foregroundObserver?.cancel()
         profileObserver?.cancel()
+        roomPinObserver?.cancel()
         approvalSubscription?.cancel()
         approvalObserver?.cancel()
     }

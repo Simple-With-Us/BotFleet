@@ -963,6 +963,19 @@ describe("hydrate vs in-flight patches", () => {
     expect(merged[0]?.memberIds).toEqual(["echo", "ada"]);
   });
 
+  it("uses the current room thread and clears pins on authoritative frames", () => {
+    const first = group({ pinnedMessageId: "pin-first", messages: [
+      { id: "pin-first", role: "user", kind: "text", text: "First task", at: 1 },
+    ] });
+    const seeded = reducer(initialState, { type: "groupPatched", group: first });
+    const switched = reducer(seeded, { type: "groupPatched", group: { id: first.id, threadId: "second-thread" } });
+    expect(switched.groups[0]?.pinnedMessageId).toBeUndefined();
+    expect(switched.groups[0]?.messages).toEqual([]);
+    const clear = reducer(seeded, { type: "groupPatched", group: { id: first.id, pinnedMessageId: null } });
+    expect(clear.groups[0]?.pinnedMessageId).toBeNull();
+    expect(clear.groups[0]?.messages).toEqual(first.messages);
+  });
+
   it("bumps bot epoch on updateBot and skips clobbering that bot on hydrate", () => {
     const seeded = reducer(initialState, { type: "botPatched", bot: bot() });
     const edited = reducer(seeded, { type: "updateBot", botId: "echo", patch: { name: "Renamed" } });

@@ -687,6 +687,7 @@ public struct Room: Codable, Hashable, Identifiable, Sendable {
     /// where no individual responder owns the provider turn yet.
     public var working: Bool?
     public var supportsFileComments: Bool? = nil
+    public var supportsScopedMessagePins: Bool? = nil
     public var messages: [Message]?
     public var hasMore: Bool?
     /// Nested conversations in this channel. Absent on DMs and older harnesses.

@@ -143,6 +143,7 @@ const PAIRED_PHONE_HARNESS_ROUTE_GROUPS = [
     routes: [
       ['POST', '/api/groups', /^\/api\/groups$/],
       ['PATCH', '/api/groups/:id', /^\/api\/groups\/[\w-]+$/],
+      ['PATCH', '/api/groups/:id/message-pin', /^\/api\/groups\/[\w-]+\/message-pin$/],
       ['DELETE', '/api/groups/:id', /^\/api\/groups\/[\w-]+$/],
       ['POST', '/api/groups/:id/messages', /^\/api\/groups\/[\w-]+\/messages$/],
       ['POST', '/api/groups/:id/interrupt', /^\/api\/groups\/[\w-]+\/interrupt$/],
