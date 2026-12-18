@@ -3,6 +3,40 @@ import Testing
 @testable import CompanionCore
 
 struct NativeReplyTimingTests {
+    @Test(arguments: [false, true])
+    func codexIgnoresResumeAndOtherTurnUsage(currentUsage: Bool) async {
+        let input = TurnInput(threadId: "timing", botId: "fixture", prompt: "Hello", resumeSessionId: "resumed")
+        let resume = #"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"resumed","tokenUsage":{"last":{"inputTokens":123,"outputTokens":45}}}}"#
+        let stale = #"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"resumed","turnId":"old","tokenUsage":{"last":{"inputTokens":456,"outputTokens":78}}}}"#
+        let current = #"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"resumed","turnId":"new","tokenUsage":{"last":{"inputTokens":8,"outputTokens":2}}}}"#
+        let fixture = EngineReplayFixture(
+            id: "codex-usage-scope", family: .codex, title: "Current turn token usage", input: input,
+            expectedSpawnSpec: CodexAppServerRunner.buildSpawnSpec(input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"serverInfo":{"name":"codex","version":"0.159.0"}}"#),
+                .onClientRequest(
+                    method: "thread/resume", notificationsBeforeReply: [resume],
+                    replyResultJSON: #"{"thread":{"id":"resumed"}}"#
+                ),
+                .onClientRequest(
+                    method: "turn/start", replyResultJSON: #"{"turn":{"id":"new"}}"#,
+                    notificationsAfterReply: (currentUsage ? [current] : []) + [
+                        stale,
+                        #"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"resumed","delta":"Hello"}}"#,
+                        #"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"resumed","turn":{"id":"new","status":"completed"}}}"#
+                    ]
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "resumed"),
+                .textDelta("Hello"),
+                .completed(stopReason: "completed", inputTokens: currentUsage ? 8 : nil, outputTokens: currentUsage ? 2 : nil)
+            ]
+        )
+        let outcome = await EngineReplayCatalog.measure(fixture)
+        #expect(outcome.passed, "\(outcome.failureReason ?? "Unmatched replay")")
+    }
+
     @Test
     func acpWindowOccupancyIsNeverReportedAsInputTokens() async {
         let input = TurnInput(threadId: "timing", botId: "fixture", prompt: "Hello")
