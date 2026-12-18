@@ -70,7 +70,8 @@ describe("scoped recording review", () => {
   });
 
   it("keeps a legacy patch separate from malformed scoped requests", () => {
-    expect(recordingReviewRequestSchema.parse({ comment: "note", oldFlag: true })).toEqual({ comment: "note" });
+    expect(recordingReviewRequestSchema.safeParse({ comment: "note", oldFlag: true }).success).toBe(false);
+    expect(recordingReviewRequestSchema.parse({ comment: "note" })).toEqual({ comment: "note" });
     expect(recordingReviewRequestSchema.parse({ correction: "" })).toEqual({ correction: "" });
     for (const body of [null, [], {}, "text", { recordingEdit: null, comment: "no" }, { comment: 1 }]) {
       expect(recordingReviewRequestSchema.safeParse(body).success).toBe(false);
