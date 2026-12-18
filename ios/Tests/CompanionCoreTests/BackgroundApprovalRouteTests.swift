@@ -367,7 +367,14 @@ private final class ApprovalLoopbackServer: @unchecked Sendable {
             }
             response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.utf8.count)\r\nConnection: close\r\n\r\n\(payload)"
         }
-        connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        var wire = Data(response.utf8)
+        if request.path == "/api/attachments/huge.png", !redirecting.contains(request.path) {
+            // A truncated response can fail at the transport before URLSession
+            // delivers its headers.  Offer the declared body so the client must
+            // enforce the size limit itself.
+            wire.append(Data(repeating: 0, count: ChatAttachments.imageMaxBytes + 1))
+        }
+        connection.send(content: wire, completion: .contentProcessed { _ in connection.cancel() })
     }
 }
 #endif
