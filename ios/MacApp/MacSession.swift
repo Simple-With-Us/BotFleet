@@ -4175,7 +4175,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    func downloadAttachment(_ file: ConversationAttachment, for target: ComposerTarget) async throws -> Data {
+    func downloadAttachment(
+        _ file: ConversationAttachment, for target: ComposerTarget, progress: ConversationAttachmentProgressHandler? = nil
+    ) async throws -> Data {
         guard isCurrentConversationAttachment(file, for: target) else { throw ConversationAttachmentError.unavailable }
         let data: Data
         if target.address.host == .nativeThisMac {
@@ -4185,7 +4187,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             data = stored.data
         } else {
             guard let client = transcriptHarness(for: target) else { throw ConversationAttachmentError.unavailable }
-            data = try await client.conversationAttachment(file)
+            data = try await client.conversationAttachment(file, progress: progress)
         }
         guard isCurrentConversationAttachment(file, for: target) else { throw ConversationAttachmentError.unavailable }
         return data

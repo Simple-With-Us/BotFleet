@@ -3673,26 +3673,29 @@ final class Session: ObservableObject {
         }
     }
 
-    func downloadAttachment(_ file: ConversationAttachment, in target: TranscriptTarget) async throws -> Data {
-        func current() -> Bool {
-            guard target.threadID.utf8.elementsEqual(file.threadID.utf8), status == .live,
-                  isCurrentTranscript(target), transcriptExportRosterAuthority == target.route.authority else { return false }
-            let scope: ConversationAttachment.TranscriptScope
-            switch target.owner {
-            case .bot(let id):
-                guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
-                      (state.viewingThreadId(forBotId: id) ?? bot.threadId).utf8.elementsEqual(target.threadID.utf8)
-                else { return false }
-                scope = bot.threadId.utf8.elementsEqual(target.threadID.utf8)
-                    ? .primary(activeLeafID: bot.activeLeafId) : .roomOrRetained
-            case .room:
-                scope = .roomOrRetained
-            }
-            return file.isCurrent(in: state, scope: scope)
+    func isCurrentConversationAttachment(_ file: ConversationAttachment, in target: TranscriptTarget) -> Bool {
+        guard target.threadID.utf8.elementsEqual(file.threadID.utf8), status == .live,
+              isCurrentTranscript(target), transcriptExportRosterAuthority == target.route.authority else { return false }
+        let scope: ConversationAttachment.TranscriptScope
+        switch target.owner {
+        case .bot(let id):
+            guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  (state.viewingThreadId(forBotId: id) ?? bot.threadId).utf8.elementsEqual(target.threadID.utf8)
+            else { return false }
+            scope = bot.threadId.utf8.elementsEqual(target.threadID.utf8)
+                ? .primary(activeLeafID: bot.activeLeafId) : .roomOrRetained
+        case .room:
+            scope = .roomOrRetained
         }
-        guard current(), let client else { throw ConversationAttachmentError.unavailable }
-        let data = try await client.conversationAttachment(file)
-        guard current() else { throw ConversationAttachmentError.unavailable }
+        return file.isCurrent(in: state, scope: scope)
+    }
+
+    func downloadAttachment(
+        _ file: ConversationAttachment, in target: TranscriptTarget, progress: ConversationAttachmentProgressHandler? = nil
+    ) async throws -> Data {
+        guard isCurrentConversationAttachment(file, in: target), let client else { throw ConversationAttachmentError.unavailable }
+        let data = try await client.conversationAttachment(file, progress: progress)
+        guard isCurrentConversationAttachment(file, in: target) else { throw ConversationAttachmentError.unavailable }
         return data
     }
 
