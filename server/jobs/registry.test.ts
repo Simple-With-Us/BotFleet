@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { JobSnapshot, JobsFrame } from "../../shared/jobs.ts";
+import { JOB_MEMORY_LIMIT_REASON, jobExitChip, jobStatusLine, type JobSnapshot, type JobsFrame } from "../../shared/jobs.ts";
 import { removeTempDir } from "../testing/cleanup.ts";
 import { DEFAULT_JOBS_SETTINGS, JobRegistry, noticeLine, resolveJobsSettings, type JobRegistryDeps, type JobsSettings } from "./registry.ts";
 import type { JobSpawnResult, JobSpawnSpec } from "./runner.ts";
@@ -582,6 +582,28 @@ posix("awake-time deadlines", () => {
 });
 
 posix("restart", () => {
+  it("uses the memory stop label after adopting a persisted terminal record", async () => {
+    const spawn = fakeSpawn();
+    const first = harness({ spawn: spawn.spawnFn });
+    const started = start(first, "fixture");
+    if (!started.ok) throw new Error(started.error);
+    spawn.children[0]!.child.emit("exit", 42, null);
+
+    // Seed a settled memory-stop record without running a kernel workload.
+    const record = stored(first.dir)[0]!;
+    writeFileSync(join(first.dir, "jobs", "jobs.json"), JSON.stringify([{
+      ...record, status: "killed", killedBy: "limit", signal: "SIGKILL", reason: JOB_MEMORY_LIMIT_REASON,
+    }]));
+    first.registry.dispose();
+
+    const reopened = harness({}, first.dir);
+    expect(await reopened.registry.adopt()).toEqual({ settled: 0, lost: 0 });
+    const job = reopened.registry.get(started.job.id)!;
+    expect(job).toMatchObject({ status: "killed", killedBy: "limit", reason: JOB_MEMORY_LIMIT_REASON });
+    expect(jobExitChip(job)).toBe("Memory limit reached");
+    expect(jobStatusLine(job, reopened.clock.now)).toContain("stopped by: memory limit");
+  });
+
   it("settles from an exit file, marks a vanished job lost, kills a matching leader, and wakes nobody", async () => {
     // the real clock: a leader is recognised by its real start time
     const first = harness({ now: Date.now });

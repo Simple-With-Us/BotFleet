@@ -127,6 +127,21 @@ final class JobsTests: XCTestCase {
         XCTAssertTrue(state.hydrate(Fleet(bots: [], groups: []), ifUnchangedSince: token))
     }
 
+    func testVerifiedMemoryKillUsesTheWireReasonForItsExitChip() throws {
+        let body = jobJSON(status: "killed", extra: #","killedBy":"limit","reason":"it exceeded its memory limit""#)
+        let memory = try JSONDecoder().decode(JobSnapshot.self, from: Data(body.utf8))
+        XCTAssertEqual(memory.exitChip, "Memory limit reached")
+
+        var other = memory
+        other.reason = "it printed faster than any log is read"
+        XCTAssertEqual(other.exitChip, "Output limit")
+        other.reason = memory.reason
+        other.killedBy = .timeout
+        XCTAssertEqual(other.exitChip, "Timed out")
+        other.killedBy = .owner
+        XCTAssertEqual(other.exitChip, "Killed by you")
+    }
+
     func testAStatusFromTheFutureDecodesAsUnknownInsteadOfDroppingTheFrame() throws {
         let data = Data(#"{"kind":"jobs","threadId":"t1","jobs":[\#(jobJSON(status: "paused"))]}"#.utf8)
         let frame = try JSONDecoder().decode(StreamFrame.self, from: data)

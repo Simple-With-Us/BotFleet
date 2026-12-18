@@ -67,6 +67,9 @@ public struct JobSnapshot: Codable, Hashable, Identifiable, Sendable {
     /// A short reason the status alone does not say ("CPU limit reached").
     public var reason: String?
 
+    // The verified memory kill reason from shared/jobs.ts.
+    private static let memoryLimitReason = "it exceeded its memory limit"
+
     private enum CodingKeys: String, CodingKey {
         case id, botId, threadId, label, cwd, status, exitCode, signal, startedAt, endedAt, killedBy, reason
         case controllerHostId, host, leaseId, epoch, placedReason, queuedReason
@@ -171,7 +174,7 @@ public struct JobSnapshot: Codable, Hashable, Identifiable, Sendable {
             case .owner?: return "Killed by you"
             case .model?: return "Stopped by the bot"
             case .timeout?: return "Timed out"
-            case .limit?: return "Output limit"
+            case .limit?: return reason == Self.memoryLimitReason ? "Memory limit reached" : "Output limit"
             default: return "Stopped"
             }
         case .lost:

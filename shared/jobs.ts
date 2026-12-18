@@ -31,11 +31,13 @@ export type JobOnComplete = "wake" | "notice" | "none";
  *  telling. */
 export type JobNoticeState = "pending" | "delivered" | "none";
 
-/** Who ended a job early.  `limit` is a BotFleet limit other than the
- *  clock: the job printed faster than any log is read.  `system` is the
- *  harness: the thread or bot was deleted, the bot lost its computer grant,
- *  or the harness stopped. */
+/** Who ended a job early.
+ *  `limit` covers the output limit and a confirmed per-job memory kill.
+ *  `system` covers deletion, loss of a computer grant or harness shutdown. */
 export type JobKilledBy = "model" | "owner" | "timeout" | "limit" | "system";
+
+/** Persisted and wire reason for a verified per-job memory kill. */
+export const JOB_MEMORY_LIMIT_REASON = "it exceeded its memory limit";
 
 /** One job, as every client sees it.  Never carries output: that is read
  *  over REST, on demand. */
@@ -132,8 +134,12 @@ export function jobElapsedMs(job: Pick<JobSnapshot, "startedAt" | "endedAt">, no
   return (job.endedAt ?? now) - job.startedAt;
 }
 
+function hitMemoryLimit(job: Pick<JobSnapshot, "killedBy" | "reason">): boolean {
+  return job.killedBy === "limit" && job.reason === JOB_MEMORY_LIMIT_REASON;
+}
+
 /** The chip the dropdown shows beside a job.  Sentence case: it is a value. */
-export function jobExitChip(job: Pick<JobSnapshot, "status" | "exitCode" | "signal" | "killedBy">): string {
+export function jobExitChip(job: Pick<JobSnapshot, "status" | "exitCode" | "signal" | "killedBy" | "reason">): string {
   switch (job.status) {
     case "queued":
       return "Queued";
@@ -157,7 +163,7 @@ export function jobExitChip(job: Pick<JobSnapshot, "status" | "exitCode" | "sign
       if (job.killedBy === "owner") return "Killed by you";
       if (job.killedBy === "model") return "Stopped by the bot";
       if (job.killedBy === "timeout") return "Timed out";
-      if (job.killedBy === "limit") return "Output limit";
+      if (job.killedBy === "limit") return hitMemoryLimit(job) ? "Memory limit reached" : "Output limit";
       return "Stopped";
     case "lost":
       return "Lost after restart";
@@ -175,13 +181,15 @@ const JOB_STOPPED_BY: Record<JobKilledBy, string> = {
 /** The line `job_output` ends with:
  *  `[status: completed, exit code: 1, 4m 12s]`. */
 export function jobStatusLine(
-  job: Pick<JobSnapshot, "status" | "exitCode" | "signal" | "startedAt" | "endedAt" | "killedBy">,
+  job: Pick<JobSnapshot, "status" | "exitCode" | "signal" | "startedAt" | "endedAt" | "killedBy" | "reason">,
   now: number,
 ): string {
   const parts: string[] = [`status: ${job.status}`];
   if (job.exitCode !== null && !isJobActive(job)) parts.push(`exit code: ${job.exitCode}`);
   if (job.signal && !isJobActive(job)) parts.push(`signal: ${job.signal}`);
-  if (job.status === "killed" && job.killedBy) parts.push(`stopped by: ${JOB_STOPPED_BY[job.killedBy]}`);
+  if (job.status === "killed" && job.killedBy) {
+    parts.push(`stopped by: ${hitMemoryLimit(job) ? "memory limit" : JOB_STOPPED_BY[job.killedBy]}`);
+  }
   parts.push(formatJobDuration(jobElapsedMs(job, now)));
   return `[${parts.join(", ")}]`;
 }
