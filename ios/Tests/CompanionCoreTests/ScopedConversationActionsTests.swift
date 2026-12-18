@@ -100,6 +100,7 @@ final class ScopedConversationActionsTests: XCTestCase {
         XCTAssertNil(ScopedConversationActions.editedText("Added <ATTACHED_FILE path=\"fixture\" />"))
         XCTAssertNil(ScopedConversationActions.editedText("Added /api/attachments/fixture.pdf"))
         XCTAssertNil(ScopedConversationActions.editedText("Added <file_comments>"))
+        XCTAssertNil(ScopedConversationActions.editedText("Added <pasted-text index=\"1\">content</pasted-text>"))
         XCTAssertNil(ScopedConversationActions.editedText("Added \0"))
         XCTAssertNil(ScopedConversationActions.editedText(String(repeating: "🙂", count: 16_385)))
         XCTAssertEqual(ScopedConversationActions.editedText("  keep my line\nand Unicode 🙂 "), "keep my line\nand Unicode 🙂")

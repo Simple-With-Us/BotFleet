@@ -648,7 +648,11 @@ struct ChatView: View {
                 if let error = conversationEditError {
                     Text(error).font(.footnote).foregroundStyle(.red)
                 } else if !isCurrent && !saving {
-                    Text("The conversation changed. You can still copy your edit.")
+                    Text("The conversation changed.\u{00A0} You can still copy your edit.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else if !validText && !conversationEditText.isEmpty && !saving {
+                    Text("Enter a plain-text message without attachments.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -685,8 +689,11 @@ struct ChatView: View {
     private func runConversationAction(
         _ action: Session.ConversationAction, in target: Session.ConversationActionTarget, editID: UUID?
     ) {
-        guard isChatVisible, conversationOperationID == nil,
-              session.transcriptTarget(for: current, threadID: displayedThreadId) == target.transcript else { return }
+        guard isChatVisible, conversationOperationID == nil else { return }
+        guard session.transcriptTarget(for: current, threadID: displayedThreadId) == target.transcript else {
+            if editID != nil { conversationEditError = "The conversation changed.\u{00A0} You can still copy your edit." }
+            return
+        }
         let attempt: ConversationAttempt
         if let prior = lastConversationAttempt, prior.target == target, prior.action == action {
             attempt = prior

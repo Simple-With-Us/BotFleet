@@ -112,7 +112,7 @@ public enum ScopedConversationActions {
     }
 
     private static func hasMarkup(_ text: String) -> Bool {
-        text.range(of: #"<\s*/?\s*(?:attached[-_]|file[-_]comments)|/api/attachments/"#,
+        text.range(of: #"<\s*/?\s*(?:attached[-_]|file[-_]comments|pasted[-_]text)|/api/attachments/"#,
                    options: [.regularExpression, .caseInsensitive]) != nil
     }
 

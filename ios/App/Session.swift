@@ -6169,6 +6169,7 @@ final class Session: ObservableObject {
               case let .bot(botID) = transcript.owner,
               let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(botID.utf8) }),
               bot.threadId.utf8.elementsEqual(transcript.threadID.utf8), bot.hidden != true,
+              bot.supportsScopedConversationActions != false,
               state.viewingThreadId(forBotId: botID) == nil,
               !(bot.tasks ?? []).contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil })
         else { return nil }
@@ -6183,7 +6184,7 @@ final class Session: ObservableObject {
     }
 
     func runConversationAction(_ action: ConversationAction, in target: ConversationActionTarget, requestID: UUID) async throws {
-        let unavailable = APIError.transport("The conversation changed. Open the message again to make this change.")
+        let unavailable = APIError.transport("The conversation changed.\u{00A0} Open the message again to make this change.")
         let transcript = target.transcript
         let threadID = transcript.threadID
         guard let bot = conversationActionBot(in: transcript), bot.activeLeafId == target.leafID,
@@ -6231,7 +6232,7 @@ final class Session: ObservableObject {
                 } else {
                     let leaf = try await client.setActiveBranch(botId: bot.id, messageId: destinationID)
                     if let current = conversationActionBot(in: transcript), current.activeLeafId == target.leafID,
-                       current.supportsScopedConversationActions != true {
+                       current.supportsScopedConversationActions == nil {
                         state.apply(.thread(threadId: threadID, activeLeafId: leaf))
                     }
                 }
