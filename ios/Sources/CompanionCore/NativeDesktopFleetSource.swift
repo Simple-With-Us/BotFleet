@@ -80,19 +80,21 @@ public struct NativeDesktopFleetSource: Sendable {
                 ))
                 continue
             }
-            guard bot.id == record.id else {
+            guard bot.id.utf8.elementsEqual(record.id.utf8) else {
                 skipped.append(NativeDesktopFleetSkip(
                     botId: record.id, reason: "the stored record names another bot id"
                 ))
                 continue
             }
             do {
-                if let main = try await database.loadThread(id: bot.threadId), main.botId != bot.id {
+                let main = try await database.loadThread(id: bot.threadId)
+                if let main, main.botId?.utf8.elementsEqual(bot.id.utf8) != true {
                     skipped.append(NativeDesktopFleetSkip(
                         botId: record.id, reason: "the stored main conversation does not belong to this bot"
                     ))
                     continue
                 }
+                bot.supportsScopedMessagePins = Self.ownsBotMessagePinScope(bot, record: record, thread: main) ? true : nil
                 let page = try await transcriptPage(threadId: bot.threadId, limit: messageLimit, prefetched: transcriptPages)
                 bot.messages = page.messages
                 bot.hasMore = page.hasMore
@@ -154,12 +156,30 @@ public struct NativeDesktopFleetSource: Sendable {
         room.id.utf8.elementsEqual(record.id.utf8) && room.threadId.utf8.elementsEqual(record.threadId.utf8)
     }
 
+    static func supportsBotMessagePins(_ bot: Bot) -> Bool {
+        guard DatabaseService.isNativeBotMessagePinID(bot.id), DatabaseService.isNativeBotMessagePinID(bot.threadId),
+              bot.hidden != true else { return false }
+        let mainTasks = (bot.tasks ?? []).filter { $0.threadId == bot.threadId }
+        return mainTasks.count <= 1 && mainTasks.allSatisfy {
+            $0.threadId.utf8.elementsEqual(bot.threadId.utf8) && $0.archivedAt == nil
+        }
+    }
+
+    static func ownsBotMessagePinScope(_ bot: Bot, record: StoredBotRecord, thread: ThreadRecord?) -> Bool {
+        supportsBotMessagePins(bot) && bot.id.utf8.elementsEqual(record.id.utf8)
+            && record.threadId?.utf8.elementsEqual(bot.threadId.utf8) != false
+            && thread?.id.utf8.elementsEqual(bot.threadId.utf8) == true
+            && thread?.botId?.utf8.elementsEqual(bot.id.utf8) == true
+    }
+
     /// One roster row for an event update, without querying any transcript.
     func botSummary(id: String) async throws -> Bot? {
         guard let record = try await database.loadBot(id: id),
               var bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
-              bot.id == record.id else { return nil }
-        if let main = try await database.loadThread(id: bot.threadId), main.botId != bot.id { return nil }
+              bot.id.utf8.elementsEqual(record.id.utf8) else { return nil }
+        let main = try await database.loadThread(id: bot.threadId)
+        if let main, main.botId?.utf8.elementsEqual(bot.id.utf8) != true { return nil }
+        bot.supportsScopedMessagePins = Self.ownsBotMessagePinScope(bot, record: record, thread: main) ? true : nil
         bot.messages = nil
         bot.hasMore = nil
         return try await withOwnedTasks(bot)

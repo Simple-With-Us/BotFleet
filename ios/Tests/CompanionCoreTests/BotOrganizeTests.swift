@@ -245,6 +245,27 @@ final class BotOrganizeTests: XCTestCase {
         XCTAssertTrue(BotOrganize.canPin(landed))
     }
 
+    func testBotMessagePinRouteKeepsReadOnlyAndOlderNativeHostsOffTheHostedRoute() {
+        XCTAssertEqual(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: true, supportsConversationBranches: false, supportsScopedMessagePins: true
+        ), .native)
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: true, supportsConversationBranches: false, supportsScopedMessagePins: nil
+        ))
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: false, supportsConversationBranches: false, supportsScopedMessagePins: nil
+        ))
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: false, supportsConversationBranches: false, supportsScopedMessagePins: true
+        ))
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: nil, supportsConversationBranches: true, supportsScopedMessagePins: nil
+        ))
+        XCTAssertEqual(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: false, supportsConversationBranches: true, supportsScopedMessagePins: nil
+        ), .hosted)
+    }
+
     func testPinnedMessageResolvesOnlyToLoadedText() {
         let messages = [
             makeMessage(id: "a", text: "First\n\n  line"),

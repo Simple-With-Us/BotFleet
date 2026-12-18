@@ -282,6 +282,20 @@ enum NativeRoomMessagePinError: Error, Equatable, LocalizedError {
     }
 }
 
+enum NativeBotMessagePinError: Error, Equatable, LocalizedError {
+    case invalidIDs, botMissing, wrongThread, pinChanged, messageMissing
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidIDs: return "Choose a message from this bot’s conversation."
+        case .botMissing: return "This bot is unavailable."
+        case .wrongThread: return "Choose a message in this bot’s active main conversation."
+        case .pinChanged: return "This conversation’s pin changed.\u{00A0} Choose the message again."
+        case .messageMissing: return "This message is unavailable in the conversation."
+        }
+    }
+}
+
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Native Swift SQLite persistence engine with WAL mode and FTS5 full-text search.
@@ -398,6 +412,8 @@ public actor DatabaseService {
 
         CREATE INDEX IF NOT EXISTS idx_messages_thread_created ON messages(thread_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_messages_thread_created_id ON messages(thread_id, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_messages_thread_leaf ON messages(thread_id, created_at)
+            WHERE active_leaf_id IS NOT NULL;
 
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
             content,
@@ -563,6 +579,10 @@ public actor DatabaseService {
         if try !tableHasColumn("metadata_json", inTable: "messages") {
             try execute(sql: "ALTER TABLE messages ADD COLUMN metadata_json TEXT;")
         }
+        try execute(sql: """
+            CREATE INDEX IF NOT EXISTS idx_messages_thread_branch ON messages(thread_id)
+            WHERE \(Self.nativeBotBranchEvidence);
+            """)
         if try !tableHasColumn("revision", inTable: "native_event_waits") {
             try execute(sql: "ALTER TABLE native_event_waits ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;")
         }
@@ -827,9 +847,244 @@ public actor DatabaseService {
 
     private func removeProfileObserver(_ id: UUID) { profileObservers.removeValue(forKey: id) }
 
-    private func publishProfile(_ bot: Bot) {
-        let profile = NativeBotProfile(bot: bot)
+    private func publishProfile(_ bot: Bot, includesMessagePin: Bool = false) {
+        let profile = NativeBotProfile(bot: bot, includesMessagePin: includesMessagePin)
         for continuation in profileObservers.values { continuation.yield(profile) }
+    }
+
+    static func isNativeBotMessagePinID(_ id: String) -> Bool {
+        id.utf8.count <= CompanionFieldLimits.waitIdentifier && BotOrganize.isMessageId(id)
+    }
+
+    func setNativeBotMessagePin(
+        botId: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?,
+        authorization: NativeBotProfileAuthorization? = nil
+    ) throws {
+        guard let selectedId = pinnedMessageId ?? expectedPinnedMessageId,
+              [pinnedMessageId, expectedPinnedMessageId].compactMap({ $0 }).allSatisfy(Self.isNativeBotMessagePinID) else {
+            throw NativeBotMessagePinError.invalidIDs
+        }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        let saved: Bot
+        do {
+            var bot = try nativeBotMessagePinOwner(botId: botId, threadId: threadId)
+            let current = bot.pinnedMessageId.map { Data($0.utf8) }
+            guard current == expectedPinnedMessageId.map({ Data($0.utf8) }) else {
+                throw NativeBotMessagePinError.pinChanged
+            }
+            guard try eligibleNativeBotMessagePins(threadId: threadId, messageIds: [selectedId]).contains(Data(selectedId.utf8)) else {
+                throw NativeBotMessagePinError.messageMissing
+            }
+            let patch: [String: Any] = ["pinnedMessageId": pinnedMessageId.map { $0 as Any } ?? NSNull()]
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: patch), as: UTF8.self)
+            func commit() throws {
+                try Task.checkCancellation()
+                let changed = try executeBotMutation("""
+                    UPDATE bots SET raw_json = json_patch(raw_json, ?2)
+                    WHERE id = ?1 AND json_extract(raw_json, '$.id') = id;
+                    """, id: botId, patch: json)
+                guard changed == 1 else { throw NativeBotMessagePinError.botMissing }
+                try execute(sql: "COMMIT;")
+            }
+            if let authorization { try authorization.perform(commit) } else { try commit() }
+            bot.pinnedMessageId = pinnedMessageId
+            saved = bot
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+        publishProfile(saved, includesMessagePin: true)
+    }
+
+    func requireNativeBotMessagePin(botId: String, threadId: String, messageId: String) throws {
+        guard Self.isNativeBotMessagePinID(messageId) else { throw NativeBotMessagePinError.invalidIDs }
+        try execute(sql: "BEGIN;")
+        do {
+            let bot = try nativeBotMessagePinOwner(botId: botId, threadId: threadId)
+            guard bot.pinnedMessageId?.utf8.elementsEqual(messageId.utf8) == true else {
+                throw NativeBotMessagePinError.pinChanged
+            }
+            guard try eligibleNativeBotMessagePins(threadId: threadId, messageIds: [messageId]).contains(Data(messageId.utf8)) else {
+                throw NativeBotMessagePinError.messageMissing
+            }
+            try execute(sql: "COMMIT;")
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    func nativeBotMessagePinCandidates(botId: String, threadId: String, messageIds: [String]) throws -> Set<Data> {
+        let candidates = messageIds.filter(Self.isNativeBotMessagePinID)
+        guard !candidates.isEmpty else { return [] }
+        try execute(sql: "BEGIN;")
+        do {
+            _ = try nativeBotMessagePinOwner(botId: botId, threadId: threadId)
+            let eligible = try eligibleNativeBotMessagePins(threadId: threadId, messageIds: candidates)
+            try execute(sql: "COMMIT;")
+            return eligible
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func nativeBotMessagePinOwner(botId: String, threadId: String) throws -> Bot {
+        guard Self.isNativeBotMessagePinID(botId), Self.isNativeBotMessagePinID(threadId) else {
+            throw NativeBotMessagePinError.invalidIDs
+        }
+        guard let record = try loadBot(id: botId), record.id.utf8.elementsEqual(botId.utf8),
+              let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+              bot.id.utf8.elementsEqual(botId.utf8) else { throw NativeBotMessagePinError.botMissing }
+        guard bot.threadId.utf8.elementsEqual(threadId.utf8),
+              NativeDesktopFleetSource.ownsBotMessagePinScope(bot, record: record, thread: try loadThread(id: threadId)) else {
+            throw NativeBotMessagePinError.wrongThread
+        }
+        return bot
+    }
+
+    private func eligibleNativeBotMessagePins(threadId: String, messageIds: [String]) throws -> Set<Data> {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let branch = try nativeBotMessageBranch(threadId: threadId)
+        let sql = """
+        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json, rowid
+        FROM messages WHERE thread_id = ?1 AND id IN (SELECT value FROM json_each(?2));
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        let ids = String(decoding: try JSONEncoder().encode(messageIds), as: UTF8.self)
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (ids as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        var eligible: Set<Data> = []
+        var ancestryCandidates: Set<Data> = []
+        candidateRows: while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                try Task.checkCancellation()
+                let message = messageRecord(from: stmt)
+                guard let visible = NativeDesktopFleetSource.message(from: message), visible.queued != true,
+                      (StoredTranscriptMessage(message).metadata["queued"] as? Bool) != true,
+                      BotOrganize.canPin(visible) else { continue }
+                let id = Data(message.id.utf8)
+                // Rows after the last branch metadata are chronological native appends.
+                if let branch, sqlite3_column_int64(stmt, 9) <= branch.lastRow {
+                    ancestryCandidates.insert(id)
+                } else {
+                    eligible.insert(id)
+                }
+            case SQLITE_DONE:
+                break candidateRows
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+
+        if let branch, !ancestryCandidates.isEmpty {
+            eligible.formUnion(try nativeBotMessageAncestors(threadId: threadId, leafId: branch.leafId, candidates: ancestryCandidates))
+        }
+        return eligible
+    }
+
+    private func nativeBotMessageAncestors(threadId: String, leafId: String, candidates: Set<Data>) throws -> Set<Data> {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        SELECT CASE WHEN json_valid(metadata_json) THEN
+                   metadata_json -> '$.parentId'
+               END,
+               CASE WHEN \(Self.legacyBotBranchEvidence) THEN content END,
+               role, kind, created_at
+        FROM messages WHERE id = ?1 AND thread_id = ?2;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        let decoder = JSONDecoder()
+        var matches: Set<Data> = []
+        var visited: Set<Data> = []
+        var next: String? = leafId
+        while let id = next, matches.count < candidates.count {
+            try Task.checkCancellation()
+            let key = Data(id.utf8)
+            guard !id.isEmpty, !id.utf8.contains(0), visited.insert(key).inserted else { break }
+            sqlite3_reset(stmt)
+            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                if candidates.contains(key) { matches.insert(key) }
+                if let parent = sqlite3_column_text(stmt, 0) {
+                    next = try? decoder.decode(String.self, from: Data(bytes: parent, count: Int(sqlite3_column_bytes(stmt, 0))))
+                } else if let content = sqlite3_column_text(stmt, 1) {
+                    let row = MessageRecord(
+                        id: id, threadId: threadId, role: String(cString: sqlite3_column_text(stmt, 2)),
+                        kind: String(cString: sqlite3_column_text(stmt, 3)), content: String(cString: content),
+                        createdAt: sqlite3_column_double(stmt, 4)
+                    )
+                    next = StoredTranscriptMessage(row).metadata["parentId"] as? String
+                } else {
+                    next = nil
+                }
+            case SQLITE_DONE:
+                return matches
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+        return matches
+    }
+
+    private static let legacyBotBranchEvidence = """
+    (metadata_json IS NULL AND CASE
+        WHEN substr(ltrim(content, char(9, 10, 13, 32)), 1, 1) = '{' AND json_valid(content)
+            THEN json_type(content, '$.parentId') IS NOT NULL
+        ELSE 0 END)
+    """
+
+    private static let nativeBotBranchEvidence = """
+    (active_leaf_id IS NOT NULL OR CASE
+        WHEN json_valid(metadata_json) THEN json_type(metadata_json, '$.parentId') IS NOT NULL
+        ELSE \(legacyBotBranchEvidence) END)
+    """
+
+    /// Imported histories carry a saved leaf and parent links.  Native bot
+    /// dispatch appends unlinked rows, which form a chronological continuation.
+    private func nativeBotMessageBranch(threadId: String) throws -> (leafId: String, lastRow: Int64)? {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json, rowid,
+               (SELECT active_leaf_id FROM messages
+                WHERE thread_id = ?1 AND active_leaf_id IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1)
+        FROM messages WHERE thread_id = ?1 AND \(Self.nativeBotBranchEvidence)
+        ORDER BY rowid DESC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                try Task.checkCancellation()
+                let row = messageRecord(from: stmt)
+                guard row.activeLeafId != nil || StoredTranscriptMessage(row).metadata["parentId"] != nil else { continue }
+                let column: Int32 = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? 0 : 10
+                let leaf = String(decoding: UnsafeBufferPointer(
+                    start: sqlite3_column_text(stmt, column), count: Int(sqlite3_column_bytes(stmt, column))
+                ), as: UTF8.self)
+                return (leaf, sqlite3_column_int64(stmt, 9))
+            case SQLITE_DONE:
+                return nil
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
     }
 
     func updatePairedBotProfile(

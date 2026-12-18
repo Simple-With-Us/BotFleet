@@ -4101,9 +4101,12 @@ final class Session: ObservableObject {
     /// sheet can show it there.  No pairing reads as a cancelled tap: the
     /// same silence every other action here gives it.
     @MainActor
-    func applyOrganize(_ patch: BotOrganizePatch, to bot: Bot) async throws -> Bot {
-        guard let client, !patch.isEmpty else { throw CancellationError() }
+    func applyOrganize(
+        _ patch: BotOrganizePatch, to bot: Bot, whileCurrent: @MainActor () -> Bool = { true }
+    ) async throws -> Bot {
+        guard let client, !patch.isEmpty, whileCurrent() else { throw CancellationError() }
         let updated = try await client.organizeBot(id: bot.id, patch: patch)
+        guard whileCurrent() else { throw CancellationError() }
         // A new Chief of Staff demotes the old one in its section.  The
         // harness sends that bot as its own frame too; folding it in now
         // keeps the roster from showing two at once.  A bot deleted while the
@@ -4158,13 +4161,67 @@ final class Session: ObservableObject {
         return await patchRoom(room, RoomPatch(section: value))
     }
 
+    func messagePinTarget(for chat: Chat, threadID: String) -> TranscriptTarget? {
+        guard let target = transcriptTarget(for: chat, threadID: threadID) else { return nil }
+        switch chat {
+        case .bot:
+            return botMessagePinDestination(for: target) == nil ? nil : target
+        case let .room(room):
+            return room.supportsScopedMessagePins == true && room.threadId.utf8.elementsEqual(threadID.utf8)
+                ? target : nil
+        }
+    }
+
+    private func botMessagePinDestination(for target: TranscriptTarget) -> (bot: Bot, route: BotOrganize.BotMessagePinRoute)? {
+        guard status == .live, isCurrentTranscript(target), transcriptExportRosterAuthority == target.route.authority,
+              case let .bot(id) = target.owner,
+              let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+              bot.threadId.utf8.elementsEqual(target.threadID.utf8), bot.hidden != true,
+              state.viewingThreadId(forBotId: id) == nil,
+              bot.tasks?.contains(where: {
+                  $0.threadId.utf8.elementsEqual(target.threadID.utf8) && $0.archivedAt != nil
+              }) != true,
+              let route = BotOrganize.botMessagePinRoute(
+                  nativeChatTextOnly: nativeChatTextOnly,
+                  supportsConversationBranches: state.conversationBranchesSupported,
+                  supportsScopedMessagePins: bot.supportsScopedMessagePins
+              ) else { return nil }
+        return (bot, route)
+    }
+
     /// Pin Message, or unpin with nil, in a bot chat or a room.
     @MainActor
     @discardableResult
     func pinMessage(_ messageId: String?, replacing expectedId: String?, in chat: Chat, target: TranscriptTarget?) async -> Bool {
         switch chat {
         case let .bot(bot):
-            return await organizeBot(bot, .pinMessage(messageId)) != nil
+            guard let target, let destination = botMessagePinDestination(for: target),
+                  destination.bot.id.utf8.elementsEqual(bot.id.utf8),
+                  target.threadID.utf8.elementsEqual(bot.threadId.utf8),
+                  destination.bot.pinnedMessageId == expectedId, let selectedId = messageId ?? expectedId,
+                  let visible = state.confirmedVisibleTranscript(
+                      forThread: target.threadID, activeLeafId: destination.bot.activeLeafId
+                  ),
+                  visible.contains(where: {
+                      $0.id.utf8.elementsEqual(selectedId.utf8) && BotOrganize.canPin($0)
+                  }), let client else { return false }
+            func stillCurrent() -> Bool {
+                botMessagePinDestination(for: target)?.route == destination.route
+            }
+            do {
+                switch destination.route {
+                case .native:
+                    try await client.setBotMessagePin(id: bot.id, threadId: target.threadID, pinnedMessageId: messageId,
+                                                      expectedPinnedMessageId: expectedId)
+                    // The ordered native profile frame owns the pin state.
+                case .hosted:
+                    _ = try await applyOrganize(.pinMessage(messageId), to: destination.bot, whileCurrent: stillCurrent)
+                }
+                return stillCurrent()
+            } catch {
+                if stillCurrent() { recordActionError(error) }
+                return false
+            }
         case let .room(room):
             guard let target, case let .room(id) = target.owner,
                   id.utf8.elementsEqual(room.id.utf8), target.threadID.utf8.elementsEqual(room.threadId.utf8),

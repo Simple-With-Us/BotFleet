@@ -2142,10 +2142,9 @@ struct MacMessageBubbleView: View {
                                 .help("Add the message as a quote in your draft")
                             }
                         }
-                        if let pin = attachmentSession.roomMessagePinTarget(for: message, in: target) {
-                            Button(pin.clearsPin ? "Unpin Message" : "Pin Message",
-                                   systemImage: pin.clearsPin ? "pin.slash" : "pin") {
-                                Task { await attachmentSession.applyRoomMessagePin(pin) }
+                        if let pin = attachmentSession.messagePinTarget(for: message, in: target) {
+                            Button(pin.title, systemImage: pin.clearsPin ? "pin.slash" : "pin") {
+                                Task { await attachmentSession.applyMessagePin(pin) }
                             }
                         }
                         if let actionContext {
@@ -2166,6 +2165,9 @@ struct MacMessageBubbleView: View {
                     .accessibilityActions {
                         if ReplyMarkdownDocument.canSave(message) {
                             Button("Save as Markdown", action: saveReplyMarkdown)
+                        }
+                        if case .bot = target.destination, let pin = attachmentSession.messagePinTarget(for: message, in: target) {
+                            Button(pin.title) { Task { await attachmentSession.applyMessagePin(pin) } }
                         }
                     }
                     .replyMarkdownExporter(document: $replyMarkdownDocument)
