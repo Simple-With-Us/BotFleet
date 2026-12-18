@@ -1699,6 +1699,14 @@ public actor NativeCompanionServer {
                     attachment, request: request, deviceID: device.id, acceptedByListener: generation
                 )
             }
+            if method == "POST", nativeChat != nil, let botId = matchNativeBotProfile(path, action: "read") {
+                guard generation == nil || generation == activeListenerGeneration else {
+                    return .error(503, "Reconnect to the Mac to mark this chat as read.")
+                }
+                return await handleNativeBotRead(
+                    botId: botId, request: request, deviceId: device.id, acceptedByListener: generation
+                )
+            }
             if method == "PATCH", nativeChat != nil, let botId = matchNativeBotProfile(path) {
                 guard generation == nil || generation == activeListenerGeneration else {
                     return .error(503, "Reconnect to the Mac to edit bot settings.")
@@ -1801,9 +1809,40 @@ public actor NativeCompanionServer {
         }
     }
 
-    private func matchNativeBotProfile(_ path: String) -> String? {
+    private func handleNativeBotRead(
+        botId: String, request: CompanionHTTPRequest, deviceId: String, acceptedByListener generation: UInt64?
+    ) async -> CompanionHTTPResponse {
+        guard request.queryItems.isEmpty, let data = request.body, data.count <= 4_096,
+              let fields = try? JSONDecoder().decode(NativeReadBody.self, from: data),
+              Self.isValidPairedChatIdentifier(fields.threadID) else {
+            return .error(400, "Marking a chat as read requires its conversation.")
+        }
+        let authorization = profileAuthorizations[deviceId] ?? NativeBotProfileAuthorization()
+        profileAuthorizations[deviceId] = authorization
+        do {
+            try await database.markPairedNativeBotRead(
+                botId: botId, threadId: fields.threadID, authorization: authorization
+            )
+            guard authenticatedDevice(request)?.id == deviceId else { return .error(401, "Pair this device again.") }
+            guard profileAuthorizations[deviceId] === authorization,
+                  generation == nil || generation == activeListenerGeneration else {
+                return .error(503, "Reconnect to the Mac to mark this chat as read.")
+            }
+            return .json(200, ["ok": true])
+        } catch is NativeBotProfileAuthorization.Revoked {
+            return authenticatedDevice(request)?.id == deviceId
+                ? .error(503, "Reconnect to the Mac to mark this chat as read.")
+                : .error(401, "Pair this device again.")
+        } catch is NativeBotOrganizationError {
+            return .error(409, "Refresh this conversation before marking it as read.")
+        } catch {
+            return .error(500, "The Mac couldn’t mark this chat as read.")
+        }
+    }
+
+    private func matchNativeBotProfile(_ path: String, action: String = "profile") -> String? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 5, parts[0].isEmpty, parts[1] == "api", parts[2] == "bots", parts[4] == "profile",
+        guard parts.count == 5, parts[0].isEmpty, parts[1] == "api", parts[2] == "bots", parts[4] == action,
               let id = String(parts[3]).removingPercentEncoding,
               NativeBotProfile.isValidBotId(id) else { return nil }
         return id
@@ -2700,6 +2739,14 @@ public actor NativeCompanionServer {
                 throw NativeChatBodyFailure.unsupportedFields
             }
             return fields
+        }
+    }
+
+    private struct NativeReadBody: Decodable {
+        let threadID: String
+        init(from decoder: Decoder) throws {
+            let fields = try NativeChatBodyKey.decodeFields(decoder, allowing: .threadID)
+            threadID = try fields.decode(String.self, forKey: .threadID)
         }
     }
 

@@ -154,6 +154,14 @@ public enum BotOrganize {
         return nil
     }
 
+    /// Keep a visible selection or choose the first visible bot when the selection disappears.
+    public static func visibleSelection(_ selected: String?, among bots: [Bot]) -> Bot? {
+        if let selected, let current = bots.first(where: {
+            $0.hidden != true && $0.id.utf8.elementsEqual(selected.utf8)
+        }) { return current }
+        return bots.first { $0.hidden != true }
+    }
+
     /// Archived bots, by name, for the Archived Bots list.  Restore needs no
     /// rule: an archived bot may always come back.
     public static func archivedBots(_ bots: [Bot]) -> [Bot] {

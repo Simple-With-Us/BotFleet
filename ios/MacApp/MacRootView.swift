@@ -63,6 +63,9 @@ public struct MacRootView: View {
         .sheet(isPresented: $session.isPresentingNewRoom) {
             MacNewRoomSheet()
         }
+        .sheet(item: $session.newBotSection) { target in
+            MacBotSectionSheet(target: target)
+        }
         .sheet(item: $session.botEditor) { target in
             MacBotEditorSheet(target: target)
         }
@@ -242,7 +245,7 @@ struct MacSidebarView: View {
                             .tag(SidebarSelection.bot(bot.id))
                             .contextMenu {
                                 if session.canManageBots {
-                                    MacBotMenuActions(bot: bot)
+                                    MacBotMenuActions(bot: bot, route: session.archiveRoute)
                                 }
                             }
                         }
@@ -302,6 +305,23 @@ struct MacSidebarView: View {
                 .accessibilityLabel("Settings")
 
                 Spacer()
+                let archived = BotOrganize.archivedBots(session.state.bots)
+                if session.canManageBots, !archived.isEmpty {
+                    let route = session.archiveRoute
+                    Menu("Archived Bots", systemImage: "archivebox") {
+                        ForEach(archived) { bot in
+                            Button("Restore \(bot.name)") {
+                                Task {
+                                    await session.organizeBot(bot, .restore, on: route, notice: "Restored \(bot.name).")
+                                }
+                            }
+                        }
+                    }
+                    .labelStyle(.iconOnly)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Restore an archived bot")
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -339,9 +359,51 @@ struct MacSidebarView: View {
     }
 }
 
+struct MacBotSectionTarget: Identifiable {
+    let id = UUID()
+    let bot: Bot
+    let route: UUID
+}
+
+private struct MacBotSectionSheet: View {
+    @EnvironmentObject private var session: MacSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    let target: MacBotSectionTarget
+
+    var body: some View {
+        let section = BotOrganize.sectionName(from: name)
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Move \(target.bot.name) to a New Section").font(.headline)
+            TextField("Section Name", text: $name)
+                .onChange(of: name) { _, value in name = BotOrganize.cappedSectionInput(value) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Move") {
+                    guard let section else { return }
+                    dismiss()
+                    Task {
+                        await session.organizeBot(
+                            target.bot, .moveToSection(section), on: target.route,
+                            notice: "Moved \(target.bot.name) to \(section)."
+                        )
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(section == nil || session.archiveRoute != target.route)
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+        .onChange(of: session.archiveRoute) { _, _ in dismiss() }
+    }
+}
+
 struct MacBotMenuActions: View {
     @EnvironmentObject private var session: MacSession
     let bot: Bot
+    let route: UUID
 
     var body: some View {
         Button("Bot Settings…", systemImage: "gearshape") {
@@ -354,16 +416,22 @@ struct MacBotMenuActions: View {
                 await session.organizeBot(
                     bot,
                     .pin(bot.pinned != true),
+                    on: route,
                     notice: bot.pinned == true ? "Unpinned \(bot.name)." : "Pinned \(bot.name)."
                 )
             }
         }
         .help(bot.pinned == true ? "Unpin this bot" : "Keep this bot at the top")
-        chiefItem
-        Button("Mark As Unread", systemImage: "circlebadge") {
-            Task { await session.organizeBot(bot, .markUnread, notice: "Marked \(bot.name) unread.") }
+        if session.harnessClient != nil { chiefItem }
+        Button(bot.unread ? "Mark As Read" : "Mark As Unread", systemImage: "circlebadge") {
+            Task {
+                await session.organizeBot(
+                    bot, BotOrganizePatch(unread: !bot.unread), on: route,
+                    notice: bot.unread ? "Marked \(bot.name) read." : "Marked \(bot.name) unread."
+                )
+            }
         }
-        .help("Show an unread badge for this bot")
+        .help(bot.unread ? "Clear the unread badge" : "Show an unread badge for this bot")
         sectionItem
         Divider()
         archiveItem
@@ -385,6 +453,7 @@ struct MacBotMenuActions: View {
                     await session.organizeBot(
                         bot,
                         .chiefOfStaff(false),
+                        on: route,
                         notice: "Took \(bot.name) off as Chief of Staff."
                     )
                 }
@@ -399,6 +468,7 @@ struct MacBotMenuActions: View {
                     await session.organizeBot(
                         bot,
                         .chiefOfStaff(true),
+                        on: route,
                         notice: "Made \(bot.name) Chief of Staff."
                     )
                 }
@@ -414,7 +484,7 @@ struct MacBotMenuActions: View {
                 .accessibilityHint(reason)
         } else {
             Button("Archive", systemImage: "archivebox") {
-                Task { await session.organizeBot(bot, .archive, notice: "Archived \(bot.name).") }
+                Task { await session.organizeBot(bot, .archive, on: route, notice: "Archived \(bot.name).") }
             }
         }
     }
@@ -429,6 +499,7 @@ struct MacBotMenuActions: View {
                     await session.organizeBot(
                         bot,
                         .moveToSection(nil),
+                        on: route,
                         notice: "Took \(bot.name) out of its section."
                     )
                 }
@@ -440,11 +511,16 @@ struct MacBotMenuActions: View {
                         await session.organizeBot(
                             bot,
                             .moveToSection(name),
+                            on: route,
                             notice: "Moved \(bot.name) to \(name)."
                         )
                     }
                 }
                 .disabled(current == name)
+            }
+            Divider()
+            Button("New Section…", systemImage: "folder.badge.plus") {
+                session.newBotSection = MacBotSectionTarget(bot: bot, route: route)
             }
         } label: {
             Label("Move To Section", systemImage: "folder")
@@ -788,7 +864,7 @@ struct MacThreadListView: View {
 
                 if let bot = session.activeBot {
                     Menu("Bot Actions", systemImage: "ellipsis.circle") {
-                        MacBotMenuActions(bot: bot)
+                        MacBotMenuActions(bot: bot, route: session.archiveRoute)
                     }
                     .controlSize(.small)
                     .disabled(!session.canManageBots)
