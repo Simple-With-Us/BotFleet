@@ -3715,9 +3715,10 @@ struct CardView: View {
         guard !readOnly else { return }
         if !card.isPermission {
             guard questionAnswerTask == nil, let target = questionTarget else { return }
+            let routeGeneration = session.chatRouteGeneration
             questionAnswerTask = Task {
                 defer { questionAnswerTask = nil }
-                await session.answerQuestion(choice, chat: chat, target: target)
+                await session.answerQuestion(choice, chat: chat, target: target, routeGeneration: routeGeneration)
             }
             return
         }
@@ -3766,7 +3767,7 @@ struct CardView: View {
 
     private var canAnswerQuestion: Bool {
         guard questionAnswerTask == nil, let target = questionTarget else { return false }
-        return session.questionDraft(for: target).canSubmit
+        return !session.questionDrafts.hasConflict(for: target) && session.questionDraft(for: target).canSubmit
     }
 
     private func sendAnswerText(card: OptionCard, target: Session.QuestionAnswerTarget) {
@@ -3810,9 +3811,15 @@ struct CardView: View {
                 .disabled(!canSend)
                 .accessibilityLabel("Send Answer")
             }
-            if draft.phase == .unconfirmed {
+            if session.questionDrafts.hasConflict(for: target) {
+                questionUnavailable("This question changed.\u{00A0} Any answer you typed stays with the original question.")
+            } else if draft.phase == .unverified {
+                questionUnavailable(session.status == .live
+                    ? "The computer couldn’t verify this question.\u{00A0} Your answer is still here."
+                    : "This computer is offline.\u{00A0} Your answer is still here.")
+            } else if draft.phase == .unconfirmed {
                 Text(session.status == .live
-                    ? "Answer delivery is unconfirmed.\u{00A0} Try again to check that the question is still open."
+                    ? "The computer hasn’t confirmed delivery.\u{00A0} Your answer is still here."
                     : "This computer is offline.\u{00A0} Your answer is still here.")
                     .font(.footnote)
                     .foregroundStyle(Color.secondary)
@@ -3825,10 +3832,27 @@ struct CardView: View {
                     .font(.footnote)
                     .foregroundStyle(Color.secondary)
             }
+        } else {
+            questionUnavailable("Answers are temporarily unavailable while BotFleet verifies this conversation.")
         }
     }
 
+    private func questionUnavailable(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(Color.secondary)
+    }
+
     var body: some View {
+        if message.card?.isPermission == false {
+            QuestionDraftUpdates(store: session.questionDrafts) { cardBody }
+        } else {
+            cardBody
+        }
+    }
+
+    @ViewBuilder
+    private var cardBody: some View {
         if let card = message.card {
             VStack(alignment: .leading, spacing: 10) {
                 if card.isPending {
@@ -3901,10 +3925,18 @@ struct CardView: View {
                     .strokeBorder(card.isPending ? tint : .clear, lineWidth: 1.5)
             }
             .onChange(of: session.chatRouteGeneration) { _, _ in questionAnswerTask?.cancel() }
+            .onChange(of: questionTarget) { _, _ in questionAnswerTask?.cancel() }
             .onChange(of: readOnly) { _, _ in questionAnswerTask?.cancel() }
             .onDisappear { questionAnswerTask?.cancel() }
         }
     }
+}
+
+private struct QuestionDraftUpdates<Content: View>: View {
+    @ObservedObject var store: PendingQuestionDraftStore<Session.SendPairing>
+    @ViewBuilder var content: () -> Content
+
+    var body: some View { content() }
 }
 
 /// A frame of the bot's computer. In the paged shape the pixels are not in
