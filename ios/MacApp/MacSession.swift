@@ -620,20 +620,33 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func roomMessagePinTarget(for message: Message, in target: ComposerTarget) -> RoomMessagePinTarget? {
-        guard let room = writablePinRoom(for: target), BotOrganize.canPin(message) else { return nil }
+        guard let room = writablePinRoom(for: target), BotOrganize.canPin(message),
+              state.macConversationProjection(for: target.threadId).visible.contains(where: {
+                  $0.id.utf8.elementsEqual(message.id.utf8) && $0.queued != true && BotOrganize.canPin($0)
+              }) else { return nil }
         return RoomMessagePinTarget(composer: target, messageID: message.id, expectedPinnedMessageID: room.pinnedMessageId)
     }
 
-    func pinnedRoomMessage(in messages: [Message], target: ComposerTarget) -> Message? {
-        guard let room = writablePinRoom(for: target) else { return nil }
-        return BotOrganize.pinnedMessage(id: room.pinnedMessageId, in: messages)
+    func roomPinAnchor(for target: ComposerTarget) -> MacRoomPinAnchor? {
+        guard let room = readablePinRoom(for: target) else { return nil }
+        return MacRoomPinAnchor(target: target, room: room)
+    }
+
+    func loadRoomPinContext(_ pin: MacRoomPinAnchor) async throws -> [Message] {
+        try Task.checkCancellation()
+        guard roomPinAnchor(for: pin.target) == pin else { throw CancellationError() }
+        let page = try await transcriptContext(around: pin.messageID, in: pin.target, limit: MacRoomPinAnchor.contextLimit)
+        try Task.checkCancellation()
+        guard roomPinAnchor(for: pin.target) == pin else { throw CancellationError() }
+        guard let messages = pin.context(in: page) else { throw ConversationFindError.missingMessage }
+        return messages
     }
 
     func applyRoomMessagePin(_ action: RoomMessagePinTarget) async {
         let target = action.composer
         guard let room = writablePinRoom(for: target), room.pinnedMessageId == action.expectedPinnedMessageID,
               state.macConversationProjection(for: target.threadId).visible.contains(where: {
-                  $0.id.utf8.elementsEqual(action.messageID.utf8) && BotOrganize.canPin($0)
+                  $0.id.utf8.elementsEqual(action.messageID.utf8) && $0.queued != true && BotOrganize.canPin($0)
               }) else { return }
         let next = action.clearsPin ? nil : action.messageID
         do {
@@ -655,11 +668,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    private func writablePinRoom(for target: ComposerTarget) -> Room? {
+    private func readablePinRoom(for target: ComposerTarget) -> Room? {
         guard !Task.isCancelled, composerTarget == target,
-              (target.address.host == .nativeThisMac && nativeReactionChat != nil) || transcriptHarness(for: target) != nil,
+              status.isConnected,
+              (target.address.host == .nativeThisMac && nativeChat != nil) || transcriptHarness(for: target) != nil,
               case let .room(id) = target.destination, let room = activeRoom,
-              room.id.utf8.elementsEqual(id.utf8), room.threadId.utf8.elementsEqual(target.threadId.utf8),
+              room.id.utf8.elementsEqual(id.utf8), room.threadId.utf8.elementsEqual(target.threadId.utf8) else { return nil }
+        return room
+    }
+
+    private func writablePinRoom(for target: ComposerTarget) -> Room? {
+        guard let room = readablePinRoom(for: target),
+              target.address.host != .nativeThisMac || nativeReactionChat != nil,
               room.supportsScopedMessagePins == true else { return nil }
         return room
     }
@@ -916,24 +936,30 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func findMessageContext(_ hit: SearchHit, in target: ComposerTarget) async throws -> [Message] {
+        guard hit.threadId.utf8.elementsEqual(target.threadId.utf8) else { throw ConversationFindError.disconnected }
+        let page = try await transcriptContext(around: hit.messageId, in: target, limit: 25)
+        guard page.messages.contains(where: { $0.id.utf8.elementsEqual(hit.messageId.utf8) }) else {
+            throw ConversationFindError.missingMessage
+        }
+        return page.messages
+    }
+
+    private func transcriptContext(around messageID: String, in target: ComposerTarget, limit: Int) async throws -> ThreadPage {
         try Task.checkCancellation()
-        guard canFindConversation, composerTarget == target, hit.threadId.utf8.elementsEqual(target.threadId.utf8) else {
+        guard canFindConversation, composerTarget == target else {
             throw ConversationFindError.disconnected
         }
         let page: ThreadPage
         if let nativeChat {
-            page = try await nativeChat.transcript(threadId: target.threadId, around: hit.messageId, limit: 25)
+            page = try await nativeChat.transcript(threadId: target.threadId, around: messageID, limit: limit)
         } else if let client = transcriptHarness(for: target) {
-            page = try await client.messages(threadId: target.threadId, around: hit.messageId, limit: 25)
+            page = try await client.messages(threadId: target.threadId, around: messageID, limit: limit)
         } else {
             throw ConversationFindError.disconnected
         }
         try Task.checkCancellation()
         guard status.isConnected, composerTarget == target else { throw CancellationError() }
-        guard page.messages.contains(where: { $0.id.utf8.elementsEqual(hit.messageId.utf8) }) else {
-            throw ConversationFindError.missingMessage
-        }
-        return page.messages
+        return page
     }
 
     struct TranscriptCardTarget: Equatable {
