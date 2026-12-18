@@ -58,7 +58,7 @@ public struct ReplyTimingView: View {
             if let firstTextMS = timing.firstTextMS {
                 detailRow("First Visible Text", value: "\(firstTextMS) ms")
             }
-            detailRow("Provider Attempts", value: "\(timing.attempts)")
+            detailRow("Engine Attempts", value: "\(timing.attempts)")
 
             if timing.reportedInputTokens != nil || timing.reportedOutputTokens != nil {
                 Divider()
