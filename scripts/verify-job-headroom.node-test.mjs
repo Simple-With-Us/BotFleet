@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { FIXTURE_WORKLOAD, fixtureCgroup, readCounters, validateLimits, verifyFixtureStop, verifyKernelStop } from "./verify-job-headroom.mjs";
+import { readExitFile, spawnJobProcess } from "../server/jobs/runner.ts";
+import { FIXTURE_WORKLOAD, fixtureCgroup, fixtureJobRegistry, observeJobClassification, observeResourceReadback, readCounters, validateLimits, verifyFixtureStop, verifyJobResourceLimits, verifyKernelStop } from "./verify-job-headroom.mjs";
 
 const limits = { "cpu.max": "10000 100000", "memory.max": "100663296", "memory.swap.max": "0", "pids.max": "8" };
 
@@ -82,6 +85,50 @@ test("the matching fixture sentinel proves the wrapper exit without assigning a 
   });
   assert.throws(() => verifyFixtureStop({ code: 42, signal: null }, null), /fixture's memory-stop status/);
   assert.throws(() => verifyFixtureStop({ code: null, signal: "SIGKILL" }, 42), /fixture's memory-stop status/);
+});
+
+test("the actual wrapper and registry do not infer a job-local OOM from exit 42 or 137", { skip: process.platform === "win32" }, async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), "bf-headroom-classification-"));
+  const registry = fixtureJobRegistry(scratch, (spec) => spawnJobProcess({ ...spec,
+    env: { PATH: "/usr/bin:/bin" }, shell: "/bin/sh" }));
+  t.after(async () => {
+    for (const job of registry.running()) await registry.kill(job.id, "system");
+    registry.dispose();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  for (const [status, signal] of [[42, null], [137, "SIGKILL"]]) {
+    const started = registry.start({ botId: "fixture-bot", threadId: "fixture-thread", cwd: scratch,
+      command: `exit ${status}`, onComplete: "none" });
+    assert.equal(started.ok, true);
+    const jobId = started.job.id;
+    await registry.waitForEnd(jobId, 3_000);
+    const exitFileCode = readExitFile(join(scratch, "jobs", `${jobId}.exit`));
+    assert.equal(exitFileCode, status);
+    const row = registry.get(jobId);
+    assert.deepEqual(observeJobClassification(row, jobId, exitFileCode), {
+      jobId, status: "failed", exitCode: status, signal, reason: null, killedBy: null,
+    });
+    assert.throws(() => observeJobClassification(row, "different-job", exitFileCode), /exact job/);
+    assert.throws(() => observeJobClassification(row, jobId, null), /exit file/);
+  }
+});
+
+test("the production owner responder reports its selected cgroup and rejects companion access", () => {
+  const scope = "/user.slice/fixture.service";
+  const directory = `/sys/fs/cgroup${scope}`;
+  const readGroup = (name) => limits[name];
+  const view = observeResourceReadback({
+    scratch: "/unused", hostId: "server:fixture", cgroup: `0::${scope}`,
+    mountinfo: "29 24 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
+    readText: (path) => path.startsWith(`${directory}/`) ? readGroup(path.slice(directory.length + 1)) : undefined,
+  });
+  assert.equal(view.ownerStatus, 200);
+  assert.equal(view.companionStatus, 403);
+  assert.match(view.enforcement.memory.mechanism, /whole server/);
+  assert.deepEqual(verifyJobResourceLimits(view, directory, readGroup), limits);
+  assert.throws(() => verifyJobResourceLimits(view, "/sys/fs/cgroup/other.service", readGroup), /different cgroup/);
+  assert.throws(() => verifyJobResourceLimits(view, directory,
+    (name) => name === "memory.max" ? "max" : readGroup(name)), /kernel caps/);
 });
 
 test("the embedded workload compiles without executing it", { skip: !existsSync("/usr/bin/python3") }, () => {

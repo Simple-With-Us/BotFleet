@@ -6,15 +6,16 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 
 import { DEFAULT_ADMISSION } from "../server/jobs/admission.ts";
+import { DEFAULT_JOBS_SETTINGS, JobRegistry } from "../server/jobs/registry.ts";
 import { readExitFile, spawnJobProcess } from "../server/jobs/runner.ts";
-import { hostResourcesReport, ownCgroupDirectory } from "../server/host-resources.ts";
+import { createHostResourcesResponder, ownCgroupDirectory } from "../server/host-resources.ts";
 
 const CGROUP_ROOT = "/sys/fs/cgroup/";
 const CPU_QUOTA_PERCENT = 10;
 const MEMORY_LIMIT_BYTES = 96 * 1024 * 1024;
 const PID_LIMIT = 8;
 const RUNTIME_LIMIT_SECONDS = 20;
-const MEMORY_STOP_EXIT = 42;
+const FIXTURE_OOM_SENTINEL = 42;
 const EXERCISE = "--exercise-isolated-job";
 const UNIT_NAME = /^botfleet-job-headroom-[a-f0-9-]{36}\.service$/;
 const USAGE = `Usage: node scripts/verify-job-headroom.mjs ${EXERCISE}`;
@@ -93,12 +94,32 @@ export function verifyKernelStop(before, after, grandchildStatus) {
 }
 
 export function verifyFixtureStop(terminal, exitFileCode) {
-  if (terminal.code !== MEMORY_STOP_EXIT || terminal.signal !== null || exitFileCode !== MEMORY_STOP_EXIT) {
+  if (terminal.code !== FIXTURE_OOM_SENTINEL || terminal.signal !== null || exitFileCode !== FIXTURE_OOM_SENTINEL) {
     throw new Error("The actual job wrapper did not return the fixture's memory-stop status");
   }
   // The Python workload returns this sentinel after the verified kernel kill.
   // It carries no implication about how the production registry classifies it.
   return { evidence: "local cgroup OOM kill", wrapperExitCode: terminal.code, grandchildSignal: "SIGKILL" };
+}
+
+export function fixtureJobRegistry(scratch, spawn) {
+  return new JobRegistry({
+    dir: join(scratch, "jobs"), dataDir: scratch, platform: "linux",
+    settings: () => DEFAULT_JOBS_SETTINGS, spendBlocked: () => false, broadcast: () => {},
+    probe: { swapUsedPercent: () => null, freeDiskBytes: () => null }, listProcesses: async () => [],
+    graceMs: 300, spawn,
+  });
+}
+
+export function observeJobClassification(job, expectedId, exitFileCode) {
+  if (!job || job.id !== expectedId || !Number.isInteger(exitFileCode) || job.exitCode !== exitFileCode || !Number.isFinite(job.endedAt) ||
+      !["completed", "failed", "killed", "lost"].includes(job.status)) {
+    throw new Error("The job registry did not settle the exact job with the wrapper's exit file");
+  }
+  return {
+    jobId: job.id, status: job.status, exitCode: job.exitCode, signal: job.signal,
+    reason: job.reason ?? null, killedBy: job.killedBy ?? null,
+  };
 }
 
 // The job and its fork are the only processes that remain in this unit.
@@ -171,7 +192,7 @@ _, status = os.waitpid(child, 0)
 exit_status = os.waitstatus_to_exitcode(status)
 write_marker("result", {"grandchildStatus": exit_status})
 wait_for("collected")
-sys.exit(${MEMORY_STOP_EXIT} if exit_status == -9 else 1)
+sys.exit(${FIXTURE_OOM_SENTINEL} if exit_status == -9 else 1)
 `;
 
 function read(path) {
@@ -191,19 +212,33 @@ function assertMembers(directory, expected) {
   }
 }
 
-function reportJobLimits(scratch, cgroup, mountinfo, hostId) {
-  // Use the ordinary resources reporter with the fixture job's observed
-  // proc record. Everything the enforcement code reads is from the kernel.
-  // Capacity sampling is deliberately absent in this narrowly scoped proof.
-  const report = hostResourcesReport({
+export function observeResourceReadback({ scratch, cgroup, mountinfo, hostId, readText = read }) {
+  const cgroupDirectory = ownCgroupDirectory(cgroup, mountinfo);
+  if (!cgroupDirectory) throw new Error("Resource scope could not be resolved");
+  // Use the production endpoint's responder against an observed process's
+  // proc record. A job-scoped injection does not add a per-job endpoint.
+  const respond = createHostResourcesResponder({
     hostId, platform: "linux", version: null, dataDir: scratch,
     probe: { capacitySample: () => ({ swapTotalBytes: null, swapUsedBytes: null, diskFreeBytes: null, memoryAvailablePercent: null }) },
     thresholds: () => DEFAULT_ADMISSION,
-    readText: (path) => path === "/proc/self/cgroup" ? cgroup : path === "/proc/self/mountinfo" ? mountinfo : read(path),
+    readText: (path) => path === "/proc/self/cgroup" ? cgroup : path === "/proc/self/mountinfo" ? mountinfo : readText(path),
   });
-  const limits = Object.fromEntries(["cpu.max", "memory.max", "memory.swap.max", "pids.max"].map((key) => [key, report.observedLimits[key]]));
+  const caller = { localOwner: true, fromCompanion: false, viaNamedTunnel: false };
+  const owner = respond(caller);
+  const companionStatus = respond({ ...caller, fromCompanion: true }).status;
+  if (owner.status !== 200 || companionStatus !== 403 || owner.body.hostId !== hostId) {
+    throw new Error("The production resource responder did not preserve the owner and companion boundary");
+  }
+  const { observedLimits, enforcement, limitations } = owner.body;
+  return { hostId, cgroupDirectory, ownerStatus: owner.status, companionStatus, observedLimits, enforcement, limitations };
+}
+
+export function verifyJobResourceLimits(resource, directory, readGroup) {
+  if (resource.cgroupDirectory !== directory) throw new Error("The reported limits refer to a different cgroup");
+  const limits = Object.fromEntries(["cpu.max", "memory.max", "memory.swap.max", "pids.max"].map((key) => [key, resource.observedLimits[key]]));
   validateLimits(limits);
-  if (["cpu", "memory", "swap"].some((key) => report.enforcement[key].kind !== "kernelCap")) {
+  if (Object.entries(limits).some(([key, value]) => readGroup(key) !== value) ||
+      ["cpu", "memory", "swap"].some((key) => resource.enforcement[key].kind !== "kernelCap")) {
     throw new Error("The resource reporter could not identify the fixture kernel caps");
   }
   return limits;
@@ -238,18 +273,20 @@ async function exercise(signal) {
   const mountinfo = read("/proc/self/mountinfo");
   if (!ownCgroupDirectory(supervisorCgroup, mountinfo)) throw new Error("The supervisor has no resolvable cgroup v2");
   const scratch = mkdtempSync("/tmp/botfleet-job-headroom-");
-  const log = join(scratch, "job.log");
-  const exitPath = join(scratch, "job.exit");
+  let log;
+  let exitPath;
   let child;
   let exit;
+  let jobId;
   let complete = false;
+  let registry;
   const deadline = performance.now() + 24_000;
-  const until = async (probe) => {
+  const until = async (probe, { allowTerminal = false } = {}) => {
     while (performance.now() < deadline) {
       signal.throwIfAborted();
       const state = probe();
       if (state !== undefined) return state;
-      if (exit) throw new Error(`The fixture job exited early (${exit.code ?? exit.signal})`);
+      if (exit && !allowTerminal) throw new Error(`The fixture job exited early (${exit.code ?? exit.signal})`);
       await sleep(25, undefined, { signal });
     }
     throw new Error("Timed out collecting the isolated fixture results");
@@ -262,11 +299,24 @@ async function exercise(signal) {
   try {
     signal.throwIfAborted();
     writeFileSync(join(scratch, "workload.py"), FIXTURE_WORKLOAD, { mode: 0o600 });
-    const started = spawnJobProcess({ command: unitCommand(unit, scratch), cwd: scratch, env, logPath: log, exitPath, cpuSeconds: 8, shell: "/bin/sh" });
+    registry = fixtureJobRegistry(scratch, (spec) => {
+      log = spec.logPath;
+      exitPath = spec.exitPath;
+      const spawned = spawnJobProcess({ ...spec, env: { ...env, BOTFLEET_JOB_ID: spec.env.BOTFLEET_JOB_ID }, cpuSeconds: 8, shell: "/bin/sh" });
+      if (spawned.ok) {
+        child = spawned.child;
+        child.once("exit", (code, childSignal) => { exit = { code, signal: childSignal }; });
+        child.once("error", (error) => { exit = { code: null, signal: error.code ?? "spawn failed" }; });
+      }
+      return spawned;
+    });
+    const started = registry.start({
+      botId: "fixture-bot", threadId: "fixture-thread", command: unitCommand(unit, scratch), cwd: scratch, onComplete: "none",
+    });
     if (!started.ok) throw new Error(started.error);
-    child = started.child;
-    child.once("exit", (code, childSignal) => { exit = { code, signal: childSignal }; });
-    child.once("error", (error) => { exit = { code: null, signal: error.code ?? "spawn failed" }; });
+    jobId = started.job.id;
+    const hostId = started.job.host;
+    if (!hostId?.startsWith("server:")) throw new Error("The registry did not create an isolated Linux job");
     const { ps } = await marker("ready");
     if (!Array.isArray(ps) || ps.length !== 2 || ps[0] === ps[1] || !ps.every((pid) => Number.isSafeInteger(pid) && pid > 1)) {
       throw new Error("Invalid fixture process ownership record");
@@ -274,6 +324,10 @@ async function exercise(signal) {
     const [jobPid, grandchildPid] = ps;
     const cgroup = read(`/proc/${jobPid}/cgroup`);
     const directory = fixtureCgroup(cgroup, mountinfo, supervisorCgroup, unit);
+    const jobMountinfo = read(`/proc/${jobPid}/mountinfo`);
+    if (ownCgroupDirectory(cgroup, jobMountinfo) !== directory) {
+      throw new Error("The fixture job and supervisor resolve different cgroup paths");
+    }
     const identity = groupIdentity(directory);
     assertMembers(directory, ps);
     const grandchildProc = read(`/proc/${grandchildPid}/status`);
@@ -281,8 +335,10 @@ async function exercise(signal) {
       throw new Error("The allocator is not a child of the fixture job in its cgroup");
     }
     if (!/^NoNewPrivs:[ \t]+1$/m.test(grandchildProc)) throw new Error("The fixture grandchild did not inherit NoNewPrivileges");
-    const limits = reportJobLimits(scratch, cgroup, mountinfo, `server:${id}`);
     const readGroup = (name) => read(join(directory, name));
+    const resourceBefore = observeResourceReadback({ scratch, cgroup, mountinfo: jobMountinfo, hostId });
+    const limits = verifyJobResourceLimits(resourceBefore, directory, readGroup);
+    const supervisorReadback = observeResourceReadback({ scratch, cgroup: supervisorCgroup, mountinfo, hostId });
     const before = readCounters(readGroup);
     if (readGroup("memory.oom.group") !== "0" || before.oomKills !== 0 || before.localOomKills !== 0 ||
         before.localOomEvents !== 0 || before.localMemoryMaxEvents !== 0 || groupIdentity(directory) !== identity) {
@@ -296,29 +352,40 @@ async function exercise(signal) {
     if (groupIdentity(directory) !== identity || read("/proc/self/cgroup") !== supervisorCgroup) {
       throw new Error("The fixture cgroup or the supervisor's scope changed during the test");
     }
-    const finalLimits = reportJobLimits(scratch, cgroup, mountinfo, `server:${id}`);
+    const resourceAfter = observeResourceReadback({
+      scratch, cgroup: read(`/proc/${jobPid}/cgroup`), mountinfo: read(`/proc/${jobPid}/mountinfo`), hostId,
+    });
+    const finalLimits = verifyJobResourceLimits(resourceAfter, directory, readGroup);
     if (Object.keys(limits).some((key) => limits[key] !== finalLimits[key])) throw new Error("The fixture kernel caps changed during the test");
     const delta = verifyKernelStop(before, after, grandchildStatus);
     writeFileSync(join(scratch, "collected"), "", { mode: 0o600, flag: "wx" });
     const terminal = await until(() => exit);
-    const fixtureStop = verifyFixtureStop(terminal, readExitFile(exitPath));
-    await until(() => existsSync(directory) ? undefined : true);
+    const exitFileCode = readExitFile(exitPath);
+    const fixtureStop = verifyFixtureStop(terminal, exitFileCode);
+    const registryClassification = observeJobClassification(registry.get(jobId), jobId, exitFileCode);
+    await until(() => existsSync(directory) ? undefined : true, { allowTerminal: true });
     complete = true;
     return {
       kind: "isolated-job-cgroup", unit, runtimeLimitSeconds: RUNTIME_LIMIT_SECONDS, limits, before, after, delta,
-      fixtureStop,
+      fixtureStop, registryClassification,
+      resourceReadback: { fixtureJobBefore: resourceBefore, fixtureJobAfter: resourceAfter, supervisor: supervisorReadback },
       supervisor: { pid: process.pid, outsideJobCgroup: true, survived: true },
       unitCollected: true, productionJobEnforcementVerified: false,
     };
   } catch (error) {
-    const detail = existsSync(log) ? read(log).slice(-1200) : "";
+    const detail = log && existsSync(log) ? read(log).slice(-1200) : "";
     throw new Error(detail ? `${error.message}\nFixture job: ${detail}` : error.message, { cause: error });
   } finally {
-    if (!complete && child) {
-      spawnSync("/usr/bin/systemctl", ["--user", "stop", unit], { env, stdio: "ignore", timeout: 2_500, killSignal: "SIGKILL" });
-      if (!exit) child.kill();
+    try {
+      if (!complete && child) {
+        spawnSync("/usr/bin/systemctl", ["--user", "stop", unit], { env, stdio: "ignore", timeout: 2_500, killSignal: "SIGKILL" });
+        if (!exit && jobId) await registry.kill(jobId, "system");
+        else if (!exit) child.kill();
+      }
+    } finally {
+      registry?.dispose();
+      rmSync(scratch, { recursive: true, force: true });
     }
-    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
