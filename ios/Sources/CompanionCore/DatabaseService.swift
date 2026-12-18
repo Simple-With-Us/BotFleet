@@ -947,8 +947,11 @@ public actor DatabaseService {
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let branch = try nativeBotMessageBranch(threadId: threadId)
         let sql = """
-        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json, rowid
-        FROM messages WHERE thread_id = ?1 AND id IN (SELECT value FROM json_each(?2));
+        SELECT message.id, message.thread_id, message.role, message.kind, message.content, message.created_at,
+               message.model, message.active_leaf_id, message.metadata_json, message.rowid
+        FROM (SELECT DISTINCT value FROM json_each(?2)) AS requested
+        CROSS JOIN messages AS message ON message.id = requested.value
+        WHERE message.thread_id = ?1;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
