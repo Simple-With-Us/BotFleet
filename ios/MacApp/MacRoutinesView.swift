@@ -8,12 +8,18 @@ struct MacRoutinesView: View {
         let target: MacRoutineList.Target
     }
 
+    private struct SelectedRun {
+        let run: RoutineRun
+        let target: MacRoutineList.Target
+    }
+
     private enum Action { case toggle, run, delete }
 
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
     @State private var showsHistory = false
-    @State private var acknowledgement: UUID?
+    @State private var runOperation: UUID?
+    @State private var runToCancel: SelectedRun?
     @State private var routineToDelete: ScheduledRow?
     @State private var working: [String: UUID] = [:]
     @State private var notice: String?
@@ -34,6 +40,7 @@ struct MacRoutinesView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
+                    .disabled(runOperation != nil)
                     .fixedSize()
                     if showsHistory {
                         Button("Refresh", systemImage: "arrow.clockwise") {
@@ -41,7 +48,7 @@ struct MacRoutinesView: View {
                             notice = nil
                             Task { await session.loadRoutines(for: target) }
                         }
-                        .disabled(list.isLoading || acknowledgement != nil)
+                        .disabled(list.isLoading || runOperation != nil)
                     } else {
                         Button("New Routine…") { session.presentNewRoutine(on: target) }
                             .help("Make a new routine for this fleet")
@@ -99,11 +106,30 @@ struct MacRoutinesView: View {
         }
         .onChange(of: target) { _, _ in
             routineToDelete = nil
+            runToCancel = nil
             working.removeAll()
             showsHistory = false
-            acknowledgement = nil
+            runOperation = nil
             notice = nil
             failure = nil
+        }
+        .alert(
+            "Cancel This Run?",
+            isPresented: Binding(
+                get: { runToCancel != nil },
+                set: { if !$0 { runToCancel = nil } }
+            ),
+            presenting: runToCancel
+        ) { selected in
+            Button("Cancel Run", role: .destructive) { cancelRun(selected) }
+            Button("Keep Run", role: .cancel) {}
+        } message: { selected in
+            let name = selected.run.routineName
+            if selected.run.status == "queued" {
+                Text("Remove this run of \(name) from the queue?\u{00A0} Its schedule will stay in place.")
+            } else {
+                Text("Stop this run of \(name) and close any open approvals in its conversation?\u{00A0} Its schedule will stay in place.")
+            }
         }
         .sheet(item: $session.routineEditor) { target in
             MacRoutineEditorSheet(target: target)
@@ -207,9 +233,15 @@ struct MacRoutinesView: View {
                 Spacer()
                 Text(verbatim: status)
                     .foregroundStyle(run.needsAcknowledgement ? Color.red : Color.secondary)
-                if run.needsAcknowledgement {
+                if list.canCancel(run, on: target) {
+                    Button("Cancel Run…", role: .destructive) {
+                        runToCancel = SelectedRun(run: run, target: target)
+                    }
+                    .disabled(runOperation != nil)
+                    .accessibilityLabel("Cancel Run of \(run.routineName)")
+                } else if run.needsAcknowledgement {
                     Button("Mark Seen") { acknowledge(run, on: target) }
-                        .disabled(acknowledgement != nil || !list.canAcknowledge(run, on: target))
+                        .disabled(runOperation != nil || !list.canAcknowledge(run, on: target))
                         .accessibilityLabel("Mark \(run.routineName) Seen")
                 } else if run.seenAt != nil {
                     Label("Seen", systemImage: "checkmark.circle").foregroundStyle(.secondary)
@@ -243,20 +275,39 @@ struct MacRoutinesView: View {
         }
     }
 
-    private func acknowledge(_ run: RoutineRun, on target: MacRoutineList.Target) {
-        guard acknowledgement == nil, session.routineListTarget == target else { return }
+    private func cancelRun(_ selected: SelectedRun) {
+        guard runOperation == nil, session.routineListTarget == selected.target else { return }
         let operation = UUID()
-        acknowledgement = operation
+        runOperation = operation
         failure = nil
         notice = nil
         Task {
-            defer { if acknowledgement == operation { acknowledgement = nil } }
+            defer { if runOperation == operation { runOperation = nil } }
+            do {
+                try await session.cancelSelectedRoutineRun(selected.run, on: selected.target)
+                guard runOperation == operation, session.routineListTarget == selected.target else { return }
+                notice = "Cancelled the selected run of \(selected.run.routineName)."
+            } catch {
+                guard runOperation == operation, session.routineListTarget == selected.target else { return }
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    private func acknowledge(_ run: RoutineRun, on target: MacRoutineList.Target) {
+        guard runOperation == nil, session.routineListTarget == target else { return }
+        let operation = UUID()
+        runOperation = operation
+        failure = nil
+        notice = nil
+        Task {
+            defer { if runOperation == operation { runOperation = nil } }
             do {
                 try await session.acknowledgeRoutineRun(run, on: target)
-                guard acknowledgement == operation, session.routineListTarget == target else { return }
+                guard runOperation == operation, session.routineListTarget == target else { return }
                 notice = "Marked \(run.routineName) seen."
             } catch {
-                guard acknowledgement == operation, session.routineListTarget == target else { return }
+                guard runOperation == operation, session.routineListTarget == target else { return }
                 failure = error.localizedDescription
             }
         }
