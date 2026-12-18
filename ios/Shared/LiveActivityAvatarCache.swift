@@ -15,6 +15,7 @@ struct BotActivityAvatar: Codable, Hashable, Sendable {
     var generation: UUID
     var id: UUID
     var crop: Crop
+    var pushedMacApproval: Bool? = nil
 }
 
 struct LiveActivityAvatarCache {
@@ -36,8 +37,21 @@ struct LiveActivityAvatarCache {
 
     /// The widget reads only an image belonging to the current local pairing
     /// generation and the exact conversation named by the activity.
-    static func image(for avatar: BotActivityAvatar?, botId: String, threadId: String) -> UIImage? {
+    static var pushedMacFiles: PushedActivityAvatarFile? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.app.botfleet")
+            .map { PushedActivityAvatarFile(container: $0) }
+    }
+
+    static func image(for avatar: BotActivityAvatar?, botId: String, threadId: String,
+                      pushedKey: PushedActivityAvatarKey? = nil) -> UIImage? {
         guard let avatar else { return nil }
+        if avatar.pushedMacApproval == true {
+            guard let pushedKey, let files = pushedMacFiles else { return nil }
+            let reference = PushedActivityAvatarFile.Reference(generation: avatar.generation, id: avatar.id)
+            guard let data = files.read(reference, for: pushedKey, limit: maxBytes), let image = decodeStill(data),
+                  files.authorizes(reference, for: pushedKey) else { return nil }
+            return image
+        }
         return shared?.image(for: avatar, botId: botId, threadId: threadId)
     }
 

@@ -49,12 +49,13 @@ final class LiveActivityAvatarLoader {
         }
 
         @MainActor
-        func thumbnail(using session: Session, pinnedClient: CompanionClient? = nil) async -> Data? {
+        func thumbnail(using session: Session, pinnedClient: CompanionClient? = nil, boundedApproval: Bool = false) async throws -> Data? {
             switch self {
             case .upload(let path, _):
                 let bytes: Data?
                 if let pinnedClient {
-                    bytes = try? await pinnedClient.avatar(path: path)
+                    if boundedApproval { bytes = try await pinnedClient.approvalAvatar(path: path) }
+                    else { bytes = try await pinnedClient.avatar(path: path) }
                 } else {
                     bytes = await session.avatarData(forPath: path)
                 }
@@ -114,9 +115,10 @@ final class LiveActivityAvatarLoader {
         let color: String
     }
 
-    static func pushedStill(for bot: Bot, session: Session, client: CompanionClient) async -> PushedStill? {
+    static func pushedStill(for bot: Bot, session: Session, client: CompanionClient,
+                            placement: LiveActivityAvatarPlacement) async throws -> PushedStill? {
         guard let source = Source(bot: bot, face: BotState.thinking.rawValue, connection: client.connection),
-              let data = await source.thumbnail(using: session, pinnedClient: client),
+              let data = try await source.thumbnail(using: session, pinnedClient: client, boundedApproval: placement == .inactiveMac),
               !Task.isCancelled else { return nil }
         return PushedStill(bytes: data, crop: source.crop, color: String(bot.color.prefix(32)))
     }
@@ -126,6 +128,12 @@ final class LiveActivityAvatarLoader {
         guard let generation else { return nil }
         return cache?.store(still.bytes, crop: still.crop, generation: generation,
                             botId: target.botID, threadId: target.threadID)
+    }
+
+    func storeInactiveMac(_ still: PushedStill, for key: PushedActivityAvatarKey, pairingID: String) -> BotActivityAvatar? {
+        guard let reference = LiveActivityAvatarCache.pushedMacFiles?.store(still.bytes, for: key, savedPairingID: pairingID)
+        else { return nil }
+        return BotActivityAvatar(generation: reference.generation, id: reference.id, crop: still.crop, pushedMacApproval: true)
     }
 
     private struct Preparation: Equatable {
@@ -220,7 +228,7 @@ final class LiveActivityAvatarLoader {
                 self.removeEntry(key: key)
                 return
             }
-            let bytes = await preparation.source.thumbnail(using: session)
+            let bytes = try? await preparation.source.thumbnail(using: session)
             guard self.entries[key]?.id == id else { return }
             guard !Task.isCancelled, self.generation == generation,
                   self.preparation(for: key, pending: pending, in: session) == preparation else {
