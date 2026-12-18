@@ -10,6 +10,9 @@ public enum NativeTurnFailureCopy {
     public static func sentence(code: String, detail: String) -> String {
         if code == "cancelled" { return "" }
         let blob = (code + "\n" + detail).lowercased()
+        if code == "codex_resume_unconfirmed" || code == "resume_failed" {
+            return "This bot could not confirm the previous conversation.\u{00A0} Check your sign-in and the last reply before continuing."
+        }
         if code == "spawn_error" {
             if blob.contains("not found") {
                 return "This bot could not start on this Mac.\u{00A0} It could not find what it needs to run."

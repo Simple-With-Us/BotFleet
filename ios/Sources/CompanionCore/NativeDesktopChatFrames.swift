@@ -33,8 +33,8 @@ public enum NativeDesktopChatFrames {
             let end = turnEnd("turn.failed", threadId: threadId)
             let explanation: String
             switch code {
-            case "cancelled", "interrupted", "spawn_error":
-                // A spawn failure is already explained in the conversation
+            case "cancelled", "interrupted", "spawn_error", "codex_resume_unconfirmed", "resume_failed":
+                // A startup or resume failure is already explained in the conversation
                 // by the dispatcher's persisted plain sentence
                 // (`NativeTurnFailureCopy`), so the window adds no second
                 // notice here: the ending stays bare.
