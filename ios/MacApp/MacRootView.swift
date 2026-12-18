@@ -2605,7 +2605,7 @@ struct MacComposerBar: View {
 
     private var canSend: Bool {
         guard !showsCommands, session.composerTarget == target else { return false }
-        if let newConversationCommand { return newConversationCommand == .ready && session.canSubmitMessage }
+        if let newConversationCommand { return newConversationCommand.canSubmit && session.canSubmitMessage }
         if let skillReviewCommand {
             return skillReviewCommand == .review && session.canReviewConversationSkills
         }
@@ -2692,7 +2692,7 @@ struct MacComposerBar: View {
         }
         guard let submission = session.composerSubmission(for: target) else { return }
         if let newConversationCommand {
-            guard newConversationCommand == .ready, busyDelivery == nil else { return }
+            guard newConversationCommand.canSubmit, session.canSubmitMessage, busyDelivery == nil else { return }
             let revision = session.composerNavigationRevision
             Task { await session.startNewConversation(submission, navigationRevision: revision) }
             return

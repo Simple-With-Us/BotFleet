@@ -55,18 +55,36 @@ struct MacComposerCommandsTests {
         let (original, target, submission) = self.submission()
         let visit = UUID()
         var drafts = original
-        func check(_ navigation: UUID, visible: Bool = false) -> MacNewConversationCommand.Check? {
-            .init(submission: drafts.submission(to: target), navigation: navigation, visibleHistory: visible)
+        func check(_ navigation: UUID) -> MacNewConversationCommand.Check? {
+            .init(submission: drafts.submission(to: target), navigation: navigation)
         }
         let first = try #require(check(visit))
         #expect(MacNewConversationCommand.evaluate(submission, isAvailable: true, isBusy: false, hasMessages: nil) == .checking)
         #expect(first == check(visit))
         #expect(first != check(UUID()))
-        #expect(first != check(visit, visible: true))
         drafts.update(target, whileCurrent: target) { $0.text = "replacement" }
         #expect(check(visit) == nil)
         drafts.update(target, whileCurrent: target) { $0.text = "/new" }
         #expect(first != check(visit))
+    }
+
+    @Test func pendingReturnReservesTheExactDraftWhileChecking() {
+        let (original, target, request) = submission()
+        var drafts = original
+        #expect(MacNewConversationCommand.checking.canSubmit)
+        #expect(MacNewConversationCommand.ready.canSubmit)
+        for refusal in [MacNewConversationCommand.unavailable, .busy, .empty, .attachments] {
+            #expect(!refusal.canSubmit)
+        }
+        let reserved = drafts.beginSend(request, whileCurrent: target)
+        let duplicate = drafts.beginSend(request, whileCurrent: target)
+        #expect(reserved)
+        #expect(!duplicate)
+        drafts.update(target, whileCurrent: target) { $0.text = "replacement" }
+        #expect(!drafts.isCurrent(request, whileCurrent: target))
+        drafts.finishSend(request)
+        #expect(!drafts.hasSendInFlight(to: target))
+        #expect(drafts[target].text == "replacement")
     }
 
     @Test func newCommandRequiresTheCapturedDraftToRemainCurrent() {
