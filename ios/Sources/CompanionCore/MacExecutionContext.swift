@@ -108,7 +108,6 @@ public actor MacExecutionContext: NativeExecutionContextSource {
         profiles[botId] = MacBotExecutionProfile(
             id: previous.id, threadId: previous.threadId, engineId: previous.engineId, modelId: model
         )
-        generation &+= 1
     }
 
     /// Terminally stops admission for this execution context.
@@ -209,7 +208,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
             return .held(.credentialsUnavailable)
         }
         if stopped { throw NativeRuntimeServicesError.stopped }
-        guard revision == generation else {
+        guard revision == generation, profiles[profile.id] == profile else {
             return .held(.credentialsUnavailable)
         }
         guard case .available(let environment) = result else {
@@ -228,7 +227,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
             return .held(.credentialsUnavailable)
         }
         if stopped { throw NativeRuntimeServicesError.stopped }
-        guard revision == generation, let workspace else {
+        guard revision == generation, profiles[profile.id] == profile, let workspace else {
             return .held(.credentialsUnavailable)
         }
         return .ready(

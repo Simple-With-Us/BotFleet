@@ -1014,7 +1014,8 @@ struct NativeDesktopChatTests {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
         let raw = Self.botJSON(id: "bot-a", threadId: "thread-a").replacingOccurrences(
-            of: #""model":"sonnet""#, with: #""model":"sonnet","latest":"sonnet","contextCap":2048,"futureOption":"untouched""#
+            of: #""model":"sonnet""#,
+            with: #""model":"sonnet","latest":"sonnet","contextCap":2048,"futureOption":"untouched","fallbacks":[{"instanceId":"other","model":"old","futureKey":"preserve-me"}]"#
         )
         try await fixture.database.upsertBot(StoredBotRecord(
             id: "bot-a", name: "bot-a", threadId: "thread-a", createdAt: 1, rawJSON: raw
@@ -1030,6 +1031,15 @@ struct NativeDesktopChatTests {
         #expect(saved.modelSelection.model == "new-model")
         let record = try #require(try await fixture.database.loadBot(id: "bot-a"))
         #expect(record.rawJSON.contains("untouched"))
+        #expect(record.rawJSON.contains("preserve-me"))
+    }
+
+    @Test func nativeModelEditsDoNotSelectAnotherProviderAccount() {
+        for id in ["mcode", "muse", "unknown"] {
+            let stored = ModelSelection(instanceId: id, model: "original")
+            #expect(!MacModelSettings.canEditNativeModel(instanceID: id))
+            #expect(MacModelSettings.nativeSelection("alternate", from: stored) == nil)
+        }
     }
 
     @Test func nativeDeletionFencesInFlightWorkAndDeletesOnlyOwnedHistory() async throws {
