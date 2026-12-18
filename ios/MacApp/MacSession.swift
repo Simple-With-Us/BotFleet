@@ -5411,6 +5411,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    func availableRoomMembers(on generation: UUID) async -> [Bot] {
+        guard generation == connectionGeneration, hasNativeRooms, let nativeChat else { return [] }
+        let eligible = await nativeChat.availableRoomMembers(roomMemberCandidates)
+        return generation == connectionGeneration && hasNativeRooms ? eligible : []
+    }
+
     func canEditRoomMembers(_ room: Room) -> Bool {
         guard hasNativeRooms, room.supportsScopedMessagePins == true,
               let current = state.rooms.first(where: { $0.id.utf8.elementsEqual(room.id.utf8) }),

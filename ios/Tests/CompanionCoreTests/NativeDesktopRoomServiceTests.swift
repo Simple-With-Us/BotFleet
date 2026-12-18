@@ -188,6 +188,13 @@ struct NativeDesktopRoomServiceTests {
         let bots = try await NativeDesktopFleetSource(database: fixture.database).snapshot().fleet.bots
         let b = try #require(bots.first { $0.id == "b" })
         let c = try #require(bots.first { $0.id == "c" })
+        #expect(await fixture.service.isAvailableMember(c))
+        var unregistered = c
+        unregistered.id = "unregistered"
+        #expect(await fixture.service.isAvailableMember(unregistered) == false)
+        var wrongThread = c
+        wrongThread.threadId = "other"
+        #expect(await fixture.service.isAvailableMember(wrongThread) == false)
         try await fixture.service.changeMembers(room, members: [b, c])
         let updated = try #require(try await fixture.database.loadNativeRoom(id: room.id))
         #expect(updated.memberIds == ["b", "c"])
