@@ -145,6 +145,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private var previousComposerTarget: ComposerTarget?
     private(set) var composerNavigationRevision = UUID()
     @Published private(set) var nativeBackupSendError: String?
+    @Published private(set) var newConversationError: String?
     private let nativeAttachmentStore: NativeMacChatAttachmentStore
     private var uncertainNativeAttachmentSends: [MacComposerDraftAddress: NativeAttachmentAttempt] = [:]
     @Published public private(set) var host: String = "127.0.0.1"
@@ -931,6 +932,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard composerTarget == target, !text.utf8.elementsEqual(composerDraft(for: target).text.utf8) else { return }
         composerDrafts.update(target, whileCurrent: composerTarget) { $0.text = text }
         if nativeBackupSendError != nil { nativeBackupSendError = nil }
+        if newConversationError != nil { newConversationError = nil }
     }
 
     func composerSubmission(for target: ComposerTarget) -> MacComposerSubmission? {
@@ -1446,6 +1448,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         if current != previousComposerTarget {
             previousComposerTarget = current
             composerNavigationRevision = UUID()
+            if newConversationError != nil { newConversationError = nil }
             if nativeBackupSendError != nil { nativeBackupSendError = nil }
         }
         guard let target = composerVoiceTarget, target != current else { return }
@@ -1832,26 +1835,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 && submission.matchesDraft(of: composerDrafts.submission(to: target))
                 && newConversationCommand(for: submission) == .ready
         }
-        guard let nativeChat, case .bot(let botID) = target.destination,
-              stillCurrent(), composerDrafts.beginSend(submission, whileCurrent: composerTarget) else { return }
+        guard stillCurrent(), composerDrafts.beginSend(submission, whileCurrent: composerTarget) else { return }
         defer { composerDrafts.finishSend(submission) }
+        newConversationError = nil
         guard await supportsNativeCommandThreadCreation(for: target), stillCurrent() else {
-            if stillCurrent() { fleetActionErrorMessage = MacNewConversationCommand.unavailable.hint }
+            if stillCurrent() { newConversationError = MacNewConversationCommand.unavailable.hint }
             return
         }
-        do {
-            try await requireNativeWritableThread(target, chat: nativeChat)
-        } catch {
-            if stillCurrent() { fleetActionErrorMessage = error.localizedDescription }
-            return
-        }
-        let busy = await nativeChat.isBusy(botId: botID)
-        guard stillCurrent() else { return }
-        guard !busy else {
-            fleetActionErrorMessage = MacNewConversationCommand.busy.hint
-            return
-        }
-        if await createThreadOnActiveBot() {
+        if await createThreadOnActiveBot(afterCommand: submission) {
             composerDrafts.didSend(submission, includeAttachments: false)
         }
     }
@@ -1869,7 +1860,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// choice of host, bot, or conversation while creation was in flight.
     @discardableResult
     public func createThreadOnActiveBot() async -> Bool {
+        await createThreadOnActiveBot(afterCommand: nil)
+    }
+
+    private func createThreadOnActiveBot(afterCommand command: MacComposerSubmission?) async -> Bool {
         guard canCreateThreadOnActiveBot, let bot = activeBot else { return false }
+        if let command {
+            guard isCurrentSend(command), nativeChat != nil, newConversationCommand(for: command) == .ready else { return false }
+        }
         let generation = connectionGeneration
         let previousRoute = composerTarget
         let previousNavigation = composerNavigationRevision
@@ -1881,7 +1879,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             let updated: Bot
             let openedThreadId: String
             if let nativeChat {
-                let thread = try await nativeChat.createThread(botId: bot.id)
+                let thread = if let command {
+                    try await nativeChat.createThread(botId: bot.id, afterConversation: command.target.threadId)
+                } else {
+                    try await nativeChat.createThread(botId: bot.id)
+                }
                 guard connectionGeneration == generation else { return false }
                 guard var current = state.bots.first(where: { $0.id.utf8.elementsEqual(bot.id.utf8) }) else { return true }
                 current.tasks = (current.tasks ?? []) + [thread]
@@ -1904,7 +1906,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return true
         } catch {
             guard connectionGeneration == generation else { return false }
-            fleetActionErrorMessage = error.localizedDescription
+            if let command {
+                if previousNavigation == composerNavigationRevision, isCurrentSend(command) {
+                    newConversationError = error.localizedDescription
+                }
+            } else {
+                fleetActionErrorMessage = error.localizedDescription
+            }
             return false
         }
     }

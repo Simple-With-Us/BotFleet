@@ -1091,6 +1091,70 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["secondary"])
     }
 
+    @Test("New Thread rejects empty, missing, foreign, and archived source conversations")
+    func newThreadRejectsUnavailableSourceConversations() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let secondary = try await chat.createThread(botId: "bot-a")
+        for threadId in ["thread-b", secondary.threadId] {
+            try await fixture.database.insertMessage(.init(
+                id: "history-" + threadId, threadId: threadId, role: "user", content: "Existing history"
+            ))
+        }
+        let archived = try await chat.setThreadArchived(
+            botId: "bot-a", threadId: secondary.threadId, expectedArchivedAt: nil, archived: true
+        )
+        let threadsBefore = try await fixture.database.loadThreads()
+        let source = NativeDesktopFleetSource(database: fixture.database)
+
+        for threadId in ["thread-a", "missing-thread", "thread-b", archived.threadId] {
+            await #expect(throws: (any Error).self, "Source conversation \(threadId)") {
+                _ = try await chat.createThread(botId: "bot-a", afterConversation: threadId)
+            }
+        }
+        #expect(try await fixture.database.loadThreads() == threadsBefore)
+        #expect(try await source.botSummary(id: "bot-a")?.tasks == [archived])
+        #expect(try await source.botSummary(id: "bot-b")?.tasks == nil)
+        #expect(await fixture.engine.inputs.isEmpty)
+    }
+
+    @Test("New Thread requires an idle native bot and leaves the old conversation intact")
+    func newThreadRequiresIdleBotAndPreservesSourceConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let secondary = try await chat.createThread(botId: "bot-a")
+        try await fixture.database.insertMessage(.init(
+            id: "source-message", threadId: secondary.threadId, role: "user", content: "Source history"
+        ))
+        let source = NativeDesktopFleetSource(database: fixture.database)
+        let threadsBefore = try await fixture.database.loadThreads()
+        let tasksBefore = try #require(try await source.botSummary(id: "bot-a")?.tasks)
+        let switcher = await fixture.runtime.runtime.engineSwitch
+        try await switcher.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "new-thread-fixture")
+        await #expect(throws: (any Error).self) {
+            _ = try await chat.createThread(botId: "bot-a", afterConversation: secondary.threadId)
+        }
+        #expect(try await fixture.database.loadThreads() == threadsBefore)
+        #expect(try await source.botSummary(id: "bot-a")?.tasks == tasksBefore)
+        await switcher.endTurn(botId: "bot-a", turnId: "new-thread-fixture")
+
+        let created = try await chat.createThread(botId: "bot-a", afterConversation: secondary.threadId)
+        #expect(!threadsBefore.contains { $0.id == created.threadId })
+        #expect(created.title == "New Thread")
+        #expect(try await source.recentTranscript(threadId: created.threadId).messages.isEmpty)
+        #expect(try await source.recentTranscript(threadId: secondary.threadId).messages.map(\.text) == ["Source history"])
+        let bot = try #require(try await source.botSummary(id: "bot-a"))
+        #expect(bot.threadId == "thread-a")
+        #expect(Set(bot.tasks ?? []) == Set(tasksBefore + [created]))
+        #expect(await fixture.engine.inputs.isEmpty)
+    }
+
     @Test("The Mac archives and restores a native conversation across SQLite reopen without activating it")
     func archiveAndRestoreNativeThread() async throws {
         let fixture = try await makeFixture(persistentStore: true)
