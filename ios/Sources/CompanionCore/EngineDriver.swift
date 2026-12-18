@@ -536,12 +536,47 @@ enum NativeTranscriptOwner: Sendable {
     case dispatcher, room
 }
 
+/// One monotonic interval across actual provider attempts for the same turn.
+/// Held routes are skipped before calling beginAttempt. Only the successful
+/// completion contributes token observations, which can include prior work.
+struct NativeReplyMeasurement {
+    private var start: ContinuousClock.Instant?
+    private var firstText: ContinuousClock.Instant?
+    private var attempts = 0
+
+    mutating func beginAttempt(at now: ContinuousClock.Instant = .now) {
+        if start == nil { start = now }
+        attempts += 1
+        firstText = nil
+    }
+
+    mutating func observeText(_ delta: String, at now: ContinuousClock.Instant = .now) {
+        if firstText == nil && delta.contains(where: { !$0.isWhitespace }) { firstText = now }
+    }
+
+    func completed(
+        input: Int?, output: Int?, at now: ContinuousClock.Instant = .now
+    ) -> NativeReplyTiming? {
+        guard let start, now >= start else { return nil }
+        func milliseconds(_ end: ContinuousClock.Instant) -> Int {
+            let time = start.duration(to: end).components
+            return Int(time.seconds * 1_000 + time.attoseconds / 1_000_000_000_000_000)
+        }
+        return NativeReplyTiming(
+            elapsedMS: milliseconds(now), firstTextMS: firstText.map(milliseconds), attempts: attempts,
+            reportedInputTokens: input, reportedOutputTokens: output
+        )
+    }
+}
+
 struct NativeReplyMetadata: Encodable {
     let from: Sender?
     let modelSelection: ModelSelection?
+    let replyTiming: NativeReplyTiming?
 
-    init(route: NativeEngineRoute?, from: Sender? = nil) {
+    init(route: NativeEngineRoute?, from: Sender? = nil, replyTiming: NativeReplyTiming? = nil) {
         self.from = from
+        self.replyTiming = replyTiming
         if let route, let model = route.modelId,
            !route.engineId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -552,7 +587,7 @@ struct NativeReplyMetadata: Encodable {
     }
 
     func encodedJSON() throws -> String? {
-        guard from != nil || modelSelection != nil else { return nil }
+        guard from != nil || modelSelection != nil || replyTiming != nil else { return nil }
         return String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
     }
 }
@@ -1154,6 +1189,7 @@ public actor TurnDispatcherActor {
         var accumulatedText = ""
         var buffer = BoundedTurnEventBuffer(capacity: bufferCapacity)
         var lastErrorEvent: TurnEvent?
+        var measurement = NativeReplyMeasurement()
 
         engineLoop: for (engineIndex, driver) in fallbackChain.enumerated() {
             if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
@@ -1168,6 +1204,7 @@ public actor TurnDispatcherActor {
                 var sawVisibleOutput = false
                 var terminalError: (code: String, message: String)?
                 var didComplete = false
+                var timing: NativeReplyTiming?
                 var activityPrefix = ""
                 var pendingWorkTools: Set<String> = []
                 var presetScope = NativeCodexPresetScope.current
@@ -1183,6 +1220,7 @@ public actor TurnDispatcherActor {
                                 try Task.checkCancellation()
                                 try authorization.whileOpen {}
                             }
+                            measurement.beginAttempt()
                             return try await driver.sendTurn(input: engineInput)
                         }
                         return await consumeWithStallWatchdog(
@@ -1195,6 +1233,7 @@ public actor TurnDispatcherActor {
                                 sawVisibleOutput = true
                             }
                             if case .textDelta(let delta) = event {
+                                measurement.observeText(delta)
                                 accumulatedText += delta
                                 activityPrefix = String((activityPrefix + delta).prefix(512))
                                 if NativeEngineLimitClassifier.isHealthyPrefix(activityPrefix) {
@@ -1215,12 +1254,15 @@ public actor TurnDispatcherActor {
                                 terminalError = (code, message)
                                 return
                             }
-                            if case .completed(let stopReason, _, _) = event {
+                            if case .completed(let stopReason, let reportedInput, let reportedOutput) = event {
                                 // Error-plus-completed is one failed attempt, not a successful reply.
                                 if terminalError != nil { return }
                                 if let code = NativeEngineLimitClassifier.completionFailureCode(stopReason) {
                                     terminalError = (code, code == "cancelled" ? "Engine turn was cancelled" : "Engine ended without a successful completion")
                                     return
+                                }
+                                if !didComplete {
+                                    timing = measurement.completed(input: reportedInput, output: reportedOutput)
                                 }
                                 didComplete = true
                             }
@@ -1298,7 +1340,7 @@ public actor TurnDispatcherActor {
                 if didComplete {
                     ending = .completed
                     // Room storage reads the selected route after the dispatcher closes its stream.
-                    activeTurns[input.threadId]?.roomInvocation?.recordCompletedRoute(route)
+                    activeTurns[input.threadId]?.roomInvocation?.recordCompletedRoute(route, timing: timing)
                     await recovery.markHealthy(route: route)
                     await recovery.clearSuccessfulQuota(route: route)
                     if transcriptOwner == .dispatcher, let database, !accumulatedText.isEmpty {
@@ -1313,7 +1355,7 @@ public actor TurnDispatcherActor {
                                         ? Redact.redactSecretsInText(accumulatedText) : accumulatedText,
                                     createdAt: Date().timeIntervalSince1970,
                                     model: route.modelId,
-                                    metadataJSON: try NativeReplyMetadata(route: route).encodedJSON()
+                                    metadataJSON: try NativeReplyMetadata(route: route, replyTiming: timing).encodedJSON()
                                 )
                             )
                         } catch {

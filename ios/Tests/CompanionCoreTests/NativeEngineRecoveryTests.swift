@@ -138,7 +138,33 @@ struct NativeEngineRecoveryTests {
         let reply = try #require(rows.first { $0.role == "assistant" })
         #expect(reply.content == "done")
         #expect(reply.model == nil)
-        #expect(reply.metadataJSON == nil)
+        #expect(StoredTranscriptMessage(reply).metadata["modelSelection"] == nil)
+        let first = try #require(NativeDesktopFleetSource.message(from: reply)?.replyTiming)
+        #expect(first.attempts == 2)
+        #expect(first.reportedInputTokens == nil)
+        let next = try await database.loadAllMessages(forThread: "t1")
+        let answer = try #require(next.first { $0.role == "assistant" })
+        let second = try #require(NativeDesktopFleetSource.message(from: answer)?.replyTiming)
+        // The primary was on hold and never called during the second turn.
+        #expect(second.attempts == 1)
+    }
+
+    @Test("A successful reply measures from the first provider call and uses only its final usage report")
+    func measuredReplyWithRetry() throws {
+        let start = ContinuousClock.now
+        var measurement = NativeReplyMeasurement()
+        #expect(measurement.completed(input: 1, output: 1, at: start) == nil)
+        measurement.beginAttempt(at: start)
+        measurement.beginAttempt(at: start.advanced(by: .milliseconds(500)))
+        measurement.observeText(" \n\t ", at: start.advanced(by: .milliseconds(510)))
+        measurement.observeText("First", at: start.advanced(by: .milliseconds(750)))
+        measurement.observeText("Second", at: start.advanced(by: .milliseconds(990)))
+        let timing = try #require(measurement.completed(input: 76, output: 12, at: start.advanced(by: .milliseconds(2_060))))
+        #expect(timing.attempts == 2)
+        #expect(timing.elapsedMS == 2_060)
+        #expect(timing.firstTextMS == 750)
+        #expect(timing.reportedInputTokens == 76)
+        #expect(timing.reportedOutputTokens == 12)
     }
 
     @Test("A completed native reply stores the engine and model supplied to the winning driver")
