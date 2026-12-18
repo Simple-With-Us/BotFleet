@@ -97,7 +97,7 @@ describe("sending document feedback through the renderer store", () => {
 
   it("checks the pinned side transcript and posts without activating it", async () => {
     seed({ ...bot, busy: false });
-    act(() => store.dispatch({ type: "threadTranscriptLoaded", threadId: "side", messages: [prompt], hasMore: false }));
+    act(() => store.dispatch({ type: "threadTranscriptLoaded", botId: "bot", threadId: "side", messages: [prompt], hasMore: false }));
     act(() => store.dispatch({ type: "viewThread", botId: "bot", threadId: "side" }));
     await expect(submit("side")).resolves.toBeUndefined();
     expect(posts).toHaveBeenCalledExactlyOnceWith("/api/bots/bot/threads/side/messages", expect.objectContaining({
