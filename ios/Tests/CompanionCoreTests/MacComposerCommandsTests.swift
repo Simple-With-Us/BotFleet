@@ -68,6 +68,16 @@ struct MacComposerCommandsTests {
         #expect(first != check(visit))
     }
 
+    @Test func repeatedReturnCannotEditTheReservedCommand() {
+        let send = ComposerReturnKey.sendsMessage
+        #expect(send.action(shiftHeld: false, canSend: true, newConversation: true) == .submit)
+        #expect(send.action(shiftHeld: false, canSend: false, newConversation: true) == .consume)
+        #expect(send.action(shiftHeld: true, canSend: false, newConversation: true) == .passToEditor)
+        #expect(send.action(shiftHeld: false, canSend: false, newConversation: false) == .passToEditor)
+        let newline = ComposerReturnKey.insertsNewLine
+        #expect(newline.action(shiftHeld: false, canSend: false, newConversation: true) == .passToEditor)
+    }
+
     @Test func pendingReturnReservesTheExactDraftWhileChecking() {
         let (original, target, request) = submission()
         var drafts = original
