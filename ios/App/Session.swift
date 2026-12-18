@@ -2828,12 +2828,26 @@ final class Session: ObservableObject {
         fileprivate let question: PendingQuestionAnswer
     }
 
+    private var questionDraftPairing: SendPairing? {
+#if DEBUG
+        // The simulated question has no client. Allow a local draft without
+        // creating any transport or granting an export or submission route.
+        if client == nil, let connection,
+           ProcessInfo.processInfo.arguments.contains("-store-preview"),
+           ProcessInfo.processInfo.arguments.contains("-chat-fixture-question") {
+            return SendPairing(id: connection.id, generation: pairingGeneration, bridgeGeneration: nil)
+        }
+#endif
+        guard let route = transcriptRoute, transcriptExportRosterAuthority == route.authority else { return nil }
+        return route.authority.pairing
+    }
+
     func questionAnswerTarget(for chat: Chat, message: Message) -> QuestionAnswerTarget? {
-        guard let route = transcriptRoute, transcriptExportRosterAuthority == route.authority,
+        guard let pairing = questionDraftPairing,
               let question = PendingQuestionAnswer(
-                pairingID: route.authority.pairing.id, threadID: chat.threadId, message: message
+                pairingID: pairing.id, threadID: chat.threadId, message: message
               ) else { return nil }
-        return QuestionAnswerTarget(pairing: route.authority.pairing, question: question)
+        return QuestionAnswerTarget(pairing: pairing, question: question)
     }
 
     func questionDraft(for target: QuestionAnswerTarget) -> PendingQuestionAnswer.Draft {
@@ -2841,7 +2855,7 @@ final class Session: ObservableObject {
     }
 
     func setQuestionDraft(_ text: String, for target: QuestionAnswerTarget) {
-        guard holdsSendPairing(target.pairing), transcriptRoute?.authority.pairing == target.pairing,
+        guard holdsSendPairing(target.pairing), questionDraftPairing == target.pairing,
               transcriptPairingID?.utf8.elementsEqual(target.question.pairingID) == true,
               questionDraft(for: target).canSubmit else { return }
         questionDrafts[target, default: .init()].text = text
