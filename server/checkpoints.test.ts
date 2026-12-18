@@ -5,9 +5,12 @@
 // user's own git repo in the folder is never touched, and dangerous folders
 // (home) are refused outright.
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync,
+  statSync, symlinkSync, truncateSync, writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { removeTempDir } from "./testing/cleanup.ts";
@@ -34,6 +37,25 @@ function workspace() {
   scratchDirs.push(cwd);
   seq += 1;
   return { bot: `ckpt-test-bot-${seq}`, cwd };
+}
+
+// Exact threshold coverage without allocating a large data buffer.
+const OVERSIZED_BYTES = 100_000_001;
+function writeSparseFile(path: string) {
+  writeFileSync(path, "keep");
+  truncateSync(path, OVERSIZED_BYTES);
+}
+
+function expectSparseFile(path: string) {
+  expect(statSync(path).size).toBe(OVERSIZED_BYTES);
+  const contents = Buffer.alloc(4);
+  const file = openSync(path, "r");
+  try {
+    expect(readSync(file, contents, 0, contents.length, 0)).toBe(contents.length);
+  } finally {
+    closeSync(file);
+  }
+  expect(contents.toString()).toBe("keep");
 }
 
 /** The user's own git, as the user would run it — no shadow env involved. */
@@ -98,6 +120,23 @@ describe("snapshot", () => {
     // all three saw the same unchanged tree → all landed on one commit
     expect(new Set(hashes).size).toBe(1);
   });
+
+  it("omits a large untracked file by its literal name and keeps snapshotting other changes", async () => {
+    const { bot, cwd } = workspace();
+    const name = process.platform === "win32" ? "download[1].bin" : "download[1]\npart.bin";
+    const download = join(cwd, name);
+    writeFileSync(join(cwd, name.replace("[1]", "1")), "first");
+    const first = await snapshot(bot, cwd, "before download");
+
+    writeSparseFile(download);
+    expect(await snapshot(bot, cwd, "only the download changed")).toBe(first);
+    writeFileSync(join(cwd, name.replace("[1]", "1")), "second");
+    expect(await snapshot(bot, cwd, "an ordinary file changed")).not.toBe(first);
+    expect((await listCheckpoints(bot, cwd)).map((item) => item.label)).toEqual([
+      "an ordinary file changed", "before download",
+    ]);
+    expectSparseFile(download);
+  });
 });
 
 describe("restore", () => {
@@ -145,8 +184,7 @@ describe("restore", () => {
     expect(result).toEqual({ ok: true });
 
     expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("one");
-    // excluded files: never snapshotted, so never reverted — and `git clean
-    // -fd` (no -x) never deletes them either
+    // Excluded files stay outside both the safety point and the checkout.
     expect(readFileSync(join(cwd, "node_modules", "x.txt"), "utf8")).toBe("changed by npm install");
     expect(readFileSync(join(cwd, ".env"), "utf8")).toBe("API_KEY=hunter2");
     expect(readFileSync(join(cwd, "secret.txt"), "utf8")).toBe("user-ignored, not checkpointed");
@@ -160,9 +198,8 @@ describe("restore", () => {
     writeFileSync(join(cwd, "a.txt"), "one");
     const checkpoint = await snapshot(bot, cwd, "turn 1");
 
-    // Git cannot read this file, but `git clean` can still unlink it. The
-    // safety snapshot may retain the ordinary edit; restore must stop before
-    // clean can delete the path it missed.
+    // The safety snapshot may retain the ordinary edit, but restore must
+    // stop before making any change to the work tree.
     const locked = join(cwd, "locked.txt");
     writeFileSync(locked, "unreadable");
     chmodSync(locked, 0o000);
@@ -188,6 +225,96 @@ describe("restore", () => {
     // the folder is intact either way
     expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("one");
   });
+
+  it("rolls back and undoes captured changes while keeping an uncaptured download", async () => {
+    const { bot, cwd } = workspace();
+    const draft = join(cwd, "draft.txt");
+    const generated = join(cwd, "generated.txt");
+    const download = join(cwd, "download.bin");
+    writeFileSync(draft, "before");
+    const checkpoint = (await snapshot(bot, cwd, "before work"))!;
+    writeFileSync(draft, "after");
+    writeFileSync(generated, "keep in the safety point");
+    writeSparseFile(download);
+
+    expect(await restore(bot, cwd, checkpoint)).toEqual({ ok: true });
+    expect(readFileSync(draft, "utf8")).toBe("before");
+    expect(existsSync(generated)).toBe(false);
+    expectSparseFile(download);
+    const safety = (await listCheckpoints(bot, cwd)).find((point) => point.label === "before restore")!;
+    expect(await restore(bot, cwd, safety.hash)).toEqual({ ok: true });
+    expect(readFileSync(draft, "utf8")).toBe("after");
+    expect(readFileSync(generated, "utf8")).toBe("keep in the safety point");
+    expectSparseFile(download);
+  });
+
+  it.each([
+    ["the same path", "download.bin", "download.bin"],
+    ["an obstructing ancestor", "download/old.txt", "download"],
+    ["an obstructing descendant", "download", "download/new.bin"],
+  ])("refuses restore before editing when a skipped download is %s", async (_label, targetPath, downloadPath) => {
+    const { bot, cwd } = workspace();
+    const draft = join(cwd, "draft.txt");
+    writeFileSync(draft, "before");
+    const old = join(cwd, targetPath);
+    mkdirSync(dirname(old), { recursive: true });
+    writeFileSync(old, "old data");
+    const target = (await snapshot(bot, cwd, "before work"))!;
+    rmSync(join(cwd, targetPath.split("/")[0]!), { recursive: true });
+    await snapshot(bot, cwd, "old path removed");
+    const download = join(cwd, downloadPath);
+    mkdirSync(dirname(download), { recursive: true });
+    writeSparseFile(download);
+    writeFileSync(draft, "after");
+
+    expect(await restore(bot, cwd, target)).toMatchObject({ ok: false });
+    expect(readFileSync(draft, "utf8")).toBe("after");
+    expectSparseFile(download);
+    expect(await checkpointsEnabled(bot, cwd)).toBe(true);
+  });
+
+  it.each([
+    ["the same path", "private.txt", "private.txt"],
+    ["an obstructing ancestor", "private/old.txt", "private"],
+    ["an obstructing descendant", "private", "private/hidden.txt"],
+  ])("refuses restore before editing when an ignored replacement is %s", async (_label, targetPath, privatePath) => {
+    const { bot, cwd } = workspace();
+    const draft = join(cwd, "draft.txt");
+    const ignore = join(cwd, ".gitignore");
+    const old = join(cwd, targetPath);
+    const privateFile = join(cwd, privatePath);
+    writeFileSync(draft, "before");
+    mkdirSync(dirname(old), { recursive: true });
+    writeFileSync(old, "former tracked copy");
+    const target = (await snapshot(bot, cwd, "before work"))!;
+    rmSync(join(cwd, targetPath.split("/")[0]!), { recursive: true });
+    await snapshot(bot, cwd, "file removed");
+    mkdirSync(dirname(privateFile), { recursive: true });
+    writeFileSync(ignore, `/${privatePath}\n`);
+    writeFileSync(privateFile, "ignored replacement");
+    writeFileSync(draft, "after");
+
+    expect(await restore(bot, cwd, target)).toEqual({
+      ok: false,
+      error: "restore stopped because ignored files would be overwritten",
+    });
+    expect(readFileSync(draft, "utf8")).toBe("after");
+    expect(readFileSync(privateFile, "utf8")).toBe("ignored replacement");
+    expect(readFileSync(ignore, "utf8")).toBe(`/${privatePath}\n`);
+  });
+
+  it("continues tracking an existing file after it exceeds the new-file limit", async () => {
+    const { bot, cwd } = workspace();
+    const file = join(cwd, "tracked.bin");
+    writeFileSync(file, "keep");
+    const before = (await snapshot(bot, cwd, "small"))!;
+    truncateSync(file, OVERSIZED_BYTES);
+    const after = await snapshot(bot, cwd, "large");
+    expect(after).toMatch(/^[a-f0-9]{40}$/);
+    expect(after).not.toBe(before);
+    expect(await restore(bot, cwd, before)).toEqual({ ok: true });
+    expect(readFileSync(file, "utf8")).toBe("keep");
+  });
 });
 
 describe("nested and user-owned git repos", () => {
@@ -209,7 +336,11 @@ describe("nested and user-owned git repos", () => {
     writeFileSync(join(nested, "inner.txt"), "inner edited, uncommitted");
     const second = await snapshot(bot, cwd, "turn 2");
     expect(second).toBe(first);
-    // the nested repo itself was never committed into or reset
+    // A restore of ordinary files leaves the nested repository untouched.
+    writeFileSync(join(cwd, "a.txt"), "two");
+    expect(await restore(bot, cwd, first!)).toEqual({ ok: true });
+    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("one");
+    expect(readFileSync(join(nested, "inner.txt"), "utf8")).toBe("inner edited, uncommitted");
     expect(userGit(nested, "rev-parse", "HEAD").trim()).toBe(nestedHead);
   });
 
