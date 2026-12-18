@@ -120,6 +120,28 @@ describe("recording and reading a step", () => {
     writeFileSync(file, `${readFileSync(file, "utf8")}{"v":1,"itemId":"a","output":{"text":"cut of\n`);
     expect((await store.read("t", "a"))?.output?.text).toBe("good");
   });
+
+  it("skips malformed stored-record shapes and keeps searching older rows", async () => {
+    const dir = tmp();
+    const store = makeStore({ dir });
+    const file = join(dir, "t.ndjson");
+    const valid = { v: 1, at: "2026-01-01T00:00:00.000Z", itemId: "a", output: { text: "good", truncated: false, length: 4 } };
+    const candidate = { ...valid, output: boundText("wrong") };
+    const invalid = [
+      "null",
+      JSON.stringify({ ...candidate, output: null }),
+      JSON.stringify({ ...candidate, output: { text: 42, truncated: false, length: 2 } }),
+      JSON.stringify({ ...candidate, output: { ...candidate.output, length: -1 } }),
+      JSON.stringify({ ...candidate, output: { ...candidate.output, unexpected: true } }),
+      JSON.stringify({ ...candidate, v: 2 }),
+      JSON.stringify({ ...candidate, unexpected: true }),
+      JSON.stringify({ ...candidate, turnId: "" }),
+      JSON.stringify({ ...candidate, output: undefined, turnId: "empty" }),
+    ];
+    writeFileSync(file, `${JSON.stringify(valid)}\n${invalid.join("\n")}\n`);
+
+    expect((await store.read("t", "a"))?.output?.text).toBe("good");
+  });
 });
 
 describe("bounds", () => {
