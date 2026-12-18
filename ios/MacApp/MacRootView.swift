@@ -324,7 +324,10 @@ struct MacSidebarView: View {
                     .accessibilityLabel("Fleet action finished: \(fleetNotice)")
             }
         }
-        .task { await session.refreshModelWindows() }
+        .task(id: session.status.isConnected) {
+            guard session.status.isConnected else { return }
+            await session.refreshModelWindows()
+        }
     }
 }
 
@@ -1257,6 +1260,12 @@ struct MacDetailChatView: View {
         return "Main Thread"
     }
 
+    private var canShowConversationComposer: Bool {
+        session.viewedThread == nil || session.isViewingNativeThread
+            || session.viewedThreadSendRoute == .perContext
+            || session.viewedThreadSendRoute == .switchThenSend
+    }
+
     private var visibleDocumentTarget: MacSession.DocumentFeedbackTarget? {
         guard let documentTarget, session.isDocumentFeedbackCurrent(documentTarget) else { return nil }
         return documentTarget
@@ -1331,9 +1340,7 @@ struct MacDetailChatView: View {
                         )
                     }
                     MacQueuedSendsView()
-                    if session.isViewingNativeThread
-                        || session.viewedThreadSendRoute == .perContext
-                        || session.viewedThreadSendRoute == .switchThenSend {
+                    if canShowConversationComposer {
                         MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus, onFind: requestFind)
                             .id(target)
                     }
@@ -1710,6 +1717,15 @@ struct MacDetailChatView: View {
             )
             return reading.percent.map { "\($0)% context" }
         }()
+        let isKnownThread = task != nil || session.activeMainThreadId?.utf8.elementsEqual(threadId.utf8) == true
+        let sending: ThreadChatFacts.SendAvailability
+        if !canShowConversationComposer || session.isNativeComposerArchived || task?.archivedAt != nil {
+            sending = .readOnly
+        } else if !isKnownThread || !session.status.isConnected || bot?.isOff == true {
+            sending = .unavailable
+        } else {
+            sending = .available
+        }
         return ThreadChatFacts.make(
             status: status,
             model: selection?.model,
@@ -1717,7 +1733,17 @@ struct MacDetailChatView: View {
             task: task,
             startedText: started,
             startedFullText: startedFull,
-            contextText: contextText
+            contextText: contextText,
+            destinationDetails: ThreadChatFacts.destinationDetails(
+                hostName: session.shownHost.endpointLabel(thisMacLabel: "This Mac"),
+                chatName: bot?.name ?? room?.name,
+                threadID: threadId,
+                threadTitle: bot == nil ? nil : (task?.title ?? conversationTitle),
+                bot: bot,
+                driverKinds: session.status.isConnected ? session.instanceDriverKinds : [:],
+                usesNativeMacEngine: session.composerTarget?.address.host == .nativeThisMac,
+                sending: sending
+            )
         )
     }
 }
@@ -1754,8 +1780,6 @@ private struct MacThreadFactsLine: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 4)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(facts.accessibilityLabel)
         }
     }
 }
@@ -1768,22 +1792,33 @@ private struct MacThreadDetailsPopover: View {
     let facts: ThreadChatFacts.Strip
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            rows
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                rows
+            }
+        }
+        .font(.caption)
+        .padding(12)
+        .frame(minWidth: 240, idealWidth: 320, maxWidth: 420, maxHeight: 420, alignment: .leading)
+    }
+
+    private var rows: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(Array(facts.details.enumerated()), id: \.offset) { _, row in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("\(row.label):")
                         .foregroundStyle(.secondary)
+                        .layoutPriority(1)
                     Text(row.value)
                         .foregroundStyle(.primary)
                         .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .accessibilityElement(children: .combine)
             }
         }
-        .font(.caption)
-        .padding(12)
-        .frame(minWidth: 240, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(facts.accessibilityLabel)
     }
 }
 

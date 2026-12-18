@@ -2739,6 +2739,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             state = CompanionState()
             selection = nil
             selectedThreadId = nil
+            modelWindows = [:]
+            instanceDriverKinds = [:]
+            modelInstances = []
             localVmStatus = nil
             localVmError = nil
             localVmActionMessage = nil
@@ -5846,7 +5849,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func refreshModelWindows() async {
         guard let client else { return }
-        guard let list = try? await client.instanceList() else { return }
+        let generation = connectionGeneration
+        guard let list = try? await client.instanceList(),
+              generation == connectionGeneration, !Task.isCancelled else { return }
         var next: [String: Int] = [:]
         var kinds: [String: String] = [:]
         for instance in list.instances {
