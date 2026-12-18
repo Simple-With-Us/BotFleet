@@ -181,19 +181,10 @@ public actor CodexAppServerRunner: EngineDriver {
                             code: "codex_resume_unconfirmed", message: "The saved conversation ID is empty."
                         )
                     }
-                    let resumed = try await coordinator.sendRequest(
+                    _ = try await coordinator.sendRequest(
                         method: "thread/resume",
                         params: ["threadId": resumeId]
                     )
-                    let threadObj = resumed["thread"] as? [String: Any]
-                    // A missing or substituted ID cannot receive the next prompt.
-                    guard let returnedThread = threadObj?["id"] as? String,
-                          returnedThread.utf8.elementsEqual(resumeId.utf8) else {
-                        throw EngineDriverError.protocolError(
-                            code: "codex_resume_unconfirmed",
-                            message: "The provider did not confirm the requested conversation."
-                        )
-                    }
                     codexThreadId = resumeId
                 } else {
                     var startParams: [String: Any] = [
@@ -221,8 +212,7 @@ public actor CodexAppServerRunner: EngineDriver {
                     codexThreadId = id
                 }
 
-                await coordinator.setVerifiedThreadId(codexThreadId)
-                continuation.yield(.sessionStarted(sessionId: codexThreadId))
+                try await coordinator.announceVerifiedThread(codexThreadId)
 
                 // 3. Kick off the turn and await `turn/completed` notification.
                 var turnParams: [String: Any] = [
@@ -335,6 +325,8 @@ private actor CodexRpcCoordinator {
     private var presetIDs: Set<CodexPresetWireID> = []
     private var pendingQuestion: PendingQuestion?
     private var offeredPresetDuringTurn = false
+    private var pendingResume: (requestID: Int, threadID: String)?
+    private static let unconfirmedMessage = "The provider did not confirm the requested conversation."
     private var turnStartRequestId: Int?
     private var turnStartAcknowledged = false
     private var providerTurnId: String?
@@ -370,8 +362,12 @@ private actor CodexRpcCoordinator {
         self.approvalTurn = approvalTurn
     }
 
-    func setVerifiedThreadId(_ id: String) {
+    func announceVerifiedThread(_ id: String) throws {
+        guard !settled, pendingResume == nil else {
+            throw EngineDriverError.protocolError(code: "turn_ended", message: "Codex turn ended")
+        }
         codexThreadId = id
+        continuation.yield(.sessionStarted(sessionId: id))
     }
 
     func sendRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
@@ -379,6 +375,12 @@ private actor CodexRpcCoordinator {
         let requestId = nextId
         nextId += 1
         if method == "turn/start" { turnStartRequestId = requestId }
+        if method == "thread/resume" {
+            guard let threadID = params["threadId"] as? String, !threadID.isEmpty else {
+                throw EngineDriverError.protocolError(code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage)
+            }
+            pendingResume = (requestId, threadID)
+        }
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": requestId,
@@ -431,7 +433,13 @@ private actor CodexRpcCoordinator {
         invalidateQuestion()
         cancelInteractiveRequests()
         settled = true
-        continuation.yield(.error(code: code, message: message))
+        // A refusal, transport failure or EOF during resume cannot redirect
+        // this prompt to a new conversation or to a backup engine.
+        if pendingResume != nil && code != "cancelled" {
+            continuation.yield(.error(code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage))
+        } else {
+            continuation.yield(.error(code: code, message: message))
+        }
         resumeCompletionWaiters()
     }
 
@@ -482,6 +490,25 @@ private actor CodexRpcCoordinator {
 
         if let id = idValue, (hasResult || hasError) {
             guard let cont = pendingRequests.removeValue(forKey: id) else { return }
+            if let resume = pendingResume, resume.requestID == id {
+                // Check the exact reply in this actor before waking the waiter.
+                // Otherwise immediate EOF can win the race with a bad receipt.
+                guard !settled, !hasError, msg["method"] == nil,
+                      CodexPresetWireID(msg["id"]) == .integer(id),
+                      let result = msg["result"] as? [String: Any],
+                      let thread = result["thread"] as? [String: Any],
+                      let returnedID = thread["id"] as? String,
+                      returnedID.utf8.elementsEqual(resume.threadID.utf8) else {
+                    settleWithError(code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage)
+                    cont.resume(throwing: EngineDriverError.protocolError(
+                        code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage
+                    ))
+                    return
+                }
+                pendingResume = nil
+                cont.resume(returning: result)
+                return
+            }
             if let errObj = msg["error"] as? [String: Any] {
                 let codeNum = errObj["code"] as? Int
                 let message = (errObj["message"] as? String) ?? "Codex JSON-RPC error"
@@ -506,8 +533,20 @@ private actor CodexRpcCoordinator {
         }
     }
 
+    private func rejectUnconfirmedResume() {
+        settleWithError(code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage)
+        failPendingRequests(EngineDriverError.protocolError(
+            code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage
+        ))
+    }
+
     private func handleServerRequest(msg: [String: Any], method: String) async {
         guard !settled else { return }
+        // An unconfirmed conversation has no authority to ask for a decision.
+        if pendingResume != nil {
+            rejectUnconfirmedResume()
+            return
+        }
         let rawId = msg["id"] ?? 0
         if approvalTurn != nil {
             let wireId = CodexPresetWireID(rawId)
@@ -850,6 +889,11 @@ private actor CodexRpcCoordinator {
 
     private func handleNotification(msg: [String: Any], method: String) {
         guard !settled else { return }
+        // Earlier-turn notifications cannot complete a turn awaiting its resume receipt.
+        if pendingResume != nil {
+            if method == "error" { rejectUnconfirmedResume() }
+            return
+        }
         let params = (msg["params"] as? [String: Any]) ?? [:]
         if method == "serverRequest/resolved" {
             if let wireId = CodexPresetWireID(params["requestId"]),
