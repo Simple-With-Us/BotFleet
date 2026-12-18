@@ -2130,10 +2130,10 @@ public struct CompanionClient: Sendable {
         guard connection.id.utf8.elementsEqual(target.pairingID) else { return .unverified }
         let threadID = String(decoding: target.threadID, as: UTF8.self)
         let messageID = String(decoding: target.messageID, as: UTF8.self)
-        var request = try makeRequest("GET", "/api/threads/\(threadID)/messages", query: [
+        var request = try makeRequest("GET", "/api/threads/\(threadID)/messages", percentEncodedQuery: Self.computerQuery([
             URLQueryItem(name: "around", value: messageID),
             URLQueryItem(name: "limit", value: "1"),
-        ])
+        ]))
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await perform(request, followsRedirects: false)
         if (response as? HTTPURLResponse)?.statusCode == 404 { return .unverified }
@@ -2156,9 +2156,14 @@ public struct CompanionClient: Sendable {
         }
         let threadID = String(decoding: target.threadID, as: UTF8.self)
         let requestID = String(decoding: target.requestID, as: UTF8.self)
+        // Keep the legacy native body shape. A hosted recipient can check
+        // the displayed message again immediately before dispatch.
+        let messageID = String(decoding: target.messageID, as: UTF8.self)
         let request = try makeRequest("POST", "/api/threads/\(threadID)/respond", body: [
             "requestId": requestID, "behavior": "answer", "message": choice,
-        ])
+        ], percentEncodedQuery: Self.computerQuery([
+            URLQueryItem(name: "expectedQuestionId", value: messageID),
+        ]))
         let (data, response) = try await perform(request, followsRedirects: false)
         try Self.check(response, data)
         guard let receipt = try? JSONDecoder().decode(LiveActivityApprovalReceipt.self, from: data),
