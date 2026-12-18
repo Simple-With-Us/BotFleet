@@ -1727,8 +1727,16 @@ struct MacQueuedSendRow: View {
     let entry: QueuedSend
     let conversation: MacSession.ComposerTarget
 
+    private var availableReview: MacQueuedSendReview? {
+        guard session.canActOnQueuedSends,
+              let candidate = MacQueuedSendReview(conversation: conversation, entry: entry),
+              candidate.isCurrent(whileShowing: session.composerTarget, entries: session.queuedSends(for: conversation))
+        else { return nil }
+        return candidate
+    }
+
     private var currentReview: MacQueuedSendReview? {
-        guard let review, session.queuedSendTarget(for: entry, conversation: conversation) != nil,
+        guard let review, session.canActOnQueuedSends,
               review.isCurrent(whileShowing: session.composerTarget, entries: session.queuedSends(for: conversation))
         else { return nil }
         return review
@@ -1747,12 +1755,9 @@ struct MacQueuedSendRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel("Waiting in this conversation: \(entry.text)")
 
-            if let target = session.queuedSendTarget(for: entry, conversation: conversation) {
+            if availableReview != nil {
                 Button("Review") {
-                    guard let opened = MacQueuedSendReview(conversation: conversation, entry: entry),
-                          opened.isCurrent(whileShowing: session.composerTarget, entries: session.queuedSends(for: conversation))
-                    else { return }
-                    review = opened
+                    review = availableReview
                 }
                 .buttonStyle(.plain)
                 .font(.caption)
@@ -1766,6 +1771,8 @@ struct MacQueuedSendRow: View {
                         queuedMessageReview(review)
                     }
                 }
+            }
+            if let target = session.queuedSendTarget(for: entry, conversation: conversation) {
                 ForEach(MacQueuedSendAction.allCases, id: \.rawValue) { action in
                     Button(action.title) {
                         Task { await session.performQueuedSendAction(action, target: target) }
