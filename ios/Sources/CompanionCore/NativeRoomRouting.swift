@@ -35,17 +35,23 @@ enum NativeRoomRouting {
 
     /// Keep the newest line (including a long human prompt) intact.  Older
     /// lines share the harness's 128 KiB room replay budget.
-    static func prompt(room: Room, speaker: Bot, members: [Bot], history: [Message]) -> String {
+    static func prompt(
+        room: Room, speaker: Bot, members: [Bot], history: [Message], linkedReply: NativeMacReplyRequest? = nil
+    ) -> String {
+        // Keep the accepted request even after a long round pushed its row
+        // out of the recent page.  Its exact receipt was checked by the caller.
+        let request = linkedReply.map { "User: " + $0.prompt }
         let lines = history.compactMap { message -> String? in
-            guard message.kind == .text, let text = message.text, !text.isEmpty else { return nil }
+            guard message.id != linkedReply?.messageID, message.kind == .text,
+                  let text = message.text, !text.isEmpty else { return nil }
             let name = message.role == .user ? "User" : message.from?.name ?? "System"
             return "\(name): \(text)"
         }
         var kept: [String] = []
-        var bytes = 0
+        var bytes = request.map { $0.utf8.count + 1 } ?? 0
         for line in lines.reversed() {
             bytes += line.utf8.count + 1
-            if !kept.isEmpty && bytes > 128 * 1024 {
+            if (request != nil || !kept.isEmpty) && bytes > 128 * 1024 {
                 kept.append("[Earlier conversation omitted for length]")
                 break
             }
@@ -57,6 +63,7 @@ enum NativeRoomRouting {
             "Room members: " + members.map { "@\($0.name)" }.joined(separator: ", "),
             room.bulletin.isEmpty ? "" : "Room bulletin:\n" + room.bulletin,
             kept.reversed().joined(separator: "\n"),
+            request ?? "",
             "Reply as \(speaker.name)."
         ].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
