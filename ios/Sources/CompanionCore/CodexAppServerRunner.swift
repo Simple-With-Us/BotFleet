@@ -322,11 +322,13 @@ public actor CodexAppServerRunner: EngineDriver {
 
     private static func windowContextMatches(_ response: [String: Any], cwd: String, model: String?) -> Bool {
         let thread = response["thread"] as? [String: Any]
+        // A missing workspace cannot prove that the provider opened this window’s folder.
+        guard response["cwd"] != nil || thread?["cwd"] != nil else { return false }
         for value in [response["cwd"], thread?["cwd"]] {
             if let value, (value as? String)?.utf8.elementsEqual(cwd.utf8) != true { return false }
         }
-        if let model, !model.isEmpty, let reported = response["model"],
-           (reported as? String)?.utf8.elementsEqual(model.utf8) != true { return false }
+        if let model, !model.isEmpty,
+           (response["model"] as? String)?.utf8.elementsEqual(model.utf8) != true { return false }
         return true
     }
 
