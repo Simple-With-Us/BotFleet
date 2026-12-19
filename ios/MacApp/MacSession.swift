@@ -143,7 +143,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// The last conversation-action failure in the owner's words, shown under
     /// the transcript.  Nil after any successful action.
     @Published public var conversationActionErrorMessage: String?
-    @Published private var composerDrafts = MacComposerDrafts()
+    // A draft can be edited and cleared while the original message is loading.
+    private var composerDraftRevision = UUID()
+    @Published private var composerDrafts = MacComposerDrafts() {
+        didSet { composerDraftRevision = UUID() }
+    }
     private var composerHost: MacComposerHost?
     private var previousComposerTarget: ComposerTarget?
     private(set) var composerNavigationRevision = UUID()
@@ -1473,20 +1477,22 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard transcriptHarness(for: target) != nil else { return nil }
         }
         return MacLastPrompt(
-            target: target, visit: composerNavigationRevision, draft: composerDraft(for: target), state: state
+            target: target, visit: composerNavigationRevision, draft: composerDraft(for: target),
+            state: state, draftRevision: composerDraftRevision
         )
     }
 
-    func recallLastPrompt(_ prompt: MacLastPrompt) async {
+    func recallLastPrompt(_ prompt: MacLastPrompt, whileFocused: @MainActor () -> Bool) async {
         let target = prompt.target
         guard prompt.edit == nil, lastPrompt(for: target) == prompt, let chat = nativeReactionChat else { return }
         do {
             let page = try await chat.transcript(threadId: target.threadId, around: prompt.messageID, limit: 1)
             guard !Task.isCancelled, lastPrompt(for: target) == prompt,
-                  page.messages.contains(where: prompt.matchesSource) else { return }
+                  page.messages.contains(where: prompt.matchesSource), whileFocused() else { return }
             setComposerText(prompt.text, for: target)
+            conversationActionErrorMessage = nil
         } catch {
-            guard !Task.isCancelled, lastPrompt(for: target) == prompt else { return }
+            guard !Task.isCancelled, lastPrompt(for: target) == prompt, whileFocused() else { return }
             conversationActionErrorMessage = "The original message couldn’t be loaded."
         }
     }
@@ -1501,6 +1507,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         _ = try await client.runScopedConversationAction(
             action, botID: botID, threadID: target.threadId, expectedLeafID: leaf, requestID: prompt.id, text: text
         )
+        if composerTarget == target, composerNavigationRevision == prompt.visit { conversationActionErrorMessage = nil }
     }
 
     private static func isTranscriptRouteID(_ id: String) -> Bool {

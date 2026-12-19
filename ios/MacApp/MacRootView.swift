@@ -2973,6 +2973,13 @@ struct MacComposerBar: View {
     let inputFocus: FocusState<MacConversationInput?>.Binding
     let onFind: () -> Void
 
+    /// A local lookup can outlast this focus or the start of marked text.
+    private func canRecallPrompt(in editor: NSTextView) -> Bool {
+        inputFocus.wrappedValue == .composer && !showsCommands && inputText.isEmpty
+            && lastPromptEdit == nil && NSApp.keyWindow?.firstResponder === editor
+            && !editor.hasMarkedText() && editor.string.isEmpty
+    }
+
     private var canSend: Bool {
         guard !showsCommands, session.composerTarget == target else { return false }
         if let skillReviewCommand {
@@ -3259,12 +3266,16 @@ struct MacComposerBar: View {
                         .accessibilityLabel("Message")
                         .onKeyPress(.upArrow, phases: .down) { press in
                             guard press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
-                                  inputFocus.wrappedValue == .composer, !showsCommands, inputText.isEmpty,
-                                  lastPromptEdit == nil,
-                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true,
+                                  let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                                  canRecallPrompt(in: editor),
                                   let prompt = session.lastPrompt(for: target) else { return .ignored }
                             if prompt.edit == nil {
-                                Task { await session.recallLastPrompt(prompt) }
+                                Task { @MainActor [weak editor] in
+                                    await session.recallLastPrompt(prompt) {
+                                        guard let editor else { return false }
+                                        return canRecallPrompt(in: editor)
+                                    }
+                                }
                             } else {
                                 lastPromptEdit = prompt
                             }
