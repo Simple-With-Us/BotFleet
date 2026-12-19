@@ -11,7 +11,7 @@ struct NativeCodexContinuityTests {
 
     @Test func consecutiveForegroundTurnsResumeWithOnlyTheCurrentPrompt() async throws {
         let launcher = CodexContinuityLauncher(scripts: [
-            .init(reply: "First reply"), .init(reply: "Second reply"), .init(reply: "Third reply")
+            .init(reply: "First reply"), .init(reply: "Second reply", nestedWorkspace: true), .init(reply: "Third reply")
         ])
         let fixture = try await makeChat(launcher)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -57,6 +57,20 @@ struct NativeCodexContinuityTests {
         expectNoProviderDetails(String(reflecting: visible.messages))
     }
 
+    @Test func unconfirmedStartDoesNotSeedContinuity() async throws {
+        let launcher = CodexContinuityLauncher(scripts: [
+            .init(reply: "First reply", omitWorkspace: true), .init(reply: "New reply", threadID: "fresh-provider-thread")
+        ])
+        let fixture = try await makeChat(launcher)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        expectCompletion(try await send("First prompt", through: fixture.chat), reply: "First reply")
+        expectCompletion(try await send("New prompt", through: fixture.chat), reply: "New reply")
+        let requests = await launcher.requests
+        #expect(requests.map { $0.map(\.method) } == Array(
+            repeating: Self.handshake + ["thread/start", "turn/start"], count: 2
+        ))
+    }
+
     @Test func interveningStoredMessageStartsAFreshThread() async throws {
         let launcher = CodexContinuityLauncher(scripts: [
             .init(reply: "First reply"), .init(reply: "Fresh reply", threadID: "fresh-provider-thread")
@@ -84,6 +98,9 @@ struct NativeCodexContinuityTests {
         case changedAccount
         case differentThread
         case differentModel
+        case missingModel
+        case missingWorkspace
+        case conflictingWorkspace
         case differentWorkspace
         case differentTail
         case tailStillWorking
@@ -101,6 +118,12 @@ struct NativeCodexContinuityTests {
             CodexContinuityLauncher.Script(reply: "Unexpected reply", model: "changed")
         case .differentWorkspace:
             CodexContinuityLauncher.Script(reply: "Unexpected reply", cwd: "/different")
+        case .missingModel:
+            CodexContinuityLauncher.Script(reply: "Unexpected reply", model: nil)
+        case .missingWorkspace:
+            CodexContinuityLauncher.Script(reply: "Unexpected reply", omitWorkspace: true)
+        case .conflictingWorkspace:
+            CodexContinuityLauncher.Script(reply: "Unexpected reply", conflictingWorkspace: true)
         case .differentTail:
             CodexContinuityLauncher.Script(reply: "Unexpected reply", tail: "newer-turn")
         case .tailStillWorking:
@@ -209,8 +232,11 @@ private actor CodexContinuityLauncher: EngineProcessLauncher {
         let reply: String
         var email = "alice@example.invalid"
         var threadID = "thread-123"
-        var model = "fixture"
+        var model: String? = "fixture"
         var cwd: String?
+        var omitWorkspace = false
+        var nestedWorkspace = false
+        var conflictingWorkspace = false
         var tail: String?
         var tailStatus = "completed"
         var accountChangedDuringRead = false
@@ -226,6 +252,7 @@ private actor CodexContinuityLauncher: EngineProcessLauncher {
             let threadId: String?
             let input: [Input]?
             let refreshToken: Bool?
+            let cwd: String?
             let itemsView: String?
             let sortDirection: String?
             let limit: Int?
@@ -285,8 +312,15 @@ private actor CodexContinuityLauncher: EngineProcessLauncher {
                 "requiresOpenaiAuth": true
             ]], to: stdout)
         case "thread/start", "thread/resume":
-            var response: [String: Any] = ["thread": ["id": script.threadID], "model": script.model]
-            if let cwd = script.cwd { response["cwd"] = cwd }
+            var thread = ["id": script.threadID]
+            var response: [String: Any] = [:]
+            if let model = script.model { response["model"] = model }
+            if !script.omitWorkspace {
+                guard let cwd = script.cwd ?? request.params?.cwd else { throw ScriptError.invalidRequest }
+                if script.nestedWorkspace { thread["cwd"] = cwd } else { response["cwd"] = cwd }
+                if script.conflictingWorkspace { thread["cwd"] = "/another-workspace" }
+            }
+            response["thread"] = thread
             try emit(["id": id, "result": response], to: stdout)
         case "thread/turns/list":
             if script.accountChangedDuringRead { try emit(["method": "account/updated", "params": [:]], to: stdout) }
