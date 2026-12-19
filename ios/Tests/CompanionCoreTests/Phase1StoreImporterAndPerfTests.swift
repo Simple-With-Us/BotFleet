@@ -741,7 +741,7 @@ struct Phase1StoreImporterAndPerfTests {
     func importedRecordingReviewSurvivesRelaunch() async throws {
         let root = try makeTempDir("recording-retry")
         defer { try? FileManager.default.removeItem(at: root) }
-        let bot = #"{"id":"bot-a","threadId":"thread-a","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1700000000000}"#
+        let bot = ##"{"id":"bot-a","threadId":"thread-a","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1700000000000}"##
         try Data("[\(bot)]".utf8).write(to: root.appendingPathComponent("bots.json"))
         func row(_ id: String, _ at: Int64, parent: String? = nil) -> LegacyRow {
             let relationship = parent.map { #","parentId":"\#($0)""# } ?? ""
@@ -778,7 +778,12 @@ struct Phase1StoreImporterAndPerfTests {
         } catch NativeRecordingReviewError.importPending {}
         _ = await legacy.runIfNeeded(into: db)
         try #require(legacy.canRetainRecordingEdits)
+        try await db.checkNativeRecordingEdit(draft, legacyImport: legacy)
         let sibling = try await capture("other")
+        do {
+            try await db.checkNativeRecordingEdit(sibling, legacyImport: legacy)
+            Issue.record("Opened an editor on an inactive recording")
+        } catch NativeRecordingReviewError.changed {}
         do {
             _ = try await db.saveNativeRecordingReview(sibling, correction: "Stale", comment: "", legacyImport: legacy)
             Issue.record("Edited an inactive recording")

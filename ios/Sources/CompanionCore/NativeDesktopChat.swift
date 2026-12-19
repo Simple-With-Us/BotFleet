@@ -343,6 +343,12 @@ public struct NativeDesktopChat: Sendable {
         }
     }
 
+    public func checkNativeRecordingEdit(
+        _ edit: MacRecordingEdit, legacyImport: NativeLegacyStoreImport
+    ) async throws {
+        try await database.checkNativeRecordingEdit(edit, legacyImport: legacyImport)
+    }
+
     /// A legacy import can replace message metadata until its marker is
     /// durable. Keep an editor draft available through that interval.
     public func saveNativeRecordingReview(

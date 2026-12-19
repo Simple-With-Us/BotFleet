@@ -105,6 +105,8 @@ struct MacSavedRecordingRow: View {
     let edit: MacRecordingEdit?
     @EnvironmentObject private var session: MacSession
     @State private var selection: RecordingEditorSelection?
+    @State private var pendingEdit: RecordingEditorSelection?
+    @State private var checkFailure: String?
 
     var body: some View {
         HStack(spacing: 16) {
@@ -112,19 +114,46 @@ struct MacSavedRecordingRow: View {
             if let edit, session.canEditRecording(edit, visit: session.composerNavigationRevision) {
                 Button("Edit Transcript and Note…") {
                     let visit = session.composerNavigationRevision
-                    guard session.canEditRecording(edit, visit: visit) else { return }
-                    selection = RecordingEditorSelection(edit: edit, visit: visit)
+                    guard pendingEdit == nil, session.canEditRecording(edit, visit: visit) else { return }
+                    checkFailure = nil
+                    pendingEdit = RecordingEditorSelection(edit: edit, visit: visit)
                 }
+                .disabled(pendingEdit != nil)
                 .buttonStyle(.plain)
                 .font(.caption)
                 .help("Add a correction or a note while keeping the original recording")
+                if let checkFailure {
+                    Text(verbatim: checkFailure).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: pendingEdit?.id) {
+            guard let request = pendingEdit else { return }
+            defer { if pendingEdit?.id == request.id { pendingEdit = nil } }
+            do {
+                try await session.checkRecordingEdit(request.edit, visit: request.visit)
+                guard !Task.isCancelled, pendingEdit?.id == request.id,
+                      session.canEditRecording(request.edit, visit: request.visit) else { return }
+                selection = request
+            } catch NativeRecordingReviewError.importPending {
+                guard !Task.isCancelled, pendingEdit?.id == request.id else { return }
+                checkFailure = "Chat history is still being imported."
+            } catch {
+                guard !Task.isCancelled, pendingEdit?.id == request.id else { return }
+                checkFailure = "This recording is unavailable for editing in the current conversation."
             }
         }
         .sheet(item: $selection) { selected in
             MacRecordingEditor(selection: selected)
         }
-        .onChange(of: session.composerNavigationRevision) { _, _ in selection = nil }
-        .onChange(of: reference) { _, _ in selection = nil }
+        .onChange(of: session.composerNavigationRevision) { _, _ in clearSelection() }
+        .onChange(of: reference) { _, _ in clearSelection() }
+    }
+
+    private func clearSelection() {
+        pendingEdit = nil
+        selection = nil
+        checkFailure = nil
     }
 }
 
