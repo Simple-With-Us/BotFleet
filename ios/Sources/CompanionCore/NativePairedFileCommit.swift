@@ -10,8 +10,7 @@ struct NativePairedFileSubmission: Sendable {
     let listener: NativeApprovalAuthorization
 }
 
-/// A planned filename, with no side effects until the bot has claimed the
-/// exact prompt in SQLite. The caller never supplies a local path.
+/// The host chooses the filename.  The paired client supplies only the bytes.
 struct NativePairedFileCommit: Sendable {
     let directory: URL
     let botID: String
@@ -52,10 +51,43 @@ struct NativePairedFileCommit: Sendable {
         return prior.content.utf8.elementsEqual(stored.utf8)
     }
 
-    /// The caller holds a write transaction. Create the private file only
-    /// after a new insert, and fence the final commit against revocation.
-    func persistAndCommit(_ commit: () throws -> Void) throws {
+    /// The caller owns these descriptors until the claim is committed or refused.
+    struct Prepared: Sendable {
+        fileprivate let plan: NativePairedFileCommit
+        fileprivate let parent: FileHandle
+        fileprivate let handle: FileHandle
+
+        func finish(keepingFile: Bool) {
+            if !keepingFile, plan.isCurrentFile(parent: parent.fileDescriptor, descriptor: handle.fileDescriptor) {
+                _ = plan.name.withCString { unlinkat(parent.fileDescriptor, $0, 0) }
+            }
+            try? handle.close()
+            try? parent.close()
+        }
+
+        /// Only the final identity check and the synchronous commit require
+        /// both SQLite ownership and the live admission fences.
+        func commit(_ commit: () throws -> Void) throws {
+            let refused = NativeCompanionChat.Failure.unavailable
+            guard let current = NativeMacChatAttachmentStore.openOwnedDirectory(plan.directory) else { throw refused }
+            defer { _ = close(current) }
+            var result: Result<Void, Error>?
+            guard NativeApprovalAuthorization.whileAuthorized([plan.authorization, plan.listener, plan.admission], {
+                result = Result {
+                    try Task.checkCancellation()
+                    guard plan.isCurrentFile(parent: current, descriptor: handle.fileDescriptor) else { throw refused }
+                    try commit()
+                }
+            }), let result else { throw refused }
+            try result.get()
+        }
+    }
+
+    /// Keep writes and storage barriers off the database actor and outside
+    /// any SQLite transaction.  The file has no readable message reference yet.
+    @concurrent func prepare(beforeSync: (@Sendable () async -> Void)?) async throws -> Prepared {
         let refused = NativeCompanionChat.Failure.unavailable
+        try Task.checkCancellation()
         guard authorization.isAuthorized, listener.isAuthorized, admission.isAuthorized,
               directory.lastPathComponent == "attachments",
               let root = NativeMacChatAttachmentStore.openOwnedDirectory(directory.deletingLastPathComponent())
@@ -63,44 +95,32 @@ struct NativePairedFileCommit: Sendable {
         defer { _ = close(root) }
         guard mkdirat(root, "attachments", mode_t(0o700)) == 0 || errno == EEXIST,
               let parent = NativeMacChatAttachmentStore.openOwnedDirectory(directory) else { throw refused }
-        defer { _ = close(parent) }
         let descriptor = name.withCString {
             openat(parent, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         }
-        guard descriptor >= 0 else { throw refused }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        var committed = false
-        defer {
-            if !committed, isCurrentFile(parent: parent, descriptor: descriptor) {
-                _ = name.withCString { unlinkat(parent, $0, 0) }
-            }
-            try? handle.close()
-        }
-        try Task.checkCancellation()
-        do {
-            try handle.write(contentsOf: file.data)
-            try handle.synchronize()
-        } catch {
-            // A failed attachment write is recoverable after SQL rollback.
-            // Reserve the dispatcher's persistence failure for database errors.
+        guard descriptor >= 0 else {
+            _ = close(parent)
             throw refused
         }
-        // Flush the new directory entries where the volume supports it.
+        let prepared = Prepared(
+            plan: self, parent: FileHandle(fileDescriptor: parent, closeOnDealloc: true),
+            handle: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        )
+        var handedOff = false
+        defer { if !handedOff { prepared.finish(keepingFile: false) } }
+        try Task.checkCancellation()
+        guard isCurrentFile(parent: parent, descriptor: descriptor) else { throw refused }
+        do { try prepared.handle.write(contentsOf: file.data) } catch { throw refused }
+        await beforeSync?()
+        try Task.checkCancellation()
+        guard authorization.isAuthorized, listener.isAuthorized, admission.isAuthorized else { throw refused }
+        do { try prepared.handle.synchronize() } catch { throw refused }
         for directoryFD in [parent, root] {
             guard fsync(directoryFD) == 0 || errno == EINVAL || errno == ENOTSUP else { throw refused }
         }
-        guard let current = NativeMacChatAttachmentStore.openOwnedDirectory(directory) else { throw refused }
-        defer { _ = close(current) }
-        guard isCurrentFile(parent: current, descriptor: descriptor) else { throw refused }
-        var result: Result<Void, Error>?
-        guard NativeApprovalAuthorization.whileAuthorized([authorization, listener, admission], {
-            result = Result {
-                try Task.checkCancellation()
-                try commit()
-            }
-        }), let result else { throw refused }
-        try result.get()
-        committed = true
+        try Task.checkCancellation()
+        handedOff = true
+        return prepared
     }
 
     private func isCurrentFile(parent: Int32, descriptor: Int32) -> Bool {
