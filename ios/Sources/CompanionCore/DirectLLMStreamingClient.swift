@@ -147,7 +147,11 @@ private final class URLSessionTaskCancellationBox: DirectLLMStreamTaskHandle, @u
     private let lock = NSLock()
     private var task: Task<Void, Never>?
     private var transport: (any DirectLLMStreamTaskHandle)?
-    private enum State { case running, finished, cancelled }
+    private enum State {
+        case running, finished, cancelled, providerEnded
+
+        var closesTransport: Bool { self == .cancelled || self == .providerEnded }
+    }
     private var state: State = .running
 
     func bind(_ task: Task<Void, Never>) {
@@ -162,32 +166,34 @@ private final class URLSessionTaskCancellationBox: DirectLLMStreamTaskHandle, @u
 
     func bindTransport(_ handle: any DirectLLMStreamTaskHandle) {
         lock.lock()
-        let shouldCancel = state == .cancelled
+        let shouldCancel = state.closesTransport
         if state == .running { transport = handle }
         lock.unlock()
         if shouldCancel { handle.cancel() }
     }
 
-    func cancel() { terminate(cancel: true) }
+    func cancel() { terminate(.cancelled) }
 
-    func terminate(cancel: Bool) {
+    func finish(providerEnded: Bool = false) {
+        terminate(providerEnded ? .providerEnded : .finished)
+    }
+
+    private func terminate(_ ending: State) {
         lock.lock()
         guard state == .running else {
             lock.unlock()
             return
         }
-        state = cancel ? .cancelled : .finished
+        state = ending
         let currentTask = task
         let currentTransport = transport
         task = nil
         transport = nil
         lock.unlock()
-        // The stream consumer can stop before the driver reaches its next
-        // suspension. Release the HTTP request directly in that case.
-        if cancel {
-            currentTransport?.cancel()
-            currentTask?.cancel()
-        }
+        // A terminal frame ends the response even if the server leaves
+        // the connection open.  Keep the successful driver able to finish.
+        if ending.closesTransport { currentTransport?.cancel() }
+        if ending == .cancelled { currentTask?.cancel() }
     }
 }
 
@@ -302,7 +308,7 @@ public struct URLSessionDirectLLMStreamTransport: DirectLLMStreamTransportProtoc
                         }
                         continuation.yield(String(decoding: lineBuffer, as: UTF8.self))
                     }
-                    box.terminate(cancel: false)
+                    box.finish()
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish(throwing: DirectLLMStreamError.cancelled)
@@ -419,8 +425,8 @@ public final class DirectLLMStreamingClient: Sendable {
         }
     }
 
-    /// Cancelling the consumer or exiting its loop early stops the request,
-    /// even if the sequence remains alive.
+    /// Cancellation during iteration or releasing the iterator stops the request.
+    /// Use withTurnStream for cancellation while processing a delta between reads.
     public func streamTurn(_ spec: DirectLLMStreamRequest) -> DirectLLMTurnStream {
         let handleBox = URLSessionTaskCancellationBox()
         return DirectLLMTurnStream(stream: streamTurn(spec, handleBox: handleBox), handle: handleBox)
@@ -458,15 +464,23 @@ public final class DirectLLMStreamingClient: Sendable {
                     }
 
                     var sseParser = SSEParser()
+                    // This request asks for a single response.  Preserve its first
+                    // finish reason even if a generic [DONE] marker follows it.
+                    func publishFrame(_ data: String) -> Bool {
+                        for delta in Self.parseSSEPayload(data, provider: spec.provider) {
+                            continuation.yield(delta)
+                            if case .completed = delta { return true }
+                        }
+                        return false
+                    }
                     for try await rawLine in lineStream {
                         if Task.isCancelled {
                             throw DirectLLMStreamError.cancelled
                         }
-                        if let event = sseParser.line(rawLine) {
-                            let deltas = Self.parseSSEPayload(event.data, provider: spec.provider)
-                            for delta in deltas {
-                                continuation.yield(delta)
-                            }
+                        if let event = sseParser.line(rawLine), publishFrame(event.data) {
+                            handleBox.finish(providerEnded: true)
+                            continuation.finish()
+                            return
                         }
                     }
                     // End of stream is an event boundary.  `SSEParser` only closes
@@ -476,12 +490,9 @@ public final class DirectLLMStreamingClient: Sendable {
                     // blank line returns whatever it still has buffered, and
                     // returns nil when nothing is pending.
                     if let event = sseParser.line("") {
-                        let deltas = Self.parseSSEPayload(event.data, provider: spec.provider)
-                        for delta in deltas {
-                            continuation.yield(delta)
-                        }
+                        _ = publishFrame(event.data)
                     }
-                    handleBox.terminate(cancel: false)
+                    handleBox.finish()
                     continuation.finish()
                 } catch is CancellationError {
                     handleBox.cancel()
