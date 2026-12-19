@@ -440,9 +440,11 @@ import {
   routinePromptFor,
 } from "./tools/prompts.ts";
 import { RETRY_MAX_ATTEMPTS } from "./drivers/retry.ts";
+import { stopSelectedDispatch, type SelectedStopReceipt } from "./selected-routine-stop.ts";
 import { DSH_DEEPSEEK_FLASH_MODEL } from "./drivers/acp/dsh.ts";
 import {
   ActiveTurnOwners,
+  type ActiveTurnOwner,
   ExactTurnLeases,
   type ExactTurnLease,
   eligibleAutoFallbackChain,
@@ -664,7 +666,10 @@ import type { ToolPolicy } from "./tool-policy.ts";
 import { findRecallCli, recallAvailableForTurn, recallStatus } from "./recall-transport.ts";
 import * as vps from "./vps-computer.ts";
 import { isSharedVpsMode } from "./vps-shared-session.ts";
-import { DEFAULT_WEBHOOK_HOT_DEFER_MS, RoutineManager, type RoutineRun, type RoutineRunOn, type RoutineRunTrigger } from "./routines.ts";
+import {
+  DEFAULT_WEBHOOK_HOT_DEFER_MS, RoutineManager, matchesSelectedRun, selectedRunCancellationSchema,
+  type RoutineRun, type RoutineRunOn, type RoutineRunTrigger,
+} from "./routines.ts";
 import {
   automationRolloverCaps,
   shouldRolloverAutomationThread,
@@ -4200,6 +4205,11 @@ const fallbackAttemptByTurn = new Map<string, number>();
  * next engine".  Written before the driver is awaited, consumed in the
  * `turn.completed` fold. */
 const stoppedTurns = new Set<string>();
+// A standing conversation may also have unrelated queued inbound assignments.
+// Bind a handoff root to the dispatch that created it, never to the thread alone.
+const routineHandoffRoots = new WeakMap<ActiveTurnOwner, string>();
+const selectedRoutineStops = new WeakSet<ActiveTurnOwner>();
+const selectedRoutineCompletions = new WeakSet<RuntimeEvent>();
 
 /** Stop the live turn on `threadId` wherever it is really running, and say
  * whether anything was actually stopped.
@@ -4224,7 +4234,7 @@ async function interruptThreadEverywhere(threadId: string): Promise<InterruptOut
 }
 /** What `interruptBot` did, or why it refused. */
 type InterruptBotOutcome =
-  | { ok: true; stopped: boolean; refused: boolean; cancelledRuns: number }
+  | { ok: true; stopped: boolean; refused: boolean; cancelledRuns: number; selected?: SelectedStopReceipt }
   | { ok: false; status: 409; error: string };
 
 function latchBotStop(botId: string, threadId: string): void {
@@ -4241,6 +4251,7 @@ async function interruptBotThread(
   bot: BotRecord,
   threadId: string,
   expectedQueueIds?: readonly string[],
+  expectedRoutineRunId?: string,
 ): Promise<InterruptBotOutcome> {
   const busyGroup = store.groups.find((group) => group.busyBotId === bot.id);
   if ((busyGroup?.threadId ?? bot.inflightThreadId ?? bot.threadId) !== threadId) {
@@ -4276,6 +4287,40 @@ async function interruptBotThread(
     // Cancel only the scheduler receipt attached to the original dispatch.
     // The scheduler does not call the provider in this path.
     const routineRunId = owner?.routineRunId ?? pending?.routineRunId;
+    if (expectedRoutineRunId !== undefined && (busyGroup || routineRunId !== expectedRoutineRunId)) {
+      return { ok: false, status: 409, error: "This routine no longer owns the active turn." };
+    }
+    if (expectedRoutineRunId !== undefined) {
+      // The Box adapter can interrupt only an entire computer.
+      if (hasSession && instance?.driverKind === "boxAgent") {
+        return { ok: false, status: 409, error: "This provider cannot stop one selected run." };
+      }
+      const rootId = owner && routineHandoffRoots.get(owner);
+      const selected = await stopSelectedDispatch({
+        current: () => owner
+          ? activeTurnOwners.forEvent(threadId) === owner && owner.selection.instanceId === instance?.instanceId
+          : !!pending && activeTurnOwners.instancesOn(threadId).length === 0 &&
+            pendingCredentialFallback.get(`${bot.id}:${threadId}`) === pending,
+        commit: () => routines?.cancelSelectedActiveRun(expectedRoutineRunId, bot.id, threadId) ?? null,
+        latch: () => {
+          if (owner) {
+            selectedRoutineStops.add(owner);
+            if (!hasSession) owner.stoppedBeforeLaunch = true;
+          }
+          latchBotStop(bot.id, threadId);
+          closeOpenApprovals(threadId);
+        },
+        releaseHandoffs: () => {
+          if (rootId) {
+            if (!jobHost) throw new Error("Missing assignment runtime");
+            jobHost.stopSelectedRoot(bot.id, threadId, rootId);
+          }
+        },
+        interrupt: instance && hasSession ? () => instance.adapter.interruptTurn(threadId) : undefined,
+      });
+      if (!selected) return { ok: false, status: 409, error: "The selected run is no longer active." };
+      return { ok: true, stopped: true, refused: selected.interruption === "unconfirmed", cancelledRuns: 1, selected };
+    }
     if (routineRunId && routines?.cancelRunForScopedStop(routineRunId, bot.id, threadId)) cancelledRuns = 1;
     if (owner && !hasSession) owner.stoppedBeforeLaunch = true;
     latchBotStop(bot.id, threadId);
@@ -6434,6 +6479,7 @@ bus.subscribe((event: RuntimeEvent) => {
     case "turn.completed": {
       const completionToken = Symbol(event.turnId);
       const settledOwner = activeTurnOwners.settle(event.threadId, event.providerInstanceId);
+      if (settledOwner && selectedRoutineStops.has(settledOwner)) selectedRoutineCompletions.add(event);
       const completionFold = (async () => {
       // A skill the bot actually used counts once for this bot in this turn.
       // The targets were collected as the steps arrived; matching them here
@@ -7175,6 +7221,12 @@ const providerReloadDelegationDrains = new Set<string>();
 // dispatched while a provider reload has the fleet detached.
 bus.subscribe((event: RuntimeEvent) => {
   if (event.type !== "turn.completed") return;
+  if (selectedRoutineCompletions.has(event)) {
+    // The exact requesting root was handled at cancellation. A broad stop
+    // would discard inbound work waiting for this same conversation.
+    if (!providerReloadInProgress) jobHost?.tick();
+    return;
+  }
   if (!event.ok) {
     jobHost?.onTurnSettled(event.threadId, false, "");
     return;
@@ -9869,7 +9921,7 @@ export function executeCoordinateBotsRequest(input: {
   reply?: "resume" | "none";
   consult?: boolean;
   doneWhen?: string;
-}): { status: number; body: JobHostBody } {
+}): ReturnType<JobHost["coordinate"]> {
   if (!jobHost) return { status: 503, body: { error: "the job runtime is not ready" } };
   const from = store.bot(input.fromBotId);
   if (!from) return { status: 404, body: { error: "no such bot" } };
@@ -9888,6 +9940,10 @@ export function executeCoordinateBotsRequest(input: {
     return { status: 403, body: { error: botOffPeersRefusal([...offPeers.values()], namedOthers > 0) } };
   }
   const fromThreadId = String(input.fromThreadId ?? from.threadId);
+  const owner = activeTurnOwners.forEvent(fromThreadId);
+  if (owner && selectedRoutineStops.has(owner)) {
+    return { status: 409, body: { error: "The selected routine has been cancelled." } };
+  }
   return jobHost.coordinate({
     fromBotId: from.id,
     fromThreadId,
@@ -9900,7 +9956,8 @@ export function executeCoordinateBotsRequest(input: {
     reply: input.reply,
     consult: input.consult,
     doneWhen: input.doneWhen,
-  });
+  }, owner?.routineRunId && owner.botId === from.id
+    ? (rootId) => { routineHandoffRoots.set(owner, rootId); } : undefined);
 }
 
 /** Read-only status of durable handoffs.  Nothing is started or stopped. */
@@ -15026,6 +15083,39 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!owner.success) return json(res, 400, { error: "Send botId and threadId." });
       const result = dropSideQuestion(sideQuestionDeps, sideQuestionEnd[1]!, owner.data);
       return json(res, result.status, result.body);
+    }
+    // A distinct path prevents older hosts from treating a scoped cancel as an unconditional one.
+    const selectedRunPath = path.match(/^\/api\/routine-runs\/([\w-]{1,128})\/cancel-selected$/);
+    if (selectedRunPath && method === "POST") {
+      const body = await readBody(req, 8 * 1024).catch(() => null);
+      const selection = selectedRunCancellationSchema.safeParse(body);
+      if (!selection.success || selection.data.expectedRun.id !== selectedRunPath[1]) {
+        return json(res, 400, { error: "Send the displayed routine run." });
+      }
+      const manager = routines!;
+      const current = manager.selectedRun(selectedRunPath[1]);
+      if (!current || !matchesSelectedRun(current, selection.data)) {
+        return json(res, 409, { error: "The run changed or shares work with another run.\u00A0 Refresh the run history." });
+      }
+      if (current.status === "queued") {
+        let run;
+        try {
+          run = manager.cancelSelectedQueuedRun(current.id);
+        } catch {
+          return json(res, 503, { error: "The host could not confirm the cancellation.\u00A0 Refresh run history." });
+        }
+        return run ? json(res, 200, { run, interruption: "not-needed" }) : json(res, 409, { error: "The run left the queue." });
+      }
+      const bot = store.bot(current.botId);
+      if (!bot || !current.threadId || current.startedAt === undefined) {
+        return json(res, 409, { error: "The current dispatch could not be identified." });
+      }
+      const outcome = await interruptBotThread(bot, current.threadId, undefined, current.id);
+      if (!outcome.ok) return json(res, outcome.status, { error: outcome.error });
+      if (outcome.selected) return json(res, 200, outcome.selected);
+      return json(res, outcome.refused ? 503 : 409, {
+        error: "The host could not confirm the stop.\u00A0 Check the conversation and refresh the run history.",
+      });
     }
     // Acknowledge the unseen-failure backlog, or just one trigger's share of
     // it when a per-trigger badge is cleared.  A trigger that has been failing
