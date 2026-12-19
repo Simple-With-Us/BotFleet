@@ -89,7 +89,7 @@ public enum CrossPlatformProfileSettings {
     /// Profile fields the companion proxy accepts from a phone.  Mirrors
     /// `COMPANION_PROFILE_PATCH_FIELDS` in companion/src/routes.ts.
     public static let companionPatchFields: Set<String> = [
-        "name", "title", "description", "notifications", "avatarUrl", "avatarCrop",
+        "name", "title", "description", "notifications", "avatarUrl", "avatarCrop", "recolorable",
         "voice", "voices", "speakReplies", "speechDevices", "modelSelection",
         "computers", "maxToolRounds", "cwd",
         "autoApprove", "autoReview", "approvePeerComms", "bypassPermissions",

@@ -26,8 +26,15 @@ describe("BotProfileAvatarCard", () => {
     }
   });
 
-  it("shows no Color row on the animated crop, which draws no color", () => {
+  it("shows Color Recoloring and Color swatches on shell-recolorable animated packs", () => {
     const html = render({ avatarCrop: "animated", avatarUrl: "/api/avatar/synthetic.webp", recolorable: "shell" });
+    expect(html).toContain(">Color Recoloring<");
+    expect(html).toContain(">Color<");
+  });
+
+  it("hides Color swatches on animated packs when recolorable is none", () => {
+    const html = render({ avatarCrop: "animated", avatarUrl: "/api/avatar/synthetic.webp", recolorable: "none" });
+    expect(html).toContain(">Color Recoloring<");
     expect(html).not.toContain(">Color<");
   });
 

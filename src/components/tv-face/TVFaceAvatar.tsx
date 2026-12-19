@@ -338,6 +338,10 @@ export function TVFaceAvatar({
   );
 }
 
+function defaultPrefersReducedMotion(): boolean {
+  return globalThis.window?.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+}
+
 /** Legacy multi-GIF / still player.  Used when no one-file pack ships for the color. */
 function TVFaceGifAvatar({
   state = "idle",
@@ -347,10 +351,15 @@ function TVFaceGifAvatar({
   animated = true,
   transitionSpeed = 1,
 }: TVFaceAvatarProps) {
+  const reducedMotionRef = useRef<boolean | null>(null);
+  if (reducedMotionRef.current === null) {
+    reducedMotionRef.current = defaultPrefersReducedMotion();
+  }
+  const effectiveAnimated = animated && !reducedMotionRef.current;
   const expression = TVFACE_MANIFEST[state] || RESTING;
   const skinDir = tvFaceSkinDir(color);
 
-  const initialFrame = useRef(initialFrameMedia(expression, skinDir, animated, transitionSpeed));
+  const initialFrame = useRef(initialFrameMedia(expression, skinDir, effectiveAnimated, transitionSpeed));
   const [currentGif, setCurrentGif] = useState(initialFrame.current.src);
   const [imgKey, setImgKey] = useState(initialFrame.current.imgKey);
   const holdEpochRef = useRef(initialFrame.current.holdEpoch);
@@ -365,12 +374,12 @@ function TVFaceGifAvatar({
   const planStartedAtRef = useRef(Date.now());
 
   const getAssetPath = (expr: TVFaceExpression, type: "enter" | "hold" | "return", isStill = false) =>
-    tvFaceAssetPath(skinDir, expr, type, animated, isStill);
+    tvFaceAssetPath(skinDir, expr, type, effectiveAnimated, isStill);
 
-  const pathForStep = (step: FrameStep): string => pathForStepMedia(skinDir, step, animated);
+  const pathForStep = (step: FrameStep): string => pathForStepMedia(skinDir, step, effectiveAnimated);
 
   useEffect(() => {
-    if (!animated) {
+    if (!effectiveAnimated) {
       const still = getAssetPath(expression, "hold", true);
       setCurrentGif(still);
       setImgKey(`${skinDir}:${expression}:still`);
@@ -443,7 +452,7 @@ function TVFaceGifAvatar({
     return () => {
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
     };
-  }, [expression, animated, color, skinDir, transitionSpeed]);
+  }, [expression, effectiveAnimated, color, skinDir, transitionSpeed]);
 
   return (
     <div

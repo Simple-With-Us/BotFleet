@@ -1157,6 +1157,7 @@ export const BRIDGE_PROFILE_PATCH_FIELDS = Object.freeze([
   'notifications',
   'avatarUrl',
   'avatarCrop',
+  'recolorable',
   'voice',
   'voices',
   'speakReplies',

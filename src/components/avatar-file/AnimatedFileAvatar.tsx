@@ -13,7 +13,10 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import type { BotColor } from "@/lib/mascot";
+import type { BotAvatarRecolorable } from "../../../shared/bot-avatar";
 import type { AvatarPlaybackMode } from "./playback";
+import { recolorRgbaPixels } from "./recolor";
 import {
   AvatarFilePlayer,
   fetchAvatarBytes,
@@ -45,6 +48,10 @@ export interface AnimatedFileAvatarProps {
   radius?: string;
   /** False when the caller wants a still, which is what an idle row asks for. */
   animated?: boolean;
+  /** Target color swatch when `recolorable` is `"shell"` or `"full"`. */
+  color?: BotColor;
+  /** Live recolor mode for uploaded one-file animated packs. */
+  recolorable?: BotAvatarRecolorable;
   /** Called when the file cannot be loaded at all. */
   onError?: () => void;
   /** How the file's bytes are read.  A seam, so the tests need no network. */
@@ -62,6 +69,8 @@ export function AnimatedFileAvatar({
   alt,
   radius = "0",
   animated = true,
+  color,
+  recolorable = "none",
   onError,
   loadBytes = fetchAvatarBytes,
   createDecoder = openImageDecoder,
@@ -87,6 +96,11 @@ export function AnimatedFileAvatar({
   stateRef.current = state;
   const animatedRef = useRef(animated);
   animatedRef.current = animated;
+  const colorRef = useRef(color);
+  colorRef.current = color;
+  const recolorableRef = useRef<BotAvatarRecolorable>(recolorable);
+  recolorableRef.current = recolorable;
+  const recolorCacheRef = useRef<Map<string, ImageData>>(new Map());
   const loadBytesRef = useRef(loadBytes);
   loadBytesRef.current = loadBytes;
   const createDecoderRef = useRef(createDecoder);
@@ -111,6 +125,31 @@ export function AnimatedFileAvatar({
           if (!canvas) return;
           const ctx = canvas.getContext("2d");
           if (!ctx) return;
+          const activeMode = recolorableRef.current;
+          const activeColor = colorRef.current;
+          if (activeMode !== "none" && activeColor && canvas.width > 0 && canvas.height > 0) {
+            const cacheKey = `${frame.index}|${activeColor}|${activeMode}|${canvas.width}x${canvas.height}`;
+            const cached = recolorCacheRef.current.get(cacheKey);
+            if (cached) {
+              ctx.putImageData(cached, 0, 0);
+              return;
+            }
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            frame.draw(ctx, box);
+            try {
+              const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+              recolorRgbaPixels(imageData.data, activeColor, activeMode);
+              ctx.putImageData(imageData, 0, 0);
+              if (recolorCacheRef.current.size >= 64) {
+                const oldest = recolorCacheRef.current.keys().next().value;
+                if (oldest !== undefined) recolorCacheRef.current.delete(oldest);
+              }
+              recolorCacheRef.current.set(cacheKey, imageData);
+            } catch {
+              // Tainted or unsupported context leaves the un-recolored frame drawn.
+            }
+            return;
+          }
           frame.draw(ctx, box);
         },
       },
@@ -128,9 +167,17 @@ export function AnimatedFileAvatar({
     });
     return () => {
       player.dispose();
+      recolorCacheRef.current.clear();
       if (playerRef.current === player) playerRef.current = null;
     };
   }, [src, reducedMotion]);
+
+  useEffect(() => {
+    recolorCacheRef.current.clear();
+    if (mode !== "plain-image") {
+      playerRef.current?.repaint();
+    }
+  }, [color, recolorable, mode]);
 
   useEffect(() => {
     playerRef.current?.setState(state);

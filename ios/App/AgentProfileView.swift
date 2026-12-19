@@ -1691,6 +1691,7 @@ private extension AvatarCrop {
         switch self {
         case .mascot: "Mascot"
         case .tvface: "TV Face"
+        case .animated: "Animated"
         case .circle: "Circle"
         case .rounded: "Rounded"
         case .square: "Square"
