@@ -664,6 +664,13 @@ public actor TurnDispatcherActor {
         let task: Task<Void, Never>
     }
 
+    private struct ScheduledAdmission {
+        let threadId: String
+        let botId: String
+        let authorization: NativeMacQueueAuthorization
+    }
+    private var scheduledAdmissions: [String: ScheduledAdmission] = [:]
+    private var scheduledDrains: [CheckedContinuation<Void, Never>] = []
     private var activeTurns: [String: ActiveTurnContext] = [:]
     private var windowCursors: [Data: NativeCodexWindowCursor] = [:]
     private var unsettledTasks: [UUID: Task<Void, Never>] = [:]
@@ -709,16 +716,18 @@ public actor TurnDispatcherActor {
     }
 
     public func isTurnActive(threadId: String) -> Bool {
-        activeTurns[threadId] != nil || cancellationByThread[threadId] != nil
+        activeTurns[threadId] != nil || cancellationByThread[threadId] != nil || scheduledAdmissions[threadId] != nil
     }
 
     public func isBotActive(botId: String) -> Bool {
         activeTurns.values.contains { $0.botId == botId } || cancellations.values.contains { $0.botId == botId }
+            || scheduledAdmissions.values.contains { $0.botId == botId }
     }
 
     func isNativeMacQueueBotBusy(botId: String) -> Bool {
         activeTurns.values.contains { $0.botId.utf8.elementsEqual(botId.utf8) }
             || cancellations.values.contains { $0.botId.utf8.elementsEqual(botId.utf8) }
+            || scheduledAdmissions.values.contains { $0.botId.utf8.elementsEqual(botId.utf8) }
     }
 
     func waitForNativeMacQueueIdle(botId: String) async {
@@ -763,10 +772,14 @@ public actor TurnDispatcherActor {
     /// for the Mac app's graceful-stop drain counters: the active engine
     /// turn count feeds the drain path's work-in-flight number.
     public func activeTurnCount() -> Int {
-        activeTurns.count + cancellations.count
+        activeTurns.count + cancellations.count + scheduledAdmissions.count
     }
 
     public func cancelTurn(threadId: String) async {
+        if scheduledAdmissions[threadId]?.threadId.utf8.elementsEqual(threadId.utf8) == true {
+            scheduledAdmissions[threadId]?.authorization.invalidate()
+            return
+        }
         guard let generation = activeTurns[threadId]?.generation ?? cancellationByThread[threadId] else { return }
         await cancelTurn(threadId: threadId, generation: generation)
     }
@@ -890,6 +903,64 @@ public actor TurnDispatcherActor {
         }
     }
 
+    private func hasDispatchConflict(
+        input: TurnInput, origin: NativeTurnOrigin, transcriptOwner: NativeTranscriptOwner
+    ) -> Bool {
+        if isTurnActive(threadId: input.threadId) { return true }
+        // A Room speaker, a queued send and a selected reply each need an idle bot.
+        func participantConflicts(botId: String, owner: NativeTranscriptOwner, otherOrigin: NativeTurnOrigin) -> Bool {
+            if origin.isQueuedMac || otherOrigin.isQueuedMac || origin.isMacReply || otherOrigin.isMacReply {
+                return botId.utf8.elementsEqual(input.botId.utf8)
+            }
+            return botId == input.botId && (transcriptOwner == .room || owner == .room)
+        }
+        return activeTurns.values.contains {
+            participantConflicts(botId: $0.botId, owner: $0.transcriptOwner, otherOrigin: $0.origin)
+        } || cancellations.values.contains {
+            participantConflicts(botId: $0.botId, owner: $0.transcriptOwner, otherOrigin: $0.origin)
+        } || scheduledAdmissions.values.contains {
+            participantConflicts(botId: $0.botId, owner: .dispatcher, otherOrigin: .unscoped)
+        }
+    }
+
+    /// Keep a normal dispatcher slot across the one-way database claim.
+    /// Only a refusal before acceptance may return nil and retry on the next tick.
+    func dispatchScheduledTurn(
+        input: TurnInput, fallbackChain: [any EngineDriver], authorization: NativeMacQueueAuthorization,
+        claim: @Sendable () async throws -> Bool
+    ) async throws -> AsyncStream<TurnEvent>? {
+        guard !isShutdown, !Task.isCancelled,
+              !hasDispatchConflict(input: input, origin: .unscoped, transcriptOwner: .dispatcher)
+        else { return nil }
+        guard !fallbackChain.isEmpty else { throw EngineDriverError.noEnginesConfigured(botId: input.botId) }
+
+        scheduledAdmissions[input.threadId] = ScheduledAdmission(
+            threadId: input.threadId, botId: input.botId, authorization: authorization
+        )
+        defer {
+            scheduledAdmissions.removeValue(forKey: input.threadId)
+            notifyNativeMacQueueIdle(botId: input.botId)
+            if scheduledAdmissions.isEmpty {
+                let drains = scheduledDrains
+                scheduledDrains.removeAll()
+                for drain in drains { drain.resume() }
+            }
+        }
+        guard try await claim() else { return nil }
+        guard !isShutdown, !Task.isCancelled else {
+            throw EngineDriverError.cancelled(threadId: input.threadId)
+        }
+        // No suspension between removing this reservation and installing the turn.
+        scheduledAdmissions.removeValue(forKey: input.threadId)
+        do {
+            return try authorization.whileOpen {
+                try dispatchTurn(input: input, fallbackChain: fallbackChain)
+            }
+        } catch is CancellationError {
+            throw EngineDriverError.cancelled(threadId: input.threadId)
+        }
+    }
+
     private func dispatchTurn(
         input: TurnInput,
         fallbackChain: [any EngineDriver],
@@ -909,25 +980,12 @@ public actor TurnDispatcherActor {
                 throw NativeDesktopChatError.threadNotOwned(threadId: input.threadId)
             }
         }
-        // A Room speaker, a queued send and a selected reply each need an idle bot.
-        func participantConflicts(botId: String, owner: NativeTranscriptOwner, otherOrigin: NativeTurnOrigin) -> Bool {
-            if origin.isQueuedMac || otherOrigin.isQueuedMac || origin.isMacReply || otherOrigin.isMacReply {
-                return botId.utf8.elementsEqual(input.botId.utf8)
-            }
-            return botId == input.botId && (transcriptOwner == .room || owner == .room)
+        guard !hasDispatchConflict(input: input, origin: origin, transcriptOwner: transcriptOwner) else {
+            throw EngineDriverError.turnAlreadyActive(threadId: input.threadId)
         }
-        let conflicts = activeTurns.values.contains {
-            participantConflicts(botId: $0.botId, owner: $0.transcriptOwner, otherOrigin: $0.origin)
-        } || cancellations.values.contains {
-            participantConflicts(botId: $0.botId, owner: $0.transcriptOwner, otherOrigin: $0.origin)
-        }
-        guard !conflicts else { throw EngineDriverError.turnAlreadyActive(threadId: input.threadId) }
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         guard !fallbackChain.isEmpty else {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
-        }
-        guard activeTurns[input.threadId] == nil, cancellationByThread[input.threadId] == nil else {
-            throw EngineDriverError.turnAlreadyActive(threadId: input.threadId)
         }
 
         let (stream, continuation) = AsyncStream<TurnEvent>.makeStream(
@@ -1056,6 +1114,7 @@ public actor TurnDispatcherActor {
 
     /// Fence admission before cancelling owned turns, then await their persistence and stream settlement.
     public func shutdownAndDrain() async throws {
+        for slot in scheduledAdmissions.values { slot.authorization.invalidate() }
         isShutdown = true
         windowCursors.removeAll()
         let turns = Array(activeTurns.values)
@@ -1069,6 +1128,9 @@ public actor TurnDispatcherActor {
             finishCancellation(threadId: cancellation.threadId, generation: generation)
         }
         for task in tasks { await task.value }
+        if !scheduledAdmissions.isEmpty {
+            await withCheckedContinuation { scheduledDrains.append($0) }
+        }
         guard !persistenceFailed else {
             throw EngineDriverError.protocolError(code: "persistence_failed", message: "Native turn persistence did not complete")
         }
@@ -1655,6 +1717,41 @@ public actor EngineCoordinatorActor {
         input: TurnInput, origin: NativeTurnOrigin, transcriptOwner: NativeTranscriptOwner = .dispatcher,
         foreground: NativeForegroundChatActivity? = nil
     ) async throws -> AsyncStream<TurnEvent> {
+        let (preparedInput, chain) = try await preparedRoute(
+            input: input, origin: origin, transcriptOwner: transcriptOwner, foreground: foreground
+        )
+        guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
+        return try await dispatcher.dispatchTurn(
+            input: preparedInput, fallbackChain: chain, origin: origin, transcriptOwner: transcriptOwner,
+            foreground: foreground, turnTools: turnTools
+        )
+    }
+
+    /// The caller can retry an unclaimed wait when the dispatcher returns nil.
+    func sendScheduledTurn(
+        input: TurnInput, authorization: NativeMacQueueAuthorization = NativeMacQueueAuthorization(),
+        claim: @Sendable () async throws -> Bool
+    ) async throws -> AsyncStream<TurnEvent>? {
+        let route: (TurnInput, [any EngineDriver])
+        do {
+            route = try await preparedRoute(
+                input: input, origin: .unscoped, transcriptOwner: .dispatcher, foreground: nil
+            )
+        } catch EngineDriverError.cancelled {
+            return nil
+        } catch is CancellationError {
+            return nil
+        }
+        guard !isShutdown, !Task.isCancelled else { return nil }
+        return try await dispatcher.dispatchScheduledTurn(
+            input: route.0, fallbackChain: route.1, authorization: authorization, claim: claim
+        )
+    }
+
+    private func preparedRoute(
+        input: TurnInput, origin: NativeTurnOrigin, transcriptOwner: NativeTranscriptOwner,
+        foreground: NativeForegroundChatActivity?
+    ) async throws -> (TurnInput, [any EngineDriver]) {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
         if origin.userMessageId != nil, transcriptOwner == .dispatcher {
@@ -1684,10 +1781,7 @@ public actor EngineCoordinatorActor {
         guard !chain.isEmpty else {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
         }
-        return try await dispatcher.dispatchTurn(
-            input: preparedInput, fallbackChain: chain, origin: origin, transcriptOwner: transcriptOwner,
-            foreground: foreground, turnTools: turnTools
-        )
+        return (preparedInput, chain)
     }
 
     public func isTurnActive(threadId: String) async -> Bool { await dispatcher.isTurnActive(threadId: threadId) }

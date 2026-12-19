@@ -27,6 +27,33 @@ struct NativeRuntimeServicesTests {
         #expect(try await database.loadNativeEventWaits().first?.status == .accepted)
     }
 
+    @Test("Cancelled and expired admissions roll back the wait and its one-shot claim")
+    func revokedScheduledAdmissionDoesNotConsumeClaim() async throws {
+        for reason in ["stop", "shutdown", "expired"] {
+            let database = try DatabaseService(path: ":memory:")
+            let wait = NativeEventWait(
+                id: "wait-\(reason)", botId: "bot-a", threadId: "thread-a", prompt: "continue", predicate: .botIdle,
+                createdAt: 1, deadlineAt: reason == "expired" ? 2 : Date().timeIntervalSince1970 + 600,
+                status: .dispatching, revision: 2
+            )
+            try await database.saveNativeEventWait(wait)
+            let runtime = NativeMacQueueAuthorization()
+            let authorization = NativeMacQueueAuthorization(runtime: runtime)
+            if reason == "stop" { authorization.invalidate() }
+            if reason == "shutdown" { runtime.invalidate() }
+            do {
+                _ = try await database.claimNativeEventWaitDispatch(wait, authorization: authorization)
+                Issue.record("The database accepted a cancelled or expired wait")
+            } catch is CancellationError {}
+            #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id) == false)
+            #expect(try await database.loadNativeEventWaits() == [wait])
+            if reason != "expired" {
+                #expect(try await database.claimNativeEventWaitDispatch(wait, authorization: NativeMacQueueAuthorization()))
+                #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id))
+            }
+        }
+    }
+
     @Test("A false local predicate never starts model work")
     func falsePredicateNeverDispatches() async throws {
         let database = try DatabaseService(path: ":memory:")
@@ -143,6 +170,46 @@ struct NativeRuntimeServicesTests {
         #expect(try await runtime.tick().isEmpty)
         #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id))
         #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .completed)
+        #expect(await engine.callCount == 1)
+        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {}
+        await runtime.shutdown()
+    }
+
+    @Test("A durable wait losing the thread slot stays unclaimed and runs on a later tick")
+    func occupiedDispatcherDefersBeforeClaim() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        try await insertBotAndThread(database)
+        let engine = RuntimeServicesFixtureEngine()
+        let coordinator = EngineCoordinatorActor(drivers: [engine], botFallbackChains: ["bot-a": ["fixture"]])
+        let engineSwitch = BotNativeEngineSwitchActor(database: database)
+        try await switchBotToNative(engineSwitch: engineSwitch)
+        let runtime = NativeRuntimeServices(
+            database: database, engineCoordinator: coordinator, engineSwitch: engineSwitch,
+            workspaceSource: EmptyRuntimeWorkspaceSource(), processOwnershipSource: CompletedRuntimeProcessSource()
+        )
+        try await runtime.activate()
+        let wait = try await runtime.registerWait(
+            botId: "bot-a", threadId: "thread-a", prompt: "continue", predicate: .processFinished(pid: 7, startTime: 1)
+        )
+        let other = try await coordinator.sendScheduledTurn(
+            input: TurnInput(threadId: "thread-a", botId: "bot-a", prompt: "reserved")
+        ) {
+            // The process has finished regardless of whether the bot is busy.
+            #expect(try await runtime.tick() == [wait.id])
+            await runtime.waitRegistry.waitForDispatches()
+            #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .pending)
+            #expect(try await database.loadNativeEventWaits().first?.status == .pending)
+            #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id) == false)
+            #expect(await engine.callCount == 0)
+            return false
+        }
+        #expect(other == nil)
+        #expect(await coordinator.activeTurnCount() == 0)
+        #expect(try await runtime.tick() == [wait.id])
+        await runtime.waitRegistry.waitForDispatches()
+        #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .completed)
+        #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id))
+        #expect(try await runtime.tick().isEmpty)
         #expect(await engine.callCount == 1)
         try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {}
         await runtime.shutdown()
@@ -345,6 +412,12 @@ private actor RuntimeServicesFixtureEngine: EngineDriver {
 
 private struct EmptyRuntimeWorkspaceSource: NativeEventWaitWorkspaceSource {
     func workspaceRoot(forRegisteredBotId botId: String) async throws -> URL? { nil }
+}
+
+private struct CompletedRuntimeProcessSource: NativeEventWaitProcessOwnershipSource {
+    func hasFinishedProcess(pid: Int32, startTime: Double, ownedByBotId botId: String) async -> Bool {
+        botId == "bot-a" && pid == 7 && startTime == 1
+    }
 }
 
 private struct EmptyRuntimeProcessSource: NativeEventWaitProcessOwnershipSource {
