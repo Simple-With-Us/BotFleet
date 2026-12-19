@@ -1829,7 +1829,45 @@ struct NativeCompanionPairingContractTests {
         #expect(try Self.textFileNames(in: directory) == [file.lastPathComponent])
     }
 
-    @Test("Blocked file publication rolls back the insert and allows an explicit same-ID retry")
+    @Test("File synchronization leaves SQLite available and a revoked device cannot commit", .timeLimit(.minutes(1)))
+    func revocationDuringPairedFilePreparation() async throws {
+        let directory = try Self.makeTextFileDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("fixture.sqlite").path
+        let db = try DatabaseService(path: path)
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        let observer = try DatabaseService(path: path)
+        let driver = PairedTextFileDriver(database: db)
+        let broker = await driver.makeBroker()
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        try #require(await server.bindPairedChat(broker, for: db))
+        let device = try await Self.pairTextFileDevice(server)
+        let body = try Self.textFileBody(bytes: Data("Unpublished".utf8))
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        await driver.pauseNextFileSync(until: gate)
+        async let pending = Self.postTextFile(server, body: body, headers: device.headers)
+        defer { release.finish() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await driver.staging) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(await driver.staging)
+        #expect(try Self.textFileNames(in: directory).count == 1)
+        try await db.upsertThread(.init(id: "other-thread", title: "Other", botId: "bot-a"))
+        #expect(try await observer.loadThread(id: "other-thread")?.id == "other-thread")
+        #expect(try await observer.loadMessage(id: "file-request") == nil)
+        #expect(await server.revokeDevice(id: device.id))
+        release.finish()
+        let response = await pending
+        await driver.finish()
+        #expect(response.statusCode == 401 || response.statusCode == 503)
+        #expect(try await observer.loadMessage(id: "file-request") == nil)
+        #expect(await driver.prompts.isEmpty)
+        #expect(try Self.textFileNames(in: directory).isEmpty)
+    }
+
+    @Test("Blocked file publication leaves no insert and allows an explicit same-ID retry")
     func pairedTextFilePublicationFailure() async throws {
         let directory = try Self.makeTextFileDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2111,6 +2149,8 @@ struct NativeCompanionPairingContractTests {
         private(set) var attempts = 0
         private var nextFails = false
         private var nextAdmissionGate: AsyncStream<Void>?
+        private var nextSyncGate: AsyncStream<Void>?
+        private(set) var staging = false
         private var continuation: AsyncStream<Frame>.Continuation?
 
         init(database: DatabaseService) { self.database = database }
@@ -2123,6 +2163,15 @@ struct NativeCompanionPairingContractTests {
 
         func failNext() { nextFails = true }
         func pauseNextAdmission(until gate: AsyncStream<Void>) { nextAdmissionGate = gate }
+        func pauseNextFileSync(until gate: AsyncStream<Void>) { nextSyncGate = gate }
+
+        private func waitForFileSyncIfNeeded() async {
+            guard let gate = nextSyncGate else { return }
+            nextSyncGate = nil
+            staging = true
+            defer { staging = false }
+            for await _ in gate { }
+        }
 
         func start(bot: String, thread: String, text: String, id: String) async throws -> AsyncStream<Frame> {
             attempts += 1
@@ -2135,7 +2184,8 @@ struct NativeCompanionPairingContractTests {
                 for await _ in gate { }
             }
             let claim = try await database.claimCompanionPrompt(
-                .init(id: id, threadId: thread, role: "user", content: text), botId: bot, roomId: nil
+                .init(id: id, threadId: thread, role: "user", content: text), botId: bot, roomId: nil,
+                beforePairedFileSync: { await self.waitForFileSyncIfNeeded() }
             )
             guard claim == .stored else { throw Failure.rejectedAdmission }
             let (stream, continuation) = AsyncStream<Frame>.makeStream()
