@@ -5,20 +5,28 @@ import Darwin
 import Glibc
 #endif
 
+struct NativePairedFileSubmission: Sendable {
+    let file: NativePairedTextFile
+    let listener: NativeApprovalAuthorization
+}
+
 /// A planned filename, with no side effects until the bot has claimed the
 /// exact prompt in SQLite. The caller never supplies a local path.
 struct NativePairedFileCommit: Sendable {
     let directory: URL
     let botID: String
     let authorization: NativeApprovalAuthorization
+    let listener: NativeApprovalAuthorization
+    let admission = NativeApprovalAuthorization()
     let file: NativePairedTextFile
     private let name = UUID().uuidString.lowercased() + ".txt"
 
-    init(directory: URL, botID: String, authorization: NativeApprovalAuthorization, file: NativePairedTextFile) {
+    init(directory: URL, botID: String, authorization: NativeApprovalAuthorization, submission: NativePairedFileSubmission) {
         self.directory = directory
         self.botID = botID
         self.authorization = authorization
-        self.file = file
+        self.listener = submission.listener
+        self.file = submission.file
     }
 
     private var path: String { directory.appendingPathComponent(name).path }
@@ -48,7 +56,8 @@ struct NativePairedFileCommit: Sendable {
     /// after a new insert, and fence the final commit against revocation.
     func persistAndCommit(_ commit: () throws -> Void) throws {
         let refused = NativeCompanionChat.Failure.unavailable
-        guard authorization.isAuthorized, directory.lastPathComponent == "attachments",
+        guard authorization.isAuthorized, listener.isAuthorized, admission.isAuthorized,
+              directory.lastPathComponent == "attachments",
               let root = NativeMacChatAttachmentStore.openOwnedDirectory(directory.deletingLastPathComponent())
         else { throw refused }
         defer { _ = close(root) }
@@ -68,13 +77,23 @@ struct NativePairedFileCommit: Sendable {
             try? handle.close()
         }
         try Task.checkCancellation()
-        try handle.write(contentsOf: file.data)
-        try handle.synchronize()
+        do {
+            try handle.write(contentsOf: file.data)
+            try handle.synchronize()
+        } catch {
+            // A failed attachment write is recoverable after SQL rollback.
+            // Reserve the dispatcher's persistence failure for database errors.
+            throw refused
+        }
+        // Flush the new directory entries where the volume supports it.
+        for directoryFD in [parent, root] {
+            guard fsync(directoryFD) == 0 || errno == EINVAL || errno == ENOTSUP else { throw refused }
+        }
         guard let current = NativeMacChatAttachmentStore.openOwnedDirectory(directory) else { throw refused }
         defer { _ = close(current) }
         guard isCurrentFile(parent: current, descriptor: descriptor) else { throw refused }
         var result: Result<Void, Error>?
-        guard authorization.whileAuthorized({
+        guard NativeApprovalAuthorization.whileAuthorized([authorization, listener, admission], {
             result = Result {
                 try Task.checkCancellation()
                 try commit()

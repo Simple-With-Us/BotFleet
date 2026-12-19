@@ -89,9 +89,9 @@ public struct NativeMacChatAttachmentStore: Sendable {
     }
 
     func planPairedFile(
-        _ file: NativePairedTextFile, botID: String, authorization: NativeApprovalAuthorization
+        _ file: NativePairedFileSubmission, botID: String, authorization: NativeApprovalAuthorization
     ) -> NativePairedFileCommit {
-        NativePairedFileCommit(directory: directory, botID: botID, authorization: authorization, file: file)
+        NativePairedFileCommit(directory: directory, botID: botID, authorization: authorization, submission: file)
     }
 
     private static let extensionsByMIME = [
