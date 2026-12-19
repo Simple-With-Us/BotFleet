@@ -247,6 +247,44 @@ final class MacComposerDraftsTests: XCTestCase {
         XCTAssertFalse(drafts.submission(to: original).hasPendingAttachmentImport)
     }
 
+    func testAcknowledgementRetiresOnlyReadsCapturedByThatSubmission() throws {
+        let address = target(.nativeThisMac)
+        let reconnect = target(.nativeThisMac)
+        var drafts = MacComposerDrafts()
+        drafts.update(address, whileCurrent: address) { $0.text = "send" }
+        let original = try XCTUnwrap(drafts.beginImport(to: address, whileCurrent: address))
+        let sent = drafts.submission(to: address)
+        XCTAssertTrue(drafts.beginSend(sent, whileCurrent: address))
+
+        let later = try XCTUnwrap(drafts.beginImport(to: address, whileCurrent: address))
+        let replacement = try XCTUnwrap(drafts.beginImport(to: reconnect, whileCurrent: reconnect))
+        drafts.didSend(sent)
+        drafts.finishSend(sent)
+        XCTAssertFalse(drafts.canAcceptImport(original, whileCurrent: address))
+        XCTAssertTrue(drafts.canAcceptImport(later, whileCurrent: address))
+        XCTAssertTrue(drafts.canAcceptImport(replacement, whileCurrent: reconnect))
+        drafts.finishImport(later)
+        XCTAssertFalse(drafts.submission(to: address).hasPendingAttachmentImport)
+        XCTAssertTrue(drafts.submission(to: reconnect).hasPendingAttachmentImport)
+        let item = file("later")
+        drafts.update(reconnect, whileCurrent: reconnect) { $0.attachments.append(item) }
+        drafts.finishImport(replacement)
+        XCTAssertEqual(drafts[reconnect].attachments, [item])
+        XCTAssertFalse(drafts.submission(to: reconnect).hasPendingAttachmentImport)
+    }
+
+    func testReplacingAnImportInvalidatesTheEarlierSubmissionEvenIfAnotherReadIsPending() throws {
+        let address = target(server)
+        var drafts = MacComposerDrafts()
+        drafts.update(address, whileCurrent: address) { $0.text = "prompt" }
+        let old = try XCTUnwrap(drafts.beginImport(to: address, whileCurrent: address))
+        let submission = drafts.submission(to: address)
+        drafts.finishImport(old)
+        let replacement = try XCTUnwrap(drafts.beginImport(to: address, whileCurrent: address))
+        XCTAssertFalse(drafts.beginSend(submission, whileCurrent: address))
+        XCTAssertTrue(drafts.canAcceptImport(replacement, whileCurrent: address))
+    }
+
     func testTakingBackAQueuedMessageKeepsThePickerAndFencesAnOlderSendAcknowledgement() throws {
         let address = target(server)
         let restoredFile = file("queued attachment")
