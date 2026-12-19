@@ -89,9 +89,30 @@ struct NativeHostControlTests {
         for text in ["unknown\n", "stop /tmp/anything\n", "status\nstop\n", String(repeating: "x", count: 33), "sta"] {
             #expect(try await controlRequest(fixture, text).contains("invalidRequest"))
         }
-        let idle = try (0..<4).map { _ in try controlConnect(fixture) }
-        defer { idle.forEach { Darwin.close($0) } }
+        try await controlStatusEventually(fixture)
+        #expect(await host.state == .running)
+        try await host.shutdown()
+    }
+
+    @Test("The fifth connection is refused until an admitted client leaves")
+    func boundedConnections() async throws {
+        let fixture = try HostFixture(shortPath: true)
+        defer { fixture.remove() }
+        let host = try await fixture.start()
+        let gate = ControlAdmissionGate()
+        let server = try NativeHostControlServer(host: host, peerUID: { _ in gate.checkPeer() }, requestTimeout: 0.4)
+        defer { server.close() }
+        var idle: [Int32] = []
+        defer {
+            gate.release()
+            idle.forEach { Darwin.close($0) }
+        }
+        for _ in 0..<4 { idle.append(try controlConnect(fixture)) }
+        try await controlEventually { gate.admitted == 4 }
         #expect(try await controlRequest(fixture, "status\n").isEmpty)
+        #expect(gate.admitted == 4)
+        #expect(!gate.timedOut)
+        gate.release()
         try await controlStatusEventually(fixture)
         #expect(await host.state == .running)
         try await host.shutdown()
@@ -668,6 +689,39 @@ private func runNativeHost(_ executable: URL, arguments: [String], fixture: Host
     return NativeHostRun(status: process.terminationStatus,
                          output: String(decoding: outputData, as: UTF8.self),
                          error: String(decoding: errorData, as: UTF8.self))
+}
+
+/// Hold only the four fixture peers between admission and the request clock starting.
+/// Blocking occurs in the server's synchronous peer check on its utility queue.
+private final class ControlAdmissionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let resume = DispatchSemaphore(value: 0)
+    private var count = 0
+    private var expired = false
+    private var released = false
+
+    var admitted: Int { lock.withLock { count } }
+    var timedOut: Bool { lock.withLock { expired } }
+
+    func checkPeer() -> uid_t {
+        let shouldWait = lock.withLock {
+            count += 1
+            return !released && count <= 4
+        }
+        if shouldWait, resume.wait(timeout: .now() + 15) == .timedOut {
+            lock.withLock { expired = true }
+        }
+        return 0
+    }
+
+    func release() {
+        let first = lock.withLock {
+            guard !released else { return false }
+            released = true
+            return true
+        }
+        if first { for _ in 0..<4 { resume.signal() } }
+    }
 }
 
 private func controlEventually(_ predicate: () -> Bool) async throws {

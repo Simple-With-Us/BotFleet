@@ -76,10 +76,13 @@ public protocol MacSessionSourceProtocol: AnyObject {
     func stopActiveTurn() async
 }
 
+struct MacRecordingEditChanged: Error {}
+
 @MainActor
 public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var state: CompanionState = CompanionState() {
         didSet {
+            recordingTranscript = nil
             reconcileViewedThreadPick()
             reconcileComposerSelection()
             invalidateSkillReview()
@@ -110,7 +113,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
     @Published var isPresentingChatFiles = false
-    @Published var fleetSearchPresentation: FleetSearchTarget?
+    @Published var fleetSearchPresentation: FleetSearchPresentation?
     @Published private var fleetSearchMatch: FleetSearchMatch?
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
     private var historicalImageCache: [String: Data] = [:]
@@ -851,6 +854,41 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }, forThread: conversation.threadId)
     }
 
+    func isCurrentJobVisit(_ selection: MacJobStopSelection) -> Bool {
+        !Task.isCancelled && hostedJobConversation == selection.conversation
+            && composerNavigationRevision == selection.visit
+    }
+
+    private func canStopHostedJobs(_ selection: MacJobStopSelection) -> Bool {
+        let target = selection.conversation
+        guard isCurrentJobVisit(selection), let source = fleetSearchTarget else { return false }
+        return fleetSearchConversation(target.destination, threadID: target.threadId, target: source) == target
+    }
+
+    /// Reload the job identities before the first write.  Even Stop All sends
+    /// individual IDs so work that arrived after confirmation is never included.
+    func requestJobStops(_ selection: MacJobStopSelection) async throws -> MacJobStopReport {
+        let target = selection.conversation
+        guard canStopHostedJobs(selection), let client = harnessClient,
+              selection.isCurrent(conversation: target, visit: selection.visit, jobs: hostedBackgroundJobs(for: target))
+        else { return .stale }
+        let fresh = try await client.jobs(followsRedirects: false, requiringStopAcknowledgement: true)
+        guard canStopHostedJobs(selection),
+              selection.isCurrent(conversation: target, visit: selection.visit, jobs: fresh),
+              selection.isCurrent(conversation: target, visit: selection.visit, jobs: hostedBackgroundJobs(for: target))
+        else { return .stale }
+
+        let report = await selection.submit(
+            current: { self.canStopHostedJobs(selection) },
+            stillRunning: {
+                selection.stillMatches($0, preflight: fresh, live: self.hostedBackgroundJobs(for: target))
+            },
+            send: { try await client.requestHostedJobStop($0) }
+        )
+        if isCurrentJobVisit(selection) { await loadHostedJobs(for: target) }
+        return report
+    }
+
     func isCurrentJobOutput(_ target: MacJobOutputTarget) -> Bool {
         target.isCurrent(conversation: hostedJobConversation, jobs: hostedBackgroundJobs(for: target.conversation))
     }
@@ -1237,6 +1275,31 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 return true
             }
         }
+    }
+
+    func isCurrentConversationImageOriginal(_ reference: ConversationImage, for target: ComposerTarget) -> Bool {
+        guard !Task.isCancelled, composerTarget == target, status.isConnected,
+              let route = documentFeedbackRoute(for: target),
+              conversationImages(for: target).contains(reference) else { return false }
+        let scope: ConversationAttachment.TranscriptScope
+        switch route.destination {
+        case .activeBot: scope = .primary(activeLeafID: route.activeLeafID)
+        case .retainedBot, .room: scope = .roomOrRetained
+        }
+        return reference.isCurrentOriginal(in: state, threadID: target.threadId, scope: scope)
+    }
+
+    func conversationImageOriginal(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
+        guard isCurrentConversationImageOriginal(reference, for: target),
+              case .attachment(_, let path) = reference.id.origin else { return nil }
+        let bytes: Data?
+        if target.address.host == .nativeThisMac, nativeChat != nil {
+            bytes = try? await nativeAttachmentStore.imageData(at: path)
+        } else if let client = transcriptHarness(for: target) {
+            bytes = try? await client.originalImage(for: reference)
+        } else { return nil }
+        guard isCurrentConversationImageOriginal(reference, for: target) else { return nil }
+        return bytes
     }
 
     func conversationImageData(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
@@ -1893,6 +1956,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return nativeStore != nil && nativeChat != nil ? target : nil
         }
         return transcriptHarness(for: target) != nil ? target : nil
+    }
+
+    var conversationStepsTarget: ComposerTarget? {
+        guard let target = savableConversationTarget, activeBot?.hidden != true else { return nil }
+        return target
     }
 
     var nativeVersionsTarget: ComposerTarget? {
@@ -3284,6 +3352,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         updateMainWindowFocusState()
     }
 
+    var canReturnFromRoutineList: Bool {
+        guard isPresentingRoutines, routineEditor == nil,
+              let sheet = mainWindow?.attachedSheet, NSApp.keyWindow === sheet,
+              sheet.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+        return (sheet.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
+    var canUseMainWindowKeyboardShortcuts: Bool {
+        guard let mainWindow, NSApp.keyWindow === mainWindow,
+              mainWindow.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+        return (mainWindow.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
     /// Keeps the coordinator's on-screen flag in step with the window.
     ///
     /// The Electron app suppresses a desktop banner whenever the app has
@@ -4350,11 +4431,43 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return data
     }
 
+    private var recordingTranscript: MacRecordingTranscript?
+
+    private func recordingRow(_ reference: MacSavedRecording, editing: Bool) -> Message? {
+        let target = reference.target
+        guard composerTarget == target, status.isConnected,
+              !editing || transcriptHarness(for: target) != nil else { return nil }
+        if recordingTranscript?.target != target {
+            recordingTranscript = MacRecordingTranscript(target: target, state: state)
+        }
+        return recordingTranscript?.message(for: reference, editing: editing)
+    }
+
+    func canEditRecording(_ edit: MacRecordingEdit, visit: UUID) -> Bool {
+        guard composerNavigationRevision == visit,
+              let row = recordingRow(edit.reference, editing: true) else { return false }
+        return edit.matches(target: composerTarget, message: row)
+    }
+
+    func saveRecordingEdit(_ edit: MacRecordingEdit, visit: UUID, correction: String, comment: String) async throws {
+        let target = edit.reference.target
+        let changed = MacRecordingEditChanged()
+        guard !Task.isCancelled, canEditRecording(edit, visit: visit),
+              let client = transcriptHarness(for: target) else { throw changed }
+        let token = state.hydrationToken
+        let review = try await client.reviewRecording(edit, correction: correction, comment: comment)
+        // Navigation can end the editor visit while the write is in flight.
+        // Confirm only against the original host, reducer and recording.
+        guard connectionGeneration == target.generation, composerHost == target.address.host,
+              MacRecordingTranscript(target: target, state: state)?.message(for: edit.reference, editing: true) != nil,
+              state.confirmRecordingEdit(edit, review: review, ifUnchangedSince: token) else { throw changed }
+        guard !Task.isCancelled, composerNavigationRevision == visit, composerTarget == target else { throw changed }
+    }
+
     func savedRecordingData(for reference: MacSavedRecording) async -> Data? {
         let target = reference.target
         func current() -> Bool {
-            let row = state.messages[target.threadId]?.first { $0.id == reference.messageID }
-            return !Task.isCancelled && status.isConnected && reference.matches(target: composerTarget, message: row)
+            !Task.isCancelled && reference.matches(target: composerTarget, message: recordingRow(reference, editing: false))
         }
         guard current() else { return nil }
         let data: Data?
@@ -6663,6 +6776,12 @@ extension MacSession {
         var id: UUID { generation }
     }
 
+    struct FleetSearchPresentation: Identifiable {
+        let id = UUID()
+        let target: FleetSearchTarget
+        let isQuickSwitcher: Bool
+    }
+
     struct FleetSearchMatch: Identifiable {
         let id = UUID()
         let target: ComposerTarget
@@ -6680,9 +6799,16 @@ extension MacSession {
         fleetSearchTarget != nil && fleetSearchPresentation == nil && !isPresentingChatFiles
     }
 
-    func presentFleetSearch() {
-        guard canPresentFleetSearch else { return }
-        fleetSearchPresentation = fleetSearchTarget
+    func presentFleetSearch(asQuickSwitcher: Bool = false) {
+        guard canPresentFleetSearch, let target = fleetSearchTarget else { return }
+        fleetSearchPresentation = .init(target: target, isQuickSwitcher: asQuickSwitcher)
+    }
+
+    func selectSidebarBotFromKeyboard(_ id: String, on connection: FleetSearchTarget) {
+        guard canUseMainWindowKeyboardShortcuts, composerVoiceTarget == nil,
+              fleetSearchPresentation == nil,
+              selectedBotId?.utf8.elementsEqual(id.utf8) != true else { return }
+        openFleetSearchChat(.bot(id), target: connection)
     }
 
     func namedFleetChats(matching query: String, target: FleetSearchTarget) -> [MacFleetSearchOrder.Chat] {

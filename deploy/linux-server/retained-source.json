@@ -1716,7 +1716,7 @@
     {"path":"shared/outbound.ts","category":"runtime","reason":"Import from server/permission-allow-key.ts"},
     {"path":"shared/peer-refusals.ts","category":"runtime","reason":"Import from server/job-host.ts"},
     {"path":"shared/placement-worker-http.mjs","category":"runtime","reason":"Import from server/index.ts"},
-    {"path":"shared/placement.ts","category":"runtime","reason":"Import from server/host-id.ts"},
+    {"path":"shared/placement.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"shared/plugin-events.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"shared/plugin-manifest.ts","category":"runtime","reason":"Import from server/plugin-loader.ts"},
     {"path":"shared/plugin-net-allow.ts","category":"runtime","reason":"Import from server/plugin-loader.ts"},

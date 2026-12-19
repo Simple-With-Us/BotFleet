@@ -100,6 +100,57 @@ final class MacSidebarOrganizationTests: XCTestCase {
         XCTAssertTrue(groups.isEmpty)
     }
 
+    func testNumberedShortcutsFollowTheRenderedSectionAndBotOrder() throws {
+        let groups = MacSidebarOrganization.groups(
+            bots: [
+                try makeBot(id: "first", section: "Home", pinned: true),
+                try makeBot(id: "second", section: "Home"),
+                try makeBot(id: "third", section: "Work"),
+                try makeBot(id: "archived", section: "Work", hidden: true),
+            ],
+            rooms: [try makeRoom(id: "room", section: "Work")],
+            order: ["Work", "Home"],
+            manualBotOrder: ["archived", "second", "first", "third"]
+        )
+        let order = MacSidebarBotOrder(groups: groups)
+
+        XCTAssertEqual(order.destination(for: .numbered(1), from: nil)?.id, "third")
+        XCTAssertEqual(order.destination(for: .numbered(2), from: nil)?.id, "second")
+        XCTAssertEqual(order.destination(for: .numbered(3), from: nil)?.id, "first")
+        XCTAssertNil(order.destination(for: .numbered(4), from: nil))
+    }
+
+    func testCyclingWrapsAcrossTheEntireSidebarAndStartsAtTheEndsFromARoom() throws {
+        let bots = try (1...10).map { try makeBot(id: "bot-\($0)") }
+        let groups = MacSidebarOrganization.groups(bots: bots, rooms: [], order: [])
+        let order = MacSidebarBotOrder(groups: groups)
+
+        XCTAssertEqual(order.destination(for: .numbered(9), from: nil)?.id, "bot-9")
+        XCTAssertNil(order.destination(for: .numbered(10), from: nil))
+        XCTAssertNil(order.destination(for: .numbered(0), from: nil))
+        XCTAssertEqual(order.destination(for: .next, from: "bot-9")?.id, "bot-10")
+        XCTAssertEqual(order.destination(for: .next, from: "bot-10")?.id, "bot-1")
+        XCTAssertEqual(order.destination(for: .previous, from: "bot-1")?.id, "bot-10")
+        XCTAssertEqual(order.destination(for: .next, from: nil)?.id, "bot-1")
+        XCTAssertEqual(order.destination(for: .previous, from: nil)?.id, "bot-10")
+        XCTAssertNil(MacSidebarBotOrder(groups: []).destination(for: .next, from: nil))
+    }
+
+    func testAmbiguousBotIDsCannotBeSelectedAndKeepTheirSidebarPositions() throws {
+        let bots = [
+            try makeBot(id: "caf\u{00E9}"),
+            try makeBot(id: "cafe\u{0301}"),
+            try makeBot(id: "unique"),
+        ]
+        let groups = MacSidebarOrganization.groups(bots: bots, rooms: [], order: [])
+        let order = MacSidebarBotOrder(groups: groups)
+
+        XCTAssertNil(order.destination(for: .numbered(1), from: nil))
+        XCTAssertNil(order.destination(for: .numbered(2), from: nil))
+        XCTAssertEqual(order.destination(for: .numbered(3), from: nil)?.id, "unique")
+        XCTAssertNil(order.destination(for: .next, from: "unique"))
+    }
+
     func testSectionDragRequiresTheSameDisplayedNamesInTheSameOrder() {
         let shown = ["Work", "Home", "Inbox"]
         let first = IndexSet(integer: 0)

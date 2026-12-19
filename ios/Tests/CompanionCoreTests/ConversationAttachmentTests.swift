@@ -79,6 +79,28 @@ final class ConversationAttachmentTests: XCTestCase {
         XCTAssertTrue(attachment.isCurrent(in: state, scope: .primary(activeLeafID: nil)))
     }
 
+    func testRecordingActionsRequireTheSelectedBranchAndOneExactRow() {
+        var recorded = Message(id: "recording-a", role: .user, kind: .text, at: 1)
+        recorded.recording = IncomingRecording(path: "/api/attachments/sample.wav", transcript: "Sample")
+        var reply = Message(id: "reply", role: .bot, kind: .text, at: 2)
+        reply.parentId = recorded.id
+        let other = Message(id: "sibling", role: .user, kind: .text, at: 3)
+        var state = CompanionState()
+        state.messages["thread"] = [recorded, reply, other]
+        func selected(_ leaf: String?) -> Message? {
+            ConversationAttachment.TranscriptScope.primary(activeLeafID: leaf)
+                .currentMessage(recorded.id, threadID: "thread", in: state)
+        }
+        XCTAssertEqual(selected(reply.id), recorded)
+        XCTAssertNil(selected(other.id))
+        XCTAssertNil(selected(nil))
+        XCTAssertNil(selected("missing"))
+        state.messages["thread"] = [recorded, reply, recorded]
+        XCTAssertNil(selected(reply.id))
+        XCTAssertNil(ConversationAttachment.TranscriptScope.roomOrRetained
+            .currentMessage(recorded.id, threadID: "thread", in: state))
+    }
+
     func testAnAmbiguousIntermediateParentCannotAuthorizeTheDownload() throws {
         let original = row()
         let attachment = try XCTUnwrap(file(original))
