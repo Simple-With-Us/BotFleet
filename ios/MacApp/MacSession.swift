@@ -1811,7 +1811,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public private(set) var isCreatingThread = false
 
     public var canCreateThreadOnActiveBot: Bool {
-        guard let bot = activeBot, activeRoom == nil, !isCreatingThread else { return false }
+        guard let bot = activeBot, activeRoom == nil, !isCreatingThread,
+              composerTarget.map({ !composerDrafts.submission(to: $0).hasPendingAttachmentImport }) != false else { return false }
         if nativeChat != nil {
             return !isSending && activeNativeTurnThreadId == nil
         }
@@ -4313,7 +4314,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can attach a file to the next message.
     func canAttachFiles(for target: ComposerTarget) -> Bool {
-        canSubmitMessage && canStageAttachments(for: target)
+        !isCreatingThread && canSubmitMessage && canStageAttachments(for: target)
     }
 
     private func canStageAttachments(for target: ComposerTarget) -> Bool {
@@ -4322,8 +4323,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func beginAttachmentImport(to target: ComposerTarget) -> MacComposerAttachmentImport? {
-        guard canStageAttachments(for: target) else { return nil }
+        guard canAttachFiles(for: target) else { return nil }
         return composerDrafts.beginImport(to: target, whileCurrent: composerTarget)
+    }
+
+    func finishAttachmentImport(_ ticket: MacComposerAttachmentImport) {
+        composerDrafts.finishImport(ticket)
     }
 
     /// Reads the files the person chose and holds them for the next message.
@@ -4331,6 +4336,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// A file the chat cannot carry is refused in words,  and the files that
     /// were accepted stay held,  so one bad file does not lose the others.
     func addPendingAttachments(_ urls: [URL], for ticket: MacComposerAttachmentImport) async {
+        defer { finishAttachmentImport(ticket) }
         let target = ticket.target
         func current() -> Bool {
             !Task.isCancelled && canStageAttachments(for: target) && composerDrafts.canAcceptImport(ticket, whileCurrent: composerTarget)

@@ -83,6 +83,66 @@ final class MacComposerDraftsTests: XCTestCase {
         XCTAssertEqual(drafts[otherBot].text, "")
     }
 
+    func testAttachmentImportsFinishIndependentlyAndOnlyOnce() throws {
+        let current = target(.nativeThisMac)
+        var drafts = MacComposerDrafts()
+        let first = try XCTUnwrap(drafts.beginImport(to: current, whileCurrent: current))
+        let second = try XCTUnwrap(drafts.beginImport(to: current, whileCurrent: current))
+
+        XCTAssertTrue(drafts.submission(to: current).hasPendingAttachmentImport)
+        XCTAssertTrue(drafts.canAcceptImport(first, whileCurrent: current))
+        XCTAssertTrue(drafts.canAcceptImport(second, whileCurrent: current))
+
+        // A canceled or empty picker finishes without updating the shelf.
+        drafts.finishImport(first)
+        drafts.finishImport(first)
+        XCTAssertFalse(drafts.canAcceptImport(first, whileCurrent: current))
+        XCTAssertTrue(drafts.canAcceptImport(second, whileCurrent: current))
+        XCTAssertTrue(drafts.submission(to: current).hasPendingAttachmentImport)
+        XCTAssertTrue(drafts[current].attachments.isEmpty)
+
+        drafts.finishImport(second)
+        XCTAssertFalse(drafts.canAcceptImport(second, whileCurrent: current))
+        XCTAssertFalse(drafts.submission(to: current).hasPendingAttachmentImport)
+    }
+
+    func testAttachmentImportPendingStateIsScopedToTheTargetAndConnection() throws {
+        let original = target(.nativeThisMac)
+        let other = target(.nativeThisMac, .bot("bot"), "other", generation: original.generation)
+        let reconnect = target(.nativeThisMac)
+        var drafts = MacComposerDrafts()
+        drafts.update(original, whileCurrent: original) { $0.text = "/new" }
+        let oldTicket = try XCTUnwrap(drafts.beginImport(to: original, whileCurrent: original))
+
+        for current in [other, reconnect] {
+            XCTAssertFalse(drafts.canAcceptImport(oldTicket, whileCurrent: current))
+            XCTAssertFalse(drafts.submission(to: current).hasPendingAttachmentImport)
+        }
+        XCTAssertEqual(drafts[reconnect].text, "/new")
+        let newTicket = try XCTUnwrap(drafts.beginImport(to: reconnect, whileCurrent: reconnect))
+        drafts.finishImport(oldTicket)
+        XCTAssertTrue(drafts.canAcceptImport(newTicket, whileCurrent: reconnect))
+        XCTAssertTrue(drafts.submission(to: reconnect).hasPendingAttachmentImport)
+        drafts.finishImport(newTicket)
+        XCTAssertFalse(drafts.submission(to: reconnect).hasPendingAttachmentImport)
+    }
+
+    func testClearingDraftTextKeepsTheOpenPicker() throws {
+        let current = target(.nativeThisMac)
+        var drafts = MacComposerDrafts()
+        drafts.update(current, whileCurrent: current) { $0.text = "draft" }
+        let ticket = try XCTUnwrap(drafts.beginImport(to: current, whileCurrent: current))
+
+        drafts.update(current, whileCurrent: current) { $0.text = "" }
+        XCTAssertTrue(drafts.submission(to: current).hasPendingAttachmentImport)
+        XCTAssertTrue(drafts.canAcceptImport(ticket, whileCurrent: current))
+        let picked = file("notes.txt")
+        drafts.update(current, whileCurrent: current) { $0.attachments.append(picked) }
+        drafts.finishImport(ticket)
+        XCTAssertFalse(drafts.submission(to: current).hasPendingAttachmentImport)
+        XCTAssertEqual(drafts[current].attachments, [picked])
+    }
+
     func testLateAcknowledgementConsumesOnlyTheOriginalSubmission() {
         let remote = target(server)
         let localTarget = target(local)
@@ -177,6 +237,14 @@ final class MacComposerDraftsTests: XCTestCase {
         drafts.finishSend(first)
         XCTAssertFalse(drafts.canAcceptImport(ticket, whileCurrent: original))
         XCTAssertFalse(drafts.isCurrent(afterReconnect, whileCurrent: reconnect))
+
+        let next = try XCTUnwrap(drafts.beginImport(to: original, whileCurrent: original))
+        drafts.finishImport(ticket)
+        XCTAssertFalse(drafts.canAcceptImport(ticket, whileCurrent: original))
+        XCTAssertTrue(drafts.canAcceptImport(next, whileCurrent: original))
+        XCTAssertTrue(drafts.submission(to: original).hasPendingAttachmentImport)
+        drafts.finishImport(next)
+        XCTAssertFalse(drafts.submission(to: original).hasPendingAttachmentImport)
     }
 
     func testTakingBackAQueuedMessageKeepsThePickerAndFencesAnOlderSendAcknowledgement() throws {
