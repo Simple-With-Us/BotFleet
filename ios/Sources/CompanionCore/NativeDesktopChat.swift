@@ -622,6 +622,18 @@ public struct NativeDesktopChat: Sendable {
         )
     }
 
+    /// Read only a text document from this exact saved prompt. The database
+    /// and file store check ownership and identity again after the read.
+    public func messageDocument(
+        _ document: DocumentFeedbackAttachment, threadId: String, messageId: String, prompt: String
+    ) async throws -> String {
+        guard document.isReferenced(in: prompt),
+              let stored = try await database.messageAttachment(
+                  threadId: threadId, messageId: messageId, filename: document.name, documentPrompt: prompt
+              ), document.acceptsContentType(stored.mime) else { throw ConversationAttachmentError.unavailable }
+        return try DocumentFeedbackAttachment.decodeText(stored.data)
+    }
+
     /// A locally submitted room can store the user row before teardown
     /// interrupts its reply. The generated attachment paths make the prompt
     /// an exact receipt for that draft.
