@@ -8,6 +8,10 @@ import Glibc
 /// A paired send carries only validated UTF-8 bytes from one selected text file.
 public struct NativePairedTextFile: Sendable {
     public static let maxBytes = 131_072
+    // The host chooses the path. Reserve space for its escaped attribute
+    // (up to six bytes per path byte), tag and separators in the stored prompt.
+    static let markerBudget = 8 * 1024
+    static let maxCaptionBytes = CompanionFieldLimits.messageContent - markerBudget
     public let data: Data
 
     public init?(data: Data) {
@@ -18,7 +22,7 @@ public struct NativePairedTextFile: Sendable {
     public init?(selection: PendingChatAttachment) {
         let name = selection.name
         guard selection.kind == .file, !name.contains("/"), !name.contains("\\"),
-              !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+              !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.union(.newlines).contains) else { return nil }
         let isPlainText = ChatAttachments.normalizeMIME(selection.mime) == "text/plain"
             && (name as NSString).pathExtension.lowercased() == "txt"
         guard isPlainText || ChatAttachments.isSourceFile(named: name) else { return nil }
@@ -36,14 +40,36 @@ public struct NativePairedTextFile: Sendable {
               fileURL.host == nil || fileURL.host == "" || fileURL.host == "localhost" else {
             throw CocoaError(.fileReadUnsupportedScheme)
         }
-        return try fileURL.withUnsafeFileSystemRepresentation { path in
+        let original = fileURL.path
+        guard original.hasPrefix("/"), !original.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        #if canImport(Darwin)
+        // The security grant can cover just the leaf. Do not require directory
+        // read grants for its ancestors. The kernel refuses links at every
+        // component, including on the final named check after the read.
+        var selected = fileURL
+        if original.hasPrefix("/var/"), NativeMacChatAttachmentStore.isSystemVarAlias() {
+            selected = URL(fileURLWithPath: "/private" + original)
+        }
+        let parent = AT_FDCWD
+        let statFlags = AT_SYMLINK_NOFOLLOW_ANY
+        let openFlags = O_NOFOLLOW_ANY
+        #else
+        let directory = fileURL.deletingLastPathComponent()
+        guard let parent = NativeMacChatAttachmentStore.openOwnedDirectory(directory) else { throw CocoaError(.fileReadUnknown) }
+        defer { _ = close(parent) }
+        let statFlags = AT_SYMLINK_NOFOLLOW
+        let openFlags = O_NOFOLLOW
+        #endif
+        func read(_ path: UnsafePointer<CChar>) throws -> Data {
             var listed = stat()
-            guard let path, lstat(path, &listed) == 0, isSingleRegularFile(listed) else {
+            guard fstatat(parent, path, &listed, statFlags) == 0, isSingleRegularFile(listed) else {
                 throw CocoaError(.fileReadUnknown)
             }
             guard listed.st_size <= off_t(maxBytes) else { throw CocoaError(.fileReadTooLarge) }
 
-            let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            let descriptor = openat(parent, path, O_RDONLY | openFlags | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else { throw CocoaError(.fileReadUnknown) }
             defer { _ = close(descriptor) }
             var opened = stat()
@@ -64,11 +90,26 @@ public struct NativePairedTextFile: Sendable {
             var named = stat()
             guard data.count == Int(opened.st_size),
                   fstat(descriptor, &current) == 0, isSameFile(current, as: opened),
-                  lstat(path, &named) == 0, isSameFile(named, as: opened) else {
+                  fstatat(parent, path, &named, statFlags) == 0, isSameFile(named, as: opened) else {
                 throw CocoaError(.fileReadUnknown)
             }
+            #if !canImport(Darwin)
+            guard let currentParent = NativeMacChatAttachmentStore.openOwnedDirectory(directory) else { throw CocoaError(.fileReadUnknown) }
+            defer { _ = close(currentParent) }
+            guard fstatat(currentParent, path, &named, statFlags) == 0, isSameFile(named, as: opened) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            #endif
             return data
         }
+        #if canImport(Darwin)
+        return try selected.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw CocoaError(.fileReadUnknown) }
+            return try read(path)
+        }
+        #else
+        return try fileURL.lastPathComponent.withCString { try read($0) }
+        #endif
     }
 
     private static func isSingleRegularFile(_ info: stat) -> Bool {
