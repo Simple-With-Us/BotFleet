@@ -149,7 +149,7 @@ struct DocumentFeedbackTests {
             try await client.sendDocumentFeedback(comment, to: destination, threadID: "task", idempotencyKey: "fixture-request")
             let capture = try #require(DocumentFeedbackRequest.captured().first)
             #expect(capture.method == "POST")
-            #expect(capture.path == endpoint)
+            #expect(capture.url == URL(string: "http://127.0.0.1:8810\(endpoint)"))
             #expect(capture.authorization == "Bearer fixture-only")
             #expect(DocumentFeedbackRequest.captured().count == 1)
             let body = try #require(JSONSerialization.jsonObject(with: capture.body) as? [String: Any])
