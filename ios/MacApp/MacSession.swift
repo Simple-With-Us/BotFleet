@@ -1398,12 +1398,20 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func isDocumentFeedbackCurrent(_ target: DocumentFeedbackTarget) -> Bool {
         let composer = target.composer
-        guard transcriptHarness(for: composer) != nil, let route = documentFeedbackRoute(for: composer),
+        let local = composer.address.host == .nativeThisMac
+        let connected = local ? (isNativeConnection && nativeChat != nil) : (transcriptHarness(for: composer) != nil)
+        guard connected, let route = documentFeedbackRoute(for: composer),
               route.destination == target.destination, let stored = state.messages[composer.threadId] else { return false }
         let matches = stored.filter { $0.id.utf8.elementsEqual(target.messageID.utf8) }
         guard matches.count == 1, let row = matches.first,
               row.role == .user, row.kind == .text, row.queued != true,
               row.text?.utf8.elementsEqual(target.prompt.utf8) == true else { return false }
+        if local {
+            guard let file = ConversationAttachment(
+                threadID: composer.threadId, message: row, path: target.attachment.path
+            ) else { return false }
+            return isCurrentConversationAttachment(file, for: composer)
+        }
         if state.conversationBranchesSupported, let leafID = route.activeLeafID,
            !stored.contains(where: { $0.id.utf8.elementsEqual(leafID.utf8) }) { return false }
         return state.visibleTranscript(forThread: composer.threadId, activeLeafId: route.activeLeafID).contains {
@@ -1412,13 +1420,22 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func canSendDocumentFeedback(_ target: DocumentFeedbackTarget) -> Bool {
-        isDocumentFeedbackCurrent(target) && documentFeedbackRoute(for: target.composer)?.canWrite == true
+        target.composer.address.host != .nativeThisMac && isDocumentFeedbackCurrent(target)
+            && documentFeedbackRoute(for: target.composer)?.canWrite == true
     }
 
     func readDocument(for target: DocumentFeedbackTarget) async throws -> String {
-        guard !Task.isCancelled, isDocumentFeedbackCurrent(target),
-              let client = transcriptHarness(for: target.composer) else { throw CancellationError() }
-        let text = try await client.documentText(for: target.attachment)
+        guard !Task.isCancelled, isDocumentFeedbackCurrent(target) else { throw CancellationError() }
+        let text: String
+        if target.composer.address.host == .nativeThisMac {
+            guard let nativeChat else { throw CancellationError() }
+            text = try await nativeChat.messageDocument(
+                target.attachment, threadId: target.composer.threadId, messageId: target.messageID, prompt: target.prompt
+            )
+        } else {
+            guard let client = transcriptHarness(for: target.composer) else { throw CancellationError() }
+            text = try await client.documentText(for: target.attachment)
+        }
         guard !Task.isCancelled, isDocumentFeedbackCurrent(target) else { throw CancellationError() }
         return text
     }
@@ -2360,6 +2377,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             result = Task.isCancelled || error is CancellationError ? .cancelled : .failed(error.localizedDescription)
         }
         routineList.finish(request, current: routineListTarget, result: result, runs: runs)
+    }
+
+    func cancelSelectedRoutineRun(_ run: RoutineRun, on target: MacRoutineList.Target) async throws {
+        let client = try routineWriter(for: target)
+        guard routineList.canCancel(run, on: target) else {
+            throw APIError.transport("The run changed.\u{00A0} Refresh the history and check its status.")
+        }
+        do {
+            _ = try await client.cancelSelectedRoutineRun(run)
+        } catch {
+            // A lost response can follow a successful stop.  Refresh without repeating it.
+            if routineListTarget == target { await loadRoutines(for: target) }
+            throw error
+        }
+        try confirmRoutineConnection(target)
+        await loadRoutines(for: target)
+        try confirmRoutineConnection(target)
     }
 
     func acknowledgeRoutineRun(_ run: RoutineRun, on target: MacRoutineList.Target) async throws {

@@ -416,6 +416,28 @@ describe("file comments and source files over HTTP", () => {
     await request("DELETE", `/api/bots/${bot.id}`);
   }, 60_000);
 
+  it("accepts the Apple source upload without a filename and returns the original bytes as text", async () => {
+    const bytes = Buffer.from('<?xml version="1.0"?>\r\n<note>café ☕</note>\r\n', "utf8");
+    const uploaded = await fetch(`${base()}/api/attachments`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: bytes,
+      redirect: "error",
+    });
+    expect(uploaded.status).toBe(201);
+    const saved = SavedAttachmentSchema.parse(await uploaded.json());
+    expect(saved).toMatchObject({ mime: "text/plain", bytes: bytes.length });
+    const components = saved.path.split(/[\\/]/);
+    expect(components.at(-2)).toBe("attachments");
+    const name = components.at(-1)!;
+    expect(name.endsWith(".txt")).toBe(true);
+    expect(z.uuid().safeParse(name.slice(0, -4)).success).toBe(true);
+    const served = await fetch(`${base()}/api/attachments/${name}`);
+    expect(served.status).toBe(200);
+    expect(served.headers.get("content-type")).toBe(CODE_FILE_CONTENT_TYPE);
+    expect(Buffer.from(await served.arrayBuffer())).toEqual(bytes);
+  });
+
   it("attaches a source file as plain text and leaves every other upload as it was", async () => {
     // A source file is plain text whatever the browser called it, so nothing
     // that reaches it can run it.

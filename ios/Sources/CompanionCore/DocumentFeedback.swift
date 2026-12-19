@@ -31,6 +31,11 @@ public struct DocumentFeedbackAttachment: Hashable, Identifiable, Sendable {
         self.name = String(name)
     }
 
+    static func acceptsSourceUpload(path: String) -> Bool {
+        guard let document = Self(path: path) else { return false }
+        return document.name.hasSuffix(".txt")
+    }
+
     public static func referenced(in prompt: String) -> [Self] {
         var seen = Set<Data>()
         return ChatAttachments.split(prompt).files.compactMap { path in

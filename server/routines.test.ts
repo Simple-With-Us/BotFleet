@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +19,9 @@ const routinesOnDiskSchema = z.object({
 function routinesOnDisk(file: string): z.infer<typeof routinesOnDiskSchema> {
   return routinesOnDiskSchema.parse(JSON.parse(readFileSync(file, "utf8")));
 }
+const routineRunsOnDiskSchema = z.object({
+  runs: z.array(z.looseObject({ id: z.string().min(1) })),
+});
 
 type TurnCompletedEvent = Extract<RuntimeEvent, { type: "turn.completed" }>;
 
@@ -313,6 +316,259 @@ describe("nextOccurrence", () => {
 });
 
 describe("RoutineManager", () => {
+  it("returns defensive copies only for unique active runs", async () => {
+    const h = harness();
+    h.setAdmitting(false);
+    const queued = h.manager.enqueueWebhook({
+      webhookId: "selected-run",
+      webhookName: "Selected run",
+      prompt: "Check the fixture",
+      botId: "maus-1",
+      runOn: "bot",
+      deliveryId: "selected-queued",
+      receivedAt: 1,
+    });
+
+    const queuedCopy = h.manager.selectedRun(queued.id);
+    expect(queuedCopy).toMatchObject({ id: queued.id, status: "queued" });
+    queuedCopy!.status = "failed";
+    queuedCopy!.prompt = "caller mutation";
+    expect(h.manager.selectedRun(queued.id)).toMatchObject({ status: "queued", prompt: "Check the fixture" });
+    expect(h.manager.selectedRun("unknown-run")).toBeNull();
+
+    h.setAdmitting(true);
+    await h.manager.tick();
+    const running = h.manager.selectedRun(queued.id)!;
+    const eventTime = new Date(running.startedAt!).toISOString();
+    expect(running.status).toBe("running");
+    running.status = "cancelled";
+    expect(h.manager.selectedRun(queued.id)?.status).toBe("running");
+
+    h.manager.handleRuntimeEvent({
+      eventId: "selected-request",
+      provider: "claude",
+      threadId: running.threadId!,
+      createdAt: eventTime,
+      type: "request.opened",
+      requestType: "question",
+      tool: "ask",
+      summary: "Need one answer",
+    });
+    expect(h.manager.selectedRun(queued.id)?.status).toBe("waiting");
+    h.manager.handleRuntimeEvent(turnCompletedFixture(running.threadId!, { createdAt: eventTime }));
+    expect(h.manager.selectedRun(queued.id)).toBeNull();
+  });
+
+  it("commits an active cancellation only for its current thread and bot", async () => {
+    const h = harness();
+    h.setAdmitting(false);
+    const queued = h.manager.enqueueWebhook({
+      webhookId: "active-scope",
+      webhookName: "Active selection",
+      prompt: "Check active receipt",
+      botId: "maus-1",
+      runOn: "bot",
+      deliveryId: "active-selection",
+      receivedAt: 1,
+    });
+    h.setAdmitting(true);
+    await h.manager.tick();
+    const run = h.manager.selectedRun(queued.id)!;
+    expect(run.status).toBe("running");
+    expect(h.manager.cancelSelectedActiveRun(run.id, run.botId, "another-thread")).toBeNull();
+    expect(h.manager.cancelSelectedActiveRun(run.id, "another-bot", run.threadId!)).toBeNull();
+    expect(h.manager.selectedRun(queued.id)).toEqual(run);
+    const receipt = h.manager.cancelSelectedActiveRun(run.id, run.botId, run.threadId!);
+    expect(receipt).toMatchObject({ id: run.id, status: "cancelled" });
+    expect(new RoutineManager(h.options).runStatus(run.id)).toBe("cancelled");
+  });
+
+  it("logs a rejected background tick after selected cancellation without exposing its message", async () => {
+    const h = harness();
+    const routine = h.manager.create({
+      name: "Rejected background tick",
+      prompt: "Check the fixture",
+      botId: "maus-1",
+      schedule: { type: "daily", time: "09:00", weekdays: [1] },
+    });
+    h.setNow(routine.nextRunAt!);
+    await h.manager.tick();
+    const run = h.manager.listRuns()[0]!;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const sensitive = "fixture".repeat(4);
+    vi.spyOn(h.manager, "tick").mockRejectedValue(new Error(`Authorization: Bearer ${sensitive}`));
+
+    const receipt = h.manager.cancelSelectedActiveRun(run.id, run.botId, run.threadId!);
+    expect(receipt).toMatchObject({ id: run.id, status: "cancelled" });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(warning).toHaveBeenCalledOnce();
+    expect(warning.mock.calls[0]?.[0]).toContain("routines: background tick failed:");
+    expect(warning.mock.calls[0]?.[0]).not.toContain(sensitive);
+  });
+
+  it("rejects selection of coalesced parents and children", async () => {
+    const h = harness();
+    h.setAdmitting(false);
+    for (const deliveryId of ["combined-a", "combined-b"]) {
+      h.manager.enqueueWebhook({
+        webhookId: "selected-combined",
+        webhookName: "Combined selection",
+        prompt: `Delivery ${deliveryId}`,
+        botId: "maus-1",
+        runOn: "bot",
+        deliveryId,
+        receivedAt: 1,
+      });
+    }
+    h.setAdmitting(true);
+    await h.manager.tick();
+
+    const runs = h.manager.listRuns();
+    const parent = runs.find((run) => !run.coalescedInto)!;
+    const child = runs.find((run) => run.coalescedInto === parent.id)!;
+    expect(parent.status).toBe("running");
+    expect(child.status).toBe("running");
+    expect(h.manager.selectedRun(parent.id)).toBeNull();
+    expect(h.manager.selectedRun(child.id)).toBeNull();
+    expect(h.manager.cancelSelectedActiveRun(parent.id, parent.botId, parent.threadId!)).toBeNull();
+    expect(h.manager.cancelSelectedActiveRun(child.id, child.botId, child.threadId!)).toBeNull();
+  });
+
+  it("rejects duplicate active rows and passive selections", () => {
+    const h = harness();
+    h.setAdmitting(false);
+    const queued = h.manager.enqueueWebhook({
+      webhookId: "selected-duplicate",
+      webhookName: "Duplicate selection",
+      prompt: "Check the fixture",
+      botId: "maus-1",
+      runOn: "bot",
+      deliveryId: "duplicate-active",
+      receivedAt: 1,
+    });
+    h.manager.flushNow();
+
+    const passiveManager = new RoutineManager({ ...h.options, passive: true });
+    expect(passiveManager.selectedRun(queued.id)).toBeNull();
+    expect(passiveManager.cancelSelectedQueuedRun(queued.id)).toBeNull();
+
+    const persisted = routineRunsOnDiskSchema.parse(JSON.parse(readFileSync(h.options.file!, "utf8")));
+    persisted.runs.push({ ...persisted.runs[0]! });
+    writeFileSync(h.options.file!, JSON.stringify(persisted));
+    const duplicateManager = new RoutineManager(h.options);
+    expect(duplicateManager.selectedRun(queued.id)).toBeNull();
+  });
+
+  it("cancels only the selected queued run without interrupting or changing neighbors", () => {
+    const h = harness();
+    const interruptTurn = vi.fn(async () => {});
+    h.options.interruptTurn = interruptTurn;
+    h.setAdmitting(false);
+    const selected = h.manager.enqueueWebhook({
+      webhookId: "selected-cancel-a",
+      webhookName: "Selected cancellation",
+      prompt: "Cancel this queued run",
+      botId: "maus-1",
+      runOn: "bot",
+      deliveryId: "queued-a",
+      receivedAt: 1,
+    });
+    const neighbor = h.manager.enqueueWebhook({
+      webhookId: "selected-cancel-b",
+      webhookName: "Neighbor run",
+      prompt: "Leave this queued run alone",
+      botId: "maus-1",
+      runOn: "bot",
+      deliveryId: "queued-b",
+      receivedAt: 2,
+    });
+    const neighborBefore = h.manager.listRuns().find((run) => run.id === neighbor.id)!;
+    h.manager.flushNow();
+    expect(new RoutineManager(h.options).runStatus(selected.id)).toBe("queued");
+
+    const receipt = h.manager.cancelSelectedQueuedRun(selected.id);
+    expect(receipt).toMatchObject({ id: selected.id, status: "cancelled", outcomeCode: "cancelled" });
+    const restarted = new RoutineManager(h.options);
+    expect(restarted.listRuns().find((run) => run.id === selected.id)).toEqual(receipt);
+    expect(restarted.listRuns().find((run) => run.id === neighbor.id)).toEqual(neighborBefore);
+    expect(interruptTurn).not.toHaveBeenCalled();
+    expect(h.started).toEqual([]);
+    expect(h.manager.listRuns().find((run) => run.id === selected.id)?.status).toBe("cancelled");
+    expect(h.manager.listRuns().find((run) => run.id === neighbor.id)).toEqual(neighborBefore);
+    receipt!.status = "failed";
+    receipt!.error = "caller mutation";
+    expect(h.manager.listRuns().find((run) => run.id === selected.id)).toMatchObject({
+      status: "cancelled",
+      outcomeCode: "cancelled",
+    });
+    expect(h.manager.selectedRun(selected.id)).toBeNull();
+    expect(h.manager.cancelSelectedQueuedRun("unknown-run")).toBeNull();
+  });
+
+  it("keeps the queued run and emits no cancellation when the atomic write fails", async () => {
+    const h = harness();
+    h.options.hostHot = () => "Host is busy";
+    const selected = h.manager.enqueueWebhook({
+      webhookId: "selected-cancel-write-failure",
+      webhookName: "Queued cancellation fixture",
+      prompt: "Keep the run queued after a failed write",
+      botId: "maus-1",
+      runOn: "bot",
+      deliveryId: "queued-write-failure",
+      receivedAt: 1,
+    });
+    await h.manager.tick();
+    h.manager.flushNow();
+    const before = h.manager.selectedRun(selected.id);
+    expect(before).toMatchObject({ status: "queued", holdReason: "Host is busy", hotDeferredAt: expect.any(Number) });
+    const emittedBefore = [...h.emitted];
+    const file = h.options.file!;
+    const backup = `${file}.before-cancel`;
+    renameSync(file, backup);
+    mkdirSync(file);
+    try {
+      expect(() => h.manager.cancelSelectedQueuedRun(selected.id)).toThrow();
+      expect(h.manager.selectedRun(selected.id)).toEqual(before);
+      expect(h.emitted).toEqual(emittedBefore);
+    } finally {
+      rmSync(file, { recursive: true });
+      renameSync(backup, file);
+    }
+
+    expect(new RoutineManager(h.options).selectedRun(selected.id)).toEqual(before);
+    await h.manager.tick();
+    expect(h.emitted).toEqual(emittedBefore);
+    expect(h.manager.cancelSelectedQueuedRun(selected.id)).toMatchObject({ status: "cancelled" });
+    expect(new RoutineManager(h.options).runStatus(selected.id)).toBe("cancelled");
+  });
+
+  it("refuses selected queued cancellation after the run has started", async () => {
+    const h = harness();
+    const interruptTurn = vi.fn(async () => {});
+    h.options.interruptTurn = interruptTurn;
+    h.setAdmitting(false);
+    const queued = h.manager.enqueueWebhook({
+      webhookId: "selected-cancel-transition",
+      webhookName: "Transition selection",
+      prompt: "Start before cancellation",
+      botId: "maus-1",
+      runOn: "bot",
+      deliveryId: "transition-run",
+      receivedAt: 1,
+    });
+    expect(h.manager.selectedRun(queued.id)?.status).toBe("queued");
+
+    h.setAdmitting(true);
+    await h.manager.tick();
+
+    expect(h.manager.selectedRun(queued.id)?.status).toBe("running");
+    expect(h.manager.cancelSelectedQueuedRun(queued.id)).toBeNull();
+    expect(h.manager.listRuns().find((run) => run.id === queued.id)?.status).toBe("running");
+    expect(interruptTurn).not.toHaveBeenCalled();
+  });
+
   it("defers a queued webhook while the host is hot and still starts a resource wake", async () => {
     const h = harness();
     let hot = true;

@@ -164,6 +164,27 @@ public enum ChatAttachments {
         return nil
     }
 
+    // Keep in sync with CODE_FILE_EXTENSIONS in shared/code-file.ts.
+    private static let sourceExtensions: Set<String> = [
+        "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "sql", "sh",
+        "rb", "go", "rs", "java", "c", "h", "cpp", "hpp", "cs",
+        "php", "swift", "kt", "yml", "yaml", "toml", "ini", "xml",
+    ]
+
+    public static func isSourceFile(named name: String) -> Bool {
+        guard !name.contains("/"), !name.contains("\\"),
+              !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
+        let suffix = name[name.index(after: dot)...]
+        return suffix.utf8.allSatisfy { $0 < 128 } && sourceExtensions.contains(suffix.lowercased())
+    }
+
+    /// Source files are inert documents even when they start with an XML declaration.
+    public static func selectedFileMIME(name: String, data: Data) -> String {
+        if isSourceFile(named: name) { return "text/plain" }
+        return sniffImageMIME(data) ?? mime(forExtension: (name as NSString).pathExtension)
+    }
+
     public static func mime(forExtension ext: String) -> String {
         switch ext.lowercased() {
         case "png": return "image/png"

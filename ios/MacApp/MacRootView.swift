@@ -2347,6 +2347,8 @@ struct MacDetailChatView: View {
                 threadID: threadId,
                 threadTitle: task?.title ?? (bot == nil ? nil : conversationTitle),
                 bot: bot,
+                room: matchesDisplayedChat && session.status.isConnected ? room : nil,
+                roomBots: session.state.bots,
                 driverKinds: session.status.isConnected ? session.instanceDriverKinds : [:],
                 usesNativeMacEngine: matchesDisplayedChat && address?.host == .nativeThisMac,
                 sending: sending
