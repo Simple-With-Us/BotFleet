@@ -76,10 +76,13 @@ public protocol MacSessionSourceProtocol: AnyObject {
     func stopActiveTurn() async
 }
 
+struct MacRecordingEditChanged: Error {}
+
 @MainActor
 public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var state: CompanionState = CompanionState() {
         didSet {
+            recordingTranscript = nil
             reconcileViewedThreadPick()
             reconcileComposerSelection()
             invalidateSkillReview()
@@ -4368,11 +4371,43 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return data
     }
 
+    private var recordingTranscript: MacRecordingTranscript?
+
+    private func recordingRow(_ reference: MacSavedRecording, editing: Bool) -> Message? {
+        let target = reference.target
+        guard composerTarget == target, status.isConnected,
+              !editing || transcriptHarness(for: target) != nil else { return nil }
+        if recordingTranscript?.target != target {
+            recordingTranscript = MacRecordingTranscript(target: target, state: state)
+        }
+        return recordingTranscript?.message(for: reference, editing: editing)
+    }
+
+    func canEditRecording(_ edit: MacRecordingEdit, visit: UUID) -> Bool {
+        guard composerNavigationRevision == visit,
+              let row = recordingRow(edit.reference, editing: true) else { return false }
+        return edit.matches(target: composerTarget, message: row)
+    }
+
+    func saveRecordingEdit(_ edit: MacRecordingEdit, visit: UUID, correction: String, comment: String) async throws {
+        let target = edit.reference.target
+        let changed = MacRecordingEditChanged()
+        guard !Task.isCancelled, canEditRecording(edit, visit: visit),
+              let client = transcriptHarness(for: target) else { throw changed }
+        let token = state.hydrationToken
+        let review = try await client.reviewRecording(edit, correction: correction, comment: comment)
+        // Navigation can end the editor visit while the write is in flight.
+        // Confirm only against the original host, reducer and recording.
+        guard connectionGeneration == target.generation, composerHost == target.address.host,
+              MacRecordingTranscript(target: target, state: state)?.message(for: edit.reference, editing: true) != nil,
+              state.confirmRecordingEdit(edit, review: review, ifUnchangedSince: token) else { throw changed }
+        guard !Task.isCancelled, composerNavigationRevision == visit, composerTarget == target else { throw changed }
+    }
+
     func savedRecordingData(for reference: MacSavedRecording) async -> Data? {
         let target = reference.target
         func current() -> Bool {
-            let row = state.messages[target.threadId]?.first { $0.id == reference.messageID }
-            return !Task.isCancelled && status.isConnected && reference.matches(target: composerTarget, message: row)
+            !Task.isCancelled && reference.matches(target: composerTarget, message: recordingRow(reference, editing: false))
         }
         guard current() else { return nil }
         let data: Data?
