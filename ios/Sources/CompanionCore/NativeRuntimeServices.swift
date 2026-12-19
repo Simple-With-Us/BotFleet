@@ -244,6 +244,7 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
     private let engineSwitch: BotNativeEngineSwitchActor
     private let executionContext: (any NativeExecutionContextSource)?
     private var isShutdown = false
+    private let runtimeAdmission = NativeMacQueueAuthorization()
 
     init(database: DatabaseService, engineCoordinator: EngineCoordinatorActor, engineSwitch: BotNativeEngineSwitchActor,
          executionContext: (any NativeExecutionContextSource)?) {
@@ -313,20 +314,30 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
         return outcome
     }
 
+    /// Only a refusal before commit can safely retry.
+    private func accept(_ wait: NativeEventWait, authorization: NativeMacQueueAuthorization) async throws -> Bool {
+        guard !isShutdown, !Task.isCancelled, wait.deadlineAt > Date().timeIntervalSince1970 else { return false }
+        do {
+            guard try await database.claimNativeEventWaitDispatch(wait, authorization: authorization) else {
+                throw NativeRuntimeServicesError.waitAlreadyDispatched(wait.id)
+            }
+        } catch is CancellationError {
+            // The database rolled back before accepting the follow-up.
+            return false
+        }
+        guard !isShutdown, !Task.isCancelled else { throw NativeRuntimeServicesError.stopped }
+        return true
+    }
+
     private func dispatchReservedWait(_ wait: NativeEventWait, input: TurnInput) async -> NativeEventWaitQueueResult {
         guard !isShutdown, !Task.isCancelled, wait.deadlineAt > Date().timeIntervalSince1970 else {
             return .preClaimInterrupted
         }
         do {
-            guard try await database.claimNativeEventWaitDispatch(wait) else {
-                return .held(reason: "Wait dispatch was already claimed")
-            }
-            guard !isShutdown, !Task.isCancelled else {
-                return .held(reason: "Native wait dispatcher stopped after acceptance")
-            }
-            let stream = try await engineCoordinator.sendTurn(
-                input: input
-            )
+            let authorization = NativeMacQueueAuthorization(runtime: runtimeAdmission)
+            guard let stream = try await engineCoordinator.sendScheduledTurn(
+                input: input, authorization: authorization, claim: { try await self.accept(wait, authorization: authorization) }
+            ) else { return .preClaimInterrupted }
             var completed = false
             var failure: String?
             for await event in stream {
@@ -342,6 +353,10 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
             if let failure { return .held(reason: Self.bounded(failure)) }
             guard completed else { return .held(reason: "Native turn ended without completion") }
             return .completed
+        } catch NativeRuntimeServicesError.waitAlreadyDispatched {
+            return .held(reason: "Wait dispatch was already claimed")
+        } catch NativeRuntimeServicesError.stopped {
+            return .held(reason: "Native wait dispatcher stopped after acceptance")
         } catch {
             return .held(reason: Self.bounded(error.localizedDescription))
         }
@@ -352,6 +367,7 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
     }
 
     func shutdown() {
+        runtimeAdmission.invalidate()
         isShutdown = true
     }
 }

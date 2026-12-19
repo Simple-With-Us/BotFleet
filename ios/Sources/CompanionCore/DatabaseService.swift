@@ -3832,6 +3832,12 @@ public actor DatabaseService {
     }
 
     public func claimNativeEventWaitDispatch(_ wait: NativeEventWait) throws -> Bool {
+        try claimNativeEventWaitDispatch(wait, authorization: nil)
+    }
+
+    func claimNativeEventWaitDispatch(
+        _ wait: NativeEventWait, authorization: NativeMacQueueAuthorization?
+    ) throws -> Bool {
         guard wait.status == .dispatching else { return false }
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
@@ -3881,7 +3887,15 @@ public actor DatabaseService {
                 try execute(sql: "ROLLBACK;")
                 return false
             }
-            try execute(sql: "COMMIT;")
+            if let authorization {
+                try authorization.whileOpen {
+                    try Task.checkCancellation()
+                    guard current.deadlineAt > Date().timeIntervalSince1970 else { throw CancellationError() }
+                    try execute(sql: "COMMIT;")
+                }
+            } else {
+                try execute(sql: "COMMIT;")
+            }
             return true
         } catch {
             try? execute(sql: "ROLLBACK;")
