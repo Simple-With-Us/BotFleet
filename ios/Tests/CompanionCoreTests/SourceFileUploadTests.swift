@@ -69,10 +69,10 @@ private final class SourceUploadProtocol: URLProtocol, @unchecked Sendable {
         )!
         if let redirect {
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: redirect), redirectResponse: response)
-        } else {
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: reply.data)
+            return
         }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: reply.data)
         client?.urlProtocolDidFinishLoading(self)
     }
 
