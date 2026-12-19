@@ -154,7 +154,17 @@ struct MacMessageEditSheet: View {
 
     @State private var text: String
 
-    init(originalText: String, onSave: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+    let scoped: Bool
+    let saving: Bool
+    let notice: String?
+
+    init(
+        originalText: String, scoped: Bool = false, saving: Bool = false, notice: String? = nil,
+        onSave: @escaping (String) -> Void, onCancel: @escaping () -> Void
+    ) {
+        self.scoped = scoped
+        self.saving = saving
+        self.notice = notice
         self.onSave = onSave
         self.onCancel = onCancel
         _text = State(initialValue: originalText)
@@ -167,21 +177,63 @@ struct MacMessageEditSheet: View {
             TextEditor(text: $text)
                 .font(.body)
                 .frame(minWidth: 460, minHeight: 160)
-            Text("This creates a new version and continues from there.")
+                .disabled(saving)
+            Text(notice ?? "This creates a new version and continues from there.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 Spacer()
                 Button("Cancel", role: .cancel, action: onCancel)
-                Button("Save") {
+                    .disabled(saving)
+                Button(scoped ? "Save and Run" : "Save") {
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
                     onSave(trimmed)
                 }
+                .disabled(saving || notice != nil || (scoped && ScopedConversationActions.editedText(text) == nil))
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
+    }
+}
+
+/// Keep unconfirmed edits visible so the user can copy them without replaying a request.
+struct MacLastPromptEditor: View {
+    @EnvironmentObject private var session: MacSession
+    @Environment(\.dismiss) private var dismiss
+    let prompt: MacLastPrompt
+    @State private var saving = false
+    @State private var failure: String?
+
+    private var notice: String? {
+        if let failure { return failure }
+        if saving { return "Saving…" }
+        if session.lastPrompt(for: prompt.target) != prompt {
+            return "This conversation changed.\u{00A0} Copy your edit before closing."
+        }
+        return nil
+    }
+
+    var body: some View {
+        MacMessageEditSheet(
+            originalText: prompt.text, scoped: true, saving: saving, notice: notice,
+            onSave: { text in
+                guard !saving, notice == nil else { return }
+                saving = true
+                Task {
+                    do {
+                        try await session.saveLastPrompt(prompt, text: text)
+                        dismiss()
+                    } catch {
+                        failure = "The change wasn’t confirmed.\u{00A0} Check the conversation before trying again."
+                        saving = false
+                    }
+                }
+            },
+            onCancel: { dismiss() }
+        )
+        .interactiveDismissDisabled(saving)
     }
 }
 

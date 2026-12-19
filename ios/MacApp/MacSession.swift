@@ -1469,6 +1469,48 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return client
     }
 
+    /// Empty-composer Up Arrow is local draft reuse or a scoped hosted edit.
+    func lastPrompt(for target: ComposerTarget) -> MacLastPrompt? {
+        guard composerTarget == target, canSubmitMessage, !hasActiveTurnOnScreen, !isCreatingThread,
+              activeRoom == nil, viewedThread == nil, case let .bot(botID) = target.destination,
+              activeBot?.id.utf8.elementsEqual(botID.utf8) == true else { return nil }
+        if target.address.host == .nativeThisMac {
+            guard nativeReactionChat != nil, !nativeQueueUnavailable(for: target),
+                  !shouldQueueNativeComposer(for: target) else { return nil }
+        } else {
+            guard transcriptHarness(for: target) != nil else { return nil }
+        }
+        return MacLastPrompt(
+            target: target, visit: composerNavigationRevision, draft: composerDraft(for: target), state: state
+        )
+    }
+
+    func recallLastPrompt(_ prompt: MacLastPrompt) async {
+        let target = prompt.target
+        guard prompt.edit == nil, lastPrompt(for: target) == prompt, let chat = nativeReactionChat else { return }
+        do {
+            let page = try await chat.transcript(threadId: target.threadId, around: prompt.messageID, limit: 1)
+            guard !Task.isCancelled, lastPrompt(for: target) == prompt,
+                  page.messages.contains(where: prompt.matchesSource) else { return }
+            setComposerText(prompt.text, for: target)
+        } catch {
+            guard !Task.isCancelled, lastPrompt(for: target) == prompt else { return }
+            conversationActionErrorMessage = "The original message couldn’t be loaded."
+        }
+    }
+
+    func saveLastPrompt(_ prompt: MacLastPrompt, text: String) async throws {
+        let target = prompt.target
+        guard !Task.isCancelled, let action = prompt.edit, let leaf = prompt.leafID,
+              case let .bot(botID) = target.destination, lastPrompt(for: target) == prompt,
+              let client = transcriptHarness(for: target) else { throw APIError.status(code: 409, message: nil) }
+        isSending = true
+        defer { if connectionGeneration == target.generation { isSending = false } }
+        _ = try await client.runScopedConversationAction(
+            action, botID: botID, threadID: target.threadId, expectedLeafID: leaf, requestID: prompt.id, text: text
+        )
+    }
+
     private static func isTranscriptRouteID(_ id: String) -> Bool {
         !id.isEmpty && id.utf8.allSatisfy { byte in
             (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45 || byte == 95
