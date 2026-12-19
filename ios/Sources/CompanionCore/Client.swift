@@ -836,21 +836,23 @@ public struct CompanionClient: Sendable {
     }
 
     /// Ask the existing roster route for no transcript rows and decode only
-    /// the advertised write features. Older fleet envelopes omit both flags.
+    /// the advertised write features. Older fleet envelopes can omit these flags.
     public func chatCapabilities() async throws -> (
-        supportsDirectConversationSend: Bool, nativeChatTextOnly: Bool, supportsNativeBotProfile: Bool
+        supportsDirectConversationSend: Bool, nativeChatTextOnly: Bool,
+        supportsNativeBotProfile: Bool, supportsNativeTextFileSend: Bool
     ) {
         struct Response: Decodable {
             let supportsDirectConversationSend: Bool?
             let nativeChatTextOnly: Bool?
             let supportsNativeBotProfile: Bool?
+            let supportsNativeTextFileSend: Bool?
         }
         let response = try await send(
             try makeRequest("GET", "/api/bots", query: [URLQueryItem(name: "messages", value: "0")]),
             as: Response.self
         )
         return (response.supportsDirectConversationSend ?? false, response.nativeChatTextOnly ?? false,
-                response.supportsNativeBotProfile ?? false)
+                response.supportsNativeBotProfile ?? false, response.supportsNativeTextFileSend ?? false)
     }
 
     /// Scrollback: the page before a message already held.
@@ -2018,6 +2020,50 @@ public struct CompanionClient: Sendable {
             as: SendMessageResult.self,
             retryOnTransportFailure: retryOnTransportFailure
         )
+    }
+
+    /// Send a paired text file and its prompt in one request to the active bot conversation.
+    public func sendNativeTextFile(
+        _ file: NativePairedTextFile, text: String, toBot botId: String, threadId: String, idempotencyKey: String
+    ) async throws -> SendMessageResult {
+        guard BotOrganize.isMessageId(botId), botId.utf8.count <= CompanionFieldLimits.waitIdentifier,
+              BotOrganize.isMessageId(threadId), threadId.utf8.count <= CompanionFieldLimits.waitIdentifier,
+              idempotencyKey.utf8.count <= 200, ConversationImage.isRouteID(idempotencyKey) else {
+            throw APIError.badURL
+        }
+        guard text.utf8.count <= CompanionFieldLimits.messageContent else {
+            throw NativePairedTextFileInputError.promptTooLong
+        }
+        guard !text.utf8.contains(0), !text.contains("<attached-"),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NativePairedTextFileInputError.invalidPrompt
+        }
+
+        var request = try makeRequest("POST", "/api/bots/\(botId)/send-text-file", body: [
+            "text": text, "threadId": threadId, "idempotencyKey": idempotencyKey,
+            "textFileBase64": file.data.base64EncodedString(),
+        ])
+        // Leave room for the HTTP headers within the host's request limit.
+        guard let byteCount = request.httpBody?.count, byteCount <= 245_760 else {
+            throw NativePairedTextFileInputError.requestTooLarge
+        }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        let unconfirmed = APIError.transport("The computer couldn’t confirm delivery of this text file.")
+        guard let http = response as? HTTPURLResponse, let received = http.url?.absoluteString,
+              let requested = request.url?.absoluteString, received.utf8.elementsEqual(requested.utf8) else {
+            throw unconfirmed
+        }
+        try Self.check(http, data)
+        guard http.statusCode == 200,
+              let receipt = try? JSONDecoder().decode(SendMessageResult.self, from: data),
+              receipt.ok == true, receipt.queued != true, receipt.steered != true,
+              receipt.ignored == nil, receipt.queueId == nil,
+              receipt.threadId?.utf8.elementsEqual(threadId.utf8) == true,
+              receipt.messageId?.utf8.elementsEqual(idempotencyKey.utf8) == true,
+              receipt.textFileBytes == file.data.count else { throw unconfirmed }
+        return receipt
     }
 
     /// One attempt against the selected host. A manual retry uses the same

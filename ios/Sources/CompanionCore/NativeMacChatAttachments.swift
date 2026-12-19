@@ -88,6 +88,12 @@ public struct NativeMacChatAttachmentStore: Sendable {
         self.legacyRecordingsDirectory = legacyRecordingsDirectory
     }
 
+    func planPairedFile(
+        _ file: NativePairedTextFile, botID: String, authorization: NativeApprovalAuthorization
+    ) -> NativePairedFileCommit {
+        NativePairedFileCommit(directory: directory, botID: botID, authorization: authorization, file: file)
+    }
+
     private static let extensionsByMIME = [
         "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
         "image/heic": "heic", "image/heif": "heif", "image/avif": "avif", "image/bmp": "bmp",

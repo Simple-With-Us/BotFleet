@@ -174,6 +174,7 @@ final class Session: ObservableObject {
 
     @Published private(set) var nativeChatTextOnly: Bool?
     @Published private(set) var supportsNativeBotProfile = false
+    @Published private(set) var supportsNativeTextFileSend = false
     @Published private(set) var chatRouteGeneration = 0
     // A failed send may restore its draft across address changes on the same
     // paired host, but never across a host switch or replacement pairing.
@@ -339,6 +340,7 @@ final class Session: ObservableObject {
         supportsDirectConversationSend = false
         nativeChatTextOnly = nil
         supportsNativeBotProfile = false
+        supportsNativeTextFileSend = false
     }
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
@@ -1718,6 +1720,7 @@ final class Session: ObservableObject {
                     try Task.checkCancellation()
                     guard self.chatRouteGeneration == generation, self.nativeChatTextOnly == nil else { return }
                     self.supportsDirectConversationSend = capabilities.supportsDirectConversationSend
+                    self.supportsNativeTextFileSend = capabilities.supportsNativeTextFileSend
                     self.nativeChatTextOnly = capabilities.nativeChatTextOnly
                     self.supportsNativeBotProfile = capabilities.supportsNativeBotProfile
                     return
@@ -1756,6 +1759,7 @@ final class Session: ObservableObject {
         }
         try Task.checkCancellation()
         guard isCurrentTranscriptRoute(route) else { return .pairingChanged }
+        supportsNativeTextFileSend = fleet.supportsNativeTextFileSend
         if nativeChatTextOnly == nil {
             supportsDirectConversationSend = fleet.supportsDirectConversationSend
             nativeChatTextOnly = fleet.nativeChatTextOnly
@@ -2254,6 +2258,7 @@ final class Session: ObservableObject {
         let text: String
         let attachments: [PendingChatAttachment]
         let recording: (data: Data, transcript: String)?
+        var nativeTextFile: PendingChatAttachment? = nil
     }
 
     private struct SendDestination: Hashable {
@@ -2359,6 +2364,55 @@ final class Session: ObservableObject {
         if nativeChatTextOnly != nil { return true }
         actionError = "Wait for the connection before sending into another conversation."
         return false
+    }
+
+    func nativeTextFileTarget(for chat: Chat, threadID: String) -> TranscriptTarget? {
+        guard let route = transcriptRoute else { return nil }
+        let target = TranscriptTarget(route: route, owner: .init(chat), threadID: threadID)
+        return nativeTextFileBot(in: target) != nil ? target : nil
+    }
+
+    private func nativeTextFileBot(in target: TranscriptTarget) -> Bot? {
+        guard status == .live, nativeChatTextOnly == true, supportsNativeTextFileSend,
+              !isUsingDirectServerRoute, holdsSendPairing(target.route.authority.pairing),
+              isCurrentTranscriptRoute(target.route), transcriptExportRosterAuthority == target.route.authority,
+              case let .bot(id) = target.owner,
+              ConversationImage.isRouteID(id), ConversationImage.isRouteID(target.threadID),
+              state.viewingThreadId(forBotId: id) == nil else { return nil }
+        let matches = state.bots.filter { $0.id.utf8.elementsEqual(id.utf8) }
+        guard matches.count == 1, let bot = matches.first,
+              bot.threadId.utf8.elementsEqual(target.threadID.utf8),
+              bot.hidden != true, !bot.isOff, bot.busy != true,
+              bot.activeLeafId == nil, bot.inflightThreadId == nil else { return nil }
+        let primaryTasks = (bot.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(target.threadID.utf8) }
+        guard primaryTasks.count <= 1, primaryTasks.first?.archivedAt == nil else { return nil }
+        return bot
+    }
+
+    func sendNativeTextFile(
+        _ selection: PendingChatAttachment, text: String, to target: TranscriptTarget
+    ) async -> MessageSendOutcome {
+        let localId = UUID().uuidString
+        let rejected = RejectedSendDraft(
+            id: localId, text: text, attachments: [], recording: nil, nativeTextFile: selection
+        )
+        guard let bot = nativeTextFileBot(in: target), let client else {
+            rememberRejectedDraft(rejected, in: SendDestination(target))
+            if isCurrentTranscriptRoute(target.route) {
+                actionError = "Wait for the bot’s active chat to be ready before sending your file."
+            }
+            return MessageSendOutcome(ok: false, clientNonce: localId)
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let file = NativePairedTextFile(selection: selection) else {
+            rememberRejectedDraft(rejected, in: SendDestination(target))
+            actionError = "Enter a message and choose a UTF-8 text file."
+            return MessageSendOutcome(ok: false, clientNonce: localId)
+        }
+        return await submitPendingSend(
+            text, to: .bot(bot), threadId: target.threadID, localId: localId, rawText: text,
+            attachments: [selection], nativeTextFile: file, client: client, routeGeneration: chatRouteGeneration
+        )
     }
 
     @discardableResult
@@ -2510,6 +2564,7 @@ final class Session: ObservableObject {
         localId: String,
         rawText: String,
         attachments: [PendingChatAttachment],
+        nativeTextFile: NativePairedTextFile? = nil,
         recording: IncomingRecording? = nil,
         draftRecording: (data: Data, transcript: String)? = nil,
         busyDelivery: String? = nil,
@@ -2542,23 +2597,29 @@ final class Session: ObservableObject {
         )
         do {
             let result: SendMessageResult
-            switch chat {
-            case .bot(let bot) where perContext:
+            switch (chat, nativeTextFile) {
+            case (.bot(let bot), .some(let file)):
+                result = try await client.sendNativeTextFile(
+                    file, text: prompt, toBot: bot.id, threadId: threadId, idempotencyKey: localId
+                )
+            case (.bot(let bot), nil) where perContext:
                 result = try await client.send(
                     text: prompt, toBot: bot.id, otherThread: threadId, idempotencyKey: localId,
                     clientNonce: clientNonce, retryOnTransportFailure: false
                 )
-            case .bot(let bot):
+            case (.bot(let bot), nil):
                 result = try await client.send(
                     text: prompt, toBot: bot.id, threadId: threadId, idempotencyKey: localId,
                     recording: recording, busyDelivery: busyDelivery, clientNonce: clientNonce,
                     retryOnTransportFailure: false
                 )
-            case .room(let room):
+            case (.room(let room), nil):
                 result = try await client.send(
                     text: prompt, toRoom: room.id, threadId: threadId, idempotencyKey: localId,
                     recording: recording, clientNonce: clientNonce, retryOnTransportFailure: false
                 )
+            case (.room, .some):
+                throw APIError.badURL
             }
             let matchesThread = result.threadId.map { $0 == threadId } ?? true
             let queued = matchesThread && result.queued == true && result.queueId?.isEmpty == false
@@ -2575,24 +2636,39 @@ final class Session: ObservableObject {
             }
             return MessageSendOutcome(ok: matchesThread, clientNonce: localId, queued: queued, deliveryUnconfirmed: !matchesThread)
         } catch {
-            if isCancellation(error) || (error as? APIError)?.isAmbiguousSendFailure == true {
+            let apiError = error as? APIError
+            // The paired host may lose authorization after accepting the turn.
+            // Its admission failures and gateway timeouts can also follow a commit.
+            let httpStatus = apiError?.statusCode
+            let nativeReceiptMayBeLost = nativeTextFile != nil && httpStatus.map {
+                $0 == 401 || $0 == 408 || (500...599).contains($0)
+            } == true
+            if isCancellation(error) || apiError?.isAmbiguousSendFailure == true || nativeReceiptMayBeLost {
                 withOriginSendState(origin.pairing) { state in
                     state.markPendingSendUnconfirmed(threadId: threadId, id: localId)
+                }
+                if nativeTextFile != nil, apiError?.isUnauthorized == true, isCurrentTranscriptRoute(target.route) {
+                    status = .unauthorized
                 }
                 return MessageSendOutcome(ok: false, clientNonce: localId, deliveryUnconfirmed: true)
             }
             withOriginSendState(origin.pairing) { state in
                 state.cancelPendingQueued(threadId: threadId, queueId: localId)
             }
+            if nativeTextFile != nil, let selection = attachments.first {
+                rememberRejectedDraft(
+                    RejectedSendDraft(id: localId, text: rawText, attachments: [], recording: nil, nativeTextFile: selection),
+                    in: origin
+                )
+            }
             if isCurrentTranscriptRoute(target.route) {
-                let apiError = error as? APIError
                 if apiError?.isUnauthorized == true {
                     status = .unauthorized
                 } else {
                     if apiError?.isConflict == true { await refreshAfterTaskConflict() }
                     if isCurrentTranscriptRoute(target.route) { recordActionError(error) }
                 }
-            } else if transcriptRoute?.authority.pairing != origin.pairing {
+            } else if nativeTextFile == nil, transcriptRoute?.authority.pairing != origin.pairing {
                 rememberRejectedDraft(
                     RejectedSendDraft(id: localId, text: rawText, attachments: attachments, recording: draftRecording),
                     in: origin

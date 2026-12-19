@@ -55,12 +55,18 @@ describe("the native client against the allowlist", () => {
     expect(routes).toContainEqual({ method: "GET", path: "/api/threads/1/messages/1/recording" });
   });
 
-  it("builds no request the sidecar answers 'no route' or refuses", () => {
+  it("confines the paired text-file send to a native Mac and permits every other phone route", () => {
     const refused = clientRoutes()
       .map((route) => ({ route, denial: denyReason({ ...route, authenticated: true }) }))
       .filter(({ denial }) => denial !== null)
       .map(({ route, denial }) => `${route.method} ${route.path} -> ${denial!.status} ${denial!.error}`);
-    expect(refused).toEqual([]);
+    // Older and hosted servers must reject this endpoint. A generic message
+    // POST could silently discard the file and dispatch only its caption.
+    expect(refused).toEqual([
+      "POST /api/bots/1/send-text-file -> 404 no route: POST /api/bots/1/send-text-file",
+    ]);
+    expect(read("NativeCompanionServer.swift")).toContain('case ("bots", "send-text-file"): return .sendTextFile(id)');
+    expect(read("Client.swift")).toContain("supportsNativeTextFileSend");
   });
 
   it("keeps the proxy, shared settings, Swift settings and phone patch fields in sync", () => {

@@ -1737,6 +1737,295 @@ struct NativeCompanionPairingContractTests {
         #expect(legacyStop.statusCode == 200)
     }
 
+    @Test("Paired text file send saves one exact attachment and replays its durable receipt")
+    func pairedNativeTextFileSendAndReplay() async throws {
+        let directory = try Self.makeTextFileDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("fixture.sqlite")
+        let devicesURL = directory.appendingPathComponent("devices.json")
+        let db = try DatabaseService(path: databaseURL.path)
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        let driver = PairedTextFileDriver(database: db)
+        let server = NativeCompanionServer(database: db, deviceStoreURL: devicesURL, pairingCode: PairingFixture.code)
+        let broker = await driver.makeBroker()
+        try #require(await server.bindPairedChat(broker, for: db))
+        let device = try await Self.pairTextFileDevice(server)
+        await server.openPairingWindow(code: PairingFixture.code)
+        let otherDevice = try await Self.pairTextFileDevice(server, name: "Fixture iPad")
+
+        let capabilities = await server.handleRequest(.init(method: "GET", path: "/api/bots?messages=0", headers: device.headers))
+        #expect(capabilities.statusCode == 200)
+        let fleet = try JSONDecoder().decode(PairedTextFileCapabilities.self, from: capabilities.body)
+        #expect(fleet.nativeChatTextOnly == true)
+        #expect(fleet.supportsNativeTextFileSend == true)
+        let readOnly = NativeCompanionServer(database: db, deviceStoreURL: devicesURL)
+        let readOnlyCapabilities = await readOnly.handleRequest(.init(
+            method: "GET", path: "/api/bots?messages=0", headers: device.headers
+        ))
+        #expect(readOnlyCapabilities.statusCode == 200)
+        #expect(try JSONDecoder().decode(PairedTextFileCapabilities.self, from: readOnlyCapabilities.body)
+            .supportsNativeTextFileSend == nil)
+
+        let prefix = Data("Café\r\n\t🧪\n".utf8)
+        let bytes = prefix + Data(repeating: 0x61, count: 131_072 - prefix.count)
+        let body = try Self.textFileBody(bytes: bytes)
+        let busy = try Self.textFileBody(bytes: bytes, requestID: "busy-file")
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let port = try #require(try await server.startListening(port: 0))
+        let first: (status: Int, data: Data)
+        do {
+            first = try await Self.postChatFixture(
+                session, port: port, token: device.token, path: Self.textFilePath,
+                body: String(decoding: body, as: UTF8.self)
+            )
+            try #require(first.status == 200)
+            #expect(await Self.postTextFile(server, body: busy, headers: device.headers).statusCode == 409)
+        } catch {
+            await server.stopListening()
+            await driver.finish()
+            throw error
+        }
+        await server.stopListening()
+        await driver.finish()
+        let receipt = try JSONDecoder().decode(PairedTextFileReceipt.self, from: first.data)
+        #expect(receipt == .init(threadId: "thread-a", messageId: "file-request", textFileBytes: bytes.count))
+        let prompt = try #require(try await db.loadMessage(id: receipt.messageId))
+        #expect(NativePairedPromptOwner.recordedKey(in: prompt) != nil)
+        let split = ChatAttachments.split(prompt.content)
+        #expect(split.display == "Review the attachment" && split.images.isEmpty && split.files.count == 1)
+        let file = URL(fileURLWithPath: try #require(split.files.first))
+        #expect(file.pathExtension == "txt")
+        #expect(UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil)
+        #expect(prompt.content == ChatAttachments.composeMessage(
+            text: "Review the attachment", attachments: [.init(kind: .file, path: file.path)]
+        ))
+        #expect(await driver.prompts == [prompt.content])
+
+        // Reopen both durable stores with a fresh broker, without seeding a device or receipt.
+        let reopened = try DatabaseService(path: databaseURL.path)
+        let replayDriver = PairedTextFileDriver(database: reopened)
+        let restarted = NativeCompanionServer(database: reopened, deviceStoreURL: devicesURL)
+        let replayBroker = await replayDriver.makeBroker()
+        try #require(await restarted.bindPairedChat(replayBroker, for: reopened))
+        let replay = await Self.postTextFile(restarted, body: body, headers: device.headers)
+        #expect(replay.statusCode == 200)
+        #expect(try JSONDecoder().decode(PairedTextFileReceipt.self, from: replay.body) == receipt)
+        let changedText = try Self.textFileBody(bytes: bytes, text: "Other prompt")
+        var otherBytes = bytes
+        otherBytes[otherBytes.index(before: otherBytes.endIndex)] = 0x62
+        let changedFile = try Self.textFileBody(bytes: otherBytes)
+        for variant in [changedText, changedFile] {
+            #expect(await Self.postTextFile(restarted, body: variant, headers: device.headers).statusCode == 409)
+        }
+        #expect(await Self.postTextFile(restarted, body: body, headers: otherDevice.headers).statusCode == 409)
+        let attachmentPath = "/api/threads/thread-a/messages/\(receipt.messageId)/attachments/\(file.lastPathComponent)"
+        let downloaded = await restarted.handleRequest(.init(method: "GET", path: attachmentPath, headers: device.headers))
+        #expect(downloaded.statusCode == 200 && downloaded.body == bytes)
+        #expect(downloaded.headers["Content-Type"] == "text/plain")
+        #expect(await replayDriver.attempts == 0)
+        #expect(try await reopened.loadRecentMessages(forThread: "thread-a").messages.map(\.id) == [receipt.messageId])
+        #expect(try Self.textFileNames(in: directory) == [file.lastPathComponent])
+    }
+
+    @Test("Rejected paired text file submissions leave no attachment or prompt")
+    func rejectsNativeTextFileSendsWithoutPersisting() async throws {
+        let directory = try Self.makeTextFileDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = try DatabaseService(path: directory.appendingPathComponent("fixture.sqlite").path)
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        try await db.upsertThread(.init(id: "thread-retained", title: "Retained", botId: "bot-a"))
+        let driver = PairedTextFileDriver(database: db)
+        let broker = await driver.makeBroker()
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        try #require(await server.bindPairedChat(broker, for: db))
+        let device = try await Self.pairTextFileDevice(server)
+        let bytes = Data("Fixture text".utf8)
+        let valid = try Self.textFileBody(bytes: bytes)
+        #expect(await Self.postTextFile(server, body: valid, headers: [:]).statusCode == 401)
+        let malformed = [
+            Data("[]".utf8),
+            try Self.textFileBody(bytes: Data()),
+            try Self.textFileBody(bytes: Data([0xC3, 0x28])),
+            try Self.textFileBody(bytes: Data([0x61, 0x00, 0x62])),
+            try Self.textFileBody(bytes: bytes, text: " \n\t"),
+            try Self.textFileBody(bytes: bytes, threadID: "invalid thread"),
+            try Self.textFileBody(bytes: bytes, requestID: "invalid request"),
+            try JSONSerialization.data(withJSONObject: [
+                "text": "Review the attachment", "threadId": "thread-a", "idempotencyKey": "file-request",
+                "textFileBase64": "not base64"
+            ]),
+        ]
+        for body in malformed {
+            #expect(await Self.postTextFile(server, body: body, headers: device.headers).statusCode == 400)
+        }
+        for field in ["filename", "path", "roomId"] {
+            var json = try #require(try JSONSerialization.jsonObject(with: valid) as? [String: String])
+            json[field] = "unsupported"
+            let body = try JSONSerialization.data(withJSONObject: json)
+            #expect(await Self.postTextFile(server, body: body, headers: device.headers).statusCode == 400)
+        }
+        let largeFile = try Self.textFileBody(bytes: Data(repeating: 0x61, count: 131_073))
+        let largeBody = valid + Data(repeating: 0x20, count: 245_761 - valid.count)
+        for body in [largeFile, largeBody] {
+            let response = await Self.postTextFile(server, body: body, headers: device.headers)
+            #expect(response.statusCode == 400 || response.statusCode == 413)
+        }
+        let retained = try Self.textFileBody(bytes: bytes, threadID: "thread-retained")
+        #expect(await Self.postTextFile(server, body: retained, headers: device.headers).statusCode == 409)
+        let room = await server.handleRequest(.init(
+            method: "POST", path: "/api/groups/fixture-room/send-text-file", headers: device.headers, body: valid
+        ))
+        #expect(room.statusCode == 404)
+        #expect(await driver.attempts == 0)
+
+        await driver.failNext()
+        #expect(await Self.postTextFile(server, body: valid, headers: device.headers).statusCode == 503)
+        #expect(await driver.attempts == 1)
+        #expect(await driver.prompts.isEmpty)
+        #expect(await broker.generation(for: .bot(id: "bot-a", threadId: "thread-a")) == nil)
+        #expect(try Self.textFileNames(in: directory).isEmpty)
+
+        // Suspend the next attempt at the driver boundary before the durable prompt claim.
+        let (release, continuation) = AsyncStream<Void>.makeStream()
+        await driver.pauseNextAdmission(until: release)
+        async let pending = Self.postTextFile(server, body: valid, headers: device.headers)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while await driver.attempts < 2 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await driver.attempts == 2)
+        #expect((try? Self.textFileNames(in: directory)) == [])
+        #expect(await server.revokeDevice(id: device.id))
+        continuation.finish()
+        let rejected = await pending
+        await driver.finish()
+        #expect(rejected.statusCode == 401 || rejected.statusCode == 503)
+        #expect(await Self.postTextFile(server, body: valid, headers: device.headers).statusCode == 401)
+        #expect(await driver.prompts.isEmpty)
+        #expect(try await db.loadRecentMessages(forThread: "thread-a").messages.isEmpty)
+        #expect(try await db.loadRecentMessages(forThread: "thread-retained").messages.isEmpty)
+        #expect(try Self.textFileNames(in: directory).isEmpty)
+    }
+
+    @Test("The native text file route requires one exact HTTP body length")
+    func pairedNativeTextFileFraming() throws {
+        let body = try Self.textFileBody(bytes: Data("Fixture text".utf8))
+        let head = "POST \(Self.textFilePath) HTTP/1.1\r\nContent-Type: application/json\r\n"
+        let length = "Content-Length: \(body.count)\r\n"
+        let valid = Data((head + length + "\r\n").utf8) + body
+        #expect(NativeCompanionServer.parseRawHTTPRequest(valid)?.body == body)
+        for headers in [
+            "", length + "content-length: \(body.count)\r\n", "Content-Length: \(body.count + 1)\r\n",
+            length + "Transfer-Encoding: chunked\r\n",
+        ] {
+            let invalid = Data((head + headers + "\r\n").utf8) + body
+            #expect(NativeCompanionServer.parseRawHTTPRequest(invalid) == nil)
+        }
+    }
+
+    private struct PairedTextFileCapabilities: Decodable {
+        let nativeChatTextOnly: Bool?
+        let supportsNativeTextFileSend: Bool?
+    }
+
+    private struct PairedTextFileReceipt: Decodable, Equatable {
+        let threadId: String
+        let messageId: String
+        let textFileBytes: Int
+    }
+
+    private static let textFilePath = "/api/bots/bot-a/send-text-file"
+
+    private static func makeTextFileDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        return directory
+    }
+
+    private static func textFileNames(in directory: URL) throws -> [String] {
+        let attachments = directory.appendingPathComponent("attachments", isDirectory: true)
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: attachments.path) else { return [] }
+        return try manager.contentsOfDirectory(atPath: attachments.path).sorted()
+    }
+
+    private static func pairTextFileDevice(
+        _ server: NativeCompanionServer, name: String = PairingFixture.deviceName
+    ) async throws -> (token: String, id: String, headers: [String: String]) {
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code, deviceName: name, session: harness.session
+        )
+        return (paired.token, paired.device.id, ["Authorization": "Bearer \(paired.token)"])
+    }
+
+    private static func textFileBody(
+        bytes: Data, text: String = "Review the attachment", threadID: String = "thread-a", requestID: String = "file-request"
+    ) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "text": text, "threadId": threadID, "idempotencyKey": requestID, "textFileBase64": bytes.base64EncodedString()
+        ])
+    }
+
+    private static func postTextFile(
+        _ server: NativeCompanionServer, body: Data, headers: [String: String]
+    ) async -> CompanionHTTPResponse {
+        let requestHeaders = headers.merging(["Content-Type": "application/json"]) { original, _ in original }
+        return await server.handleRequest(.init(method: "POST", path: textFilePath, headers: requestHeaders, body: body))
+    }
+
+    private actor PairedTextFileDriver {
+        private enum Failure: Error { case rejectedAdmission }
+
+        let database: DatabaseService
+        private(set) var prompts: [String] = []
+        private(set) var attempts = 0
+        private var nextFails = false
+        private var nextAdmissionGate: AsyncStream<Void>?
+        private var continuation: AsyncStream<Frame>.Continuation?
+
+        init(database: DatabaseService) { self.database = database }
+
+        func makeBroker() -> NativeCompanionChat {
+            NativeCompanionChat(database: database, stop: { _, _ in await self.finish() }, send: { bot, thread, text, id in
+                try await self.start(bot: bot, thread: thread, text: text, id: id)
+            })
+        }
+
+        func failNext() { nextFails = true }
+        func pauseNextAdmission(until gate: AsyncStream<Void>) { nextAdmissionGate = gate }
+
+        func start(bot: String, thread: String, text: String, id: String) async throws -> AsyncStream<Frame> {
+            attempts += 1
+            if nextFails {
+                nextFails = false
+                throw Failure.rejectedAdmission
+            }
+            if let gate = nextAdmissionGate {
+                nextAdmissionGate = nil
+                for await _ in gate { }
+            }
+            let claim = try await database.claimCompanionPrompt(
+                .init(id: id, threadId: thread, role: "user", content: text), botId: bot, roomId: nil
+            )
+            guard claim == .stored else { throw Failure.rejectedAdmission }
+            let (stream, continuation) = AsyncStream<Frame>.makeStream()
+            self.continuation = continuation
+            prompts.append(text)
+            return stream
+        }
+
+        func finish() {
+            continuation?.finish()
+            continuation = nil
+        }
+    }
+
     private struct PairedChatReceipt: Decodable, Equatable {
         var threadId: String
         var messageId: String
