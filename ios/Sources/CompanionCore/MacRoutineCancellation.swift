@@ -11,6 +11,10 @@ extension CompanionClient {
             let startedAt: Double?
         }
         struct Body: Encodable { let expectedRun: Snapshot }
+        struct Receipt: Decodable {
+            let run: RoutineRun
+            let interruption: String
+        }
         guard BotOrganize.isMessageId(run.id), run.id.utf8.count <= 128 else { throw APIError.badURL }
         guard run.canCancel, run.coalescedInto == nil, !run.botId.isEmpty, !run.routineId.isEmpty,
               run.runOn == "bot" || run.runOn == "cloud",
@@ -26,18 +30,28 @@ extension CompanionClient {
         let body = try JSONEncoder().encode(Body(expectedRun: snapshot))
         let data = try await computerRoute("POST", "/api/routine-runs/\(run.id)/cancel-selected", body: body,
                                            expectedDirectStatus: 200)
-        guard let receipt = (try? JSONDecoder().decode(RoutineRunResponse.self, from: data))?.run,
-              receipt.status == "cancelled", receipt.coalescedInto == nil,
-              receipt.id.utf8.elementsEqual(run.id.utf8),
-              receipt.botId.utf8.elementsEqual(run.botId.utf8),
-              receipt.routineId.utf8.elementsEqual(run.routineId.utf8),
-              receipt.runOn == run.runOn, receipt.createdAt == run.createdAt,
-              receipt.scheduledFor == run.scheduledFor, receipt.startedAt == run.startedAt,
-              receipt.threadId.map({ Array($0.utf8) }) == run.threadId.map({ Array($0.utf8) }),
-              let finishedAt = receipt.finishedAt, finishedAt.isFinite, finishedAt > 0 else {
+        guard let response = try? JSONDecoder().decode(Receipt.self, from: data),
+              response.run.status == "cancelled", response.run.coalescedInto == nil,
+              response.run.id.utf8.elementsEqual(run.id.utf8),
+              response.run.botId.utf8.elementsEqual(run.botId.utf8),
+              response.run.routineId.utf8.elementsEqual(run.routineId.utf8),
+              response.run.runOn == run.runOn, response.run.createdAt == run.createdAt,
+              response.run.scheduledFor == run.scheduledFor, response.run.startedAt == run.startedAt,
+              response.run.threadId.map({ Array($0.utf8) }) == run.threadId.map({ Array($0.utf8) }),
+              let finishedAt = response.run.finishedAt, finishedAt.isFinite, finishedAt > 0 else {
             throw APIError.transport("The host couldn’t confirm the cancellation.\u{00A0} Refresh the run history.")
         }
-        return receipt
+        let validInterruption = run.status == "queued"
+            ? response.interruption == "not-needed"
+            : response.interruption == "requested" || response.interruption == "prevented"
+                || response.interruption == "unconfirmed"
+        guard validInterruption else {
+            throw APIError.transport("The host couldn’t confirm the cancellation.\u{00A0} Refresh the run history.")
+        }
+        if run.status != "queued", response.interruption == "unconfirmed" {
+            throw APIError.transport("The scheduler cancelled the run, but its conversation may still be running.\u{00A0} Check the conversation.")
+        }
+        return response.run
     }
 }
 #endif

@@ -1419,13 +1419,6 @@ export class RoutineManager {
     return structuredClone(run);
   }
 
-  selectedCancellationReceipt(selection: SelectedRunCancellation): RoutineRun | null {
-    const run = this.individualRun(selection.expectedRun.id);
-    if (!run || run.status !== "cancelled" || run.finishedAt === undefined) return null;
-    return matchesSelectedRun({ ...run, status: selection.expectedRun.status }, selection)
-      ? structuredClone(run) : null;
-  }
-
   async cancelRun(id: string): Promise<RoutineRun | null> {
     if (this.passive) return null;
     let run = this.runs.find((r) => r.id === id);
