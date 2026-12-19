@@ -1103,8 +1103,8 @@ public actor TurnDispatcherActor {
 
     /// Fence admission before cancelling owned turns, then await their persistence and stream settlement.
     public func shutdownAndDrain() async throws {
-        isShutdown = true
         for slot in scheduledAdmissions.values { slot.authorization.invalidate() }
+        isShutdown = true
         let turns = Array(activeTurns.values)
         for turn in turns {
             _ = beginCancellation(threadId: turn.threadId, generation: turn.generation)
