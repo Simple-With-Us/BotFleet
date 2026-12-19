@@ -6712,6 +6712,10 @@ final class Session: ObservableObject {
     }
 
     func hostedReplyControls(in transcript: TranscriptTarget) -> HostedReplyControls? {
+        if let room = hostedReplyRoom(in: transcript) {
+            return HostedReplyControls(index: HostedMessageReply.Index(room: room, state: state),
+                                       transcript: transcript, routeGeneration: chatRouteGeneration)
+        }
         guard let bot = hostedReplyBot(in: transcript), canWriteHostedReply(to: bot) else { return nil }
         return HostedReplyControls(
             index: HostedMessageReply.Index(bot: bot, state: state),
@@ -6721,6 +6725,11 @@ final class Session: ObservableObject {
     }
 
     func isCurrentHostedReply(_ destination: HostedReplyDestination) -> Bool {
+        if destination.reply.roomID != nil {
+            guard chatRouteGeneration == destination.routeGeneration,
+                  let room = hostedReplyRoom(in: destination.transcript) else { return false }
+            return destination.reply.isCurrent(room: room, state: state)
+        }
         guard chatRouteGeneration == destination.routeGeneration,
               let bot = hostedReplyBot(in: destination.transcript), canWriteHostedReply(to: bot) else { return false }
         return destination.reply.isCurrent(bot: bot, state: state)
@@ -6728,6 +6737,16 @@ final class Session: ObservableObject {
 
     func sendHostedReply(_ text: String, to destination: HostedReplyDestination, requestID: String) async throws {
         try Task.checkCancellation()
+        if destination.reply.roomID != nil {
+            guard chatRouteGeneration == destination.routeGeneration, let client,
+                  let room = hostedReplyRoom(in: destination.transcript) else {
+                throw APIError.status(code: 409, message: nil)
+            }
+            if destination.reply.wasAccepted(room: room, state: state, requestID: requestID, text: text) { return }
+            try destination.reply.requireSendable(room: room, state: state, canWrite: room.supportsScopedRoomReplies == true)
+            _ = try await client.sendReply(text: text, to: destination.reply, requestID: requestID)
+            return
+        }
         guard chatRouteGeneration == destination.routeGeneration, let client,
               let bot = hostedReplyBot(in: destination.transcript) else {
             throw APIError.status(code: 409, message: nil)
@@ -6737,11 +6756,21 @@ final class Session: ObservableObject {
         _ = try await client.sendReply(text: text, to: destination.reply, requestID: requestID)
     }
 
+    private func isCurrentHostedReplyRoute(_ transcript: TranscriptTarget) -> Bool {
+        status == .live && nativeChatTextOnly == false && isCurrentTranscriptRoute(transcript.route)
+            && transcript.route.authority == transcriptExportRosterAuthority
+            && client?.connection.id.utf8.elementsEqual(transcript.route.authority.pairing.id.utf8) == true
+    }
+
+    private func hostedReplyRoom(in transcript: TranscriptTarget) -> Room? {
+        guard isCurrentHostedReplyRoute(transcript), case let .room(id) = transcript.owner,
+              let room = state.room(forThread: transcript.threadID), room.id.utf8.elementsEqual(id.utf8),
+              room.threadId.utf8.elementsEqual(transcript.threadID.utf8) else { return nil }
+        return room
+    }
+
     private func hostedReplyBot(in transcript: TranscriptTarget) -> Bot? {
-        guard status == .live, nativeChatTextOnly == false, isCurrentTranscriptRoute(transcript.route),
-              transcript.route.authority == transcriptExportRosterAuthority,
-              client?.connection.id.utf8.elementsEqual(transcript.route.authority.pairing.id.utf8) == true,
-              case let .bot(botID) = transcript.owner,
+        guard isCurrentHostedReplyRoute(transcript), case let .bot(botID) = transcript.owner,
               let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(botID.utf8) }),
               bot.threadId.utf8.elementsEqual(transcript.threadID.utf8),
               state.viewingThreadId(forBotId: botID) == nil else { return nil }

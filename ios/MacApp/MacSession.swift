@@ -4830,12 +4830,26 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    private func hostedReplyRoom(for target: ComposerTarget) -> Room? {
+        guard transcriptHarness(for: target) != nil, case let .room(id) = target.destination,
+              let room = activeRoom, room.id.utf8.elementsEqual(id.utf8),
+              room.threadId.utf8.elementsEqual(target.threadId.utf8) else { return nil }
+        return room
+    }
+
     func hostedReplyIndex(for target: ComposerTarget) -> HostedMessageReply.Index? {
+        if canSubmitMessage, let room = hostedReplyRoom(for: target) {
+            return HostedMessageReply.Index(room: room, state: state)
+        }
         guard let route = hostedReplyRoute(for: target), canWriteHostedReply(to: route.bot) else { return nil }
         return HostedMessageReply.Index(bot: route.bot, state: state)
     }
 
     func isCurrentHostedReply(_ reply: HostedMessageReply, in target: ComposerTarget) -> Bool {
+        if reply.roomID != nil {
+            guard canSubmitMessage, let room = hostedReplyRoom(for: target) else { return false }
+            return reply.isCurrent(room: room, state: state)
+        }
         guard let route = hostedReplyRoute(for: target), canWriteHostedReply(to: route.bot) else { return false }
         return reply.isCurrent(bot: route.bot, state: state)
     }
@@ -4844,6 +4858,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         _ text: String, to reply: HostedMessageReply, in target: ComposerTarget, requestID: String
     ) async throws {
         try Task.checkCancellation()
+        if reply.roomID != nil {
+            guard let room = hostedReplyRoom(for: target), let client = transcriptHarness(for: target) else {
+                throw APIError.status(code: 409, message: nil)
+            }
+            if reply.wasAccepted(room: room, state: state, requestID: requestID, text: text) { return }
+            try reply.requireSendable(room: room, state: state, canWrite: canSubmitMessage)
+            isSending = true
+            defer { if connectionGeneration == target.generation { isSending = false } }
+            _ = try await client.sendReply(text: text, to: reply, requestID: requestID)
+            return
+        }
         guard let route = hostedReplyRoute(for: target) else {
             throw APIError.status(code: 409, message: nil)
         }
