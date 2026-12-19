@@ -257,5 +257,22 @@ final class PhoneRecordingDraftTests: XCTestCase {
         let legacy = try JSONDecoder().decode(Fleet.self, from: Data(#"{"bots":[],"groups":[]}"#.utf8))
         XCTAssertTrue(advertised.supportsScopedRecordingReview)
         XCTAssertFalse(legacy.supportsScopedRecordingReview)
+        XCTAssertFalse(legacy.recordingReviewCapabilityMalformed)
+        XCTAssertFalse(advertised.recordingReviewCapabilityMalformed)
+    }
+
+    func testMalformedReviewCapabilityPreservesRoomsWithoutAuthorizingLegacyEdits() throws {
+        for value in [#""true""#, "1", "null", "[]", "{}"] {
+            let payload = """
+            {"supportsScopedRecordingReview":\(value),"supportsDirectConversationSend":true,
+             "groups":[{"id":"one","threadId":"room-one","name":"Travel","memberIds":["a"],
+                        "defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":7}]}
+            """
+            let roster = try JSONDecoder().decode(Fleet.self, from: Data(payload.utf8))
+            XCTAssertEqual(roster.groups.map(\.id), ["one"])
+            XCTAssertTrue(roster.supportsDirectConversationSend)
+            XCTAssertFalse(roster.supportsScopedRecordingReview)
+            XCTAssertTrue(roster.recordingReviewCapabilityMalformed)
+        }
     }
 }
