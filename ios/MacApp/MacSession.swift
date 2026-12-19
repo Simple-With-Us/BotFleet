@@ -4744,12 +4744,27 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             && !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot)
     }
 
+    private func writableNativeReplyRoom(in target: ComposerTarget) -> Room? {
+        guard nativeReplyChat(for: target) != nil, canSubmitMessage, activeNativeTurnThreadId == nil,
+              case let .room(id) = target.destination, let room = activeRoom,
+              room.id.utf8.elementsEqual(id.utf8), room.threadId.utf8.elementsEqual(target.threadId.utf8),
+              room.supportsScopedMessagePins == true, !room.isBotToBot, !room.isWorking, room.busyBotId == nil
+        else { return nil }
+        return room
+    }
+
     func nativeReplyIndex(for target: ComposerTarget) -> NativeMessageReply.Index? {
+        if let room = writableNativeReplyRoom(in: target) {
+            return NativeMessageReply.Index(room: room, state: state)
+        }
         guard let bot = writableNativeReplyBot(in: target) else { return nil }
         return NativeMessageReply.Index(bot: bot, state: state)
     }
 
     func isCurrentNativeReply(_ reply: NativeMessageReply, in target: ComposerTarget) -> Bool {
+        if let room = writableNativeReplyRoom(in: target) {
+            return reply.isCurrent(room: room, state: state)
+        }
         guard let bot = writableNativeReplyBot(in: target) else { return false }
         return reply.isCurrent(bot: bot, state: state)
     }
@@ -4758,8 +4773,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         _ text: String, to reply: NativeMessageReply, in target: ComposerTarget, requestID: String
     ) async throws {
         try Task.checkCancellation()
-        guard case .bot(let id) = target.destination, reply.botID.utf8.elementsEqual(id.utf8),
-              reply.threadID.utf8.elementsEqual(target.threadId.utf8), let chat = nativeReplyChat(for: target),
+        switch target.destination {
+        case .bot(let id):
+            guard reply.roomID == nil, reply.botID.utf8.elementsEqual(id.utf8) else {
+                throw APIError.status(code: 409, message: nil)
+            }
+        case .room(let id):
+            guard reply.roomID?.utf8.elementsEqual(id.utf8) == true else {
+                throw APIError.status(code: 409, message: nil)
+            }
+        }
+        guard reply.threadID.utf8.elementsEqual(target.threadId.utf8), let chat = nativeReplyChat(for: target),
               let request = NativeMacReplyRequest(reply: reply, text: text, requestID: requestID) else {
             throw APIError.status(code: 409, message: nil)
         }
@@ -4771,6 +4795,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 throw APIError.status(code: 409, message: nil)
             }
             if accepted { return }
+            if reply.roomID != nil {
+                if activeRoom?.isWorking == true || activeNativeTurnThreadId != nil {
+                    throw APIError.status(code: 429, message: nil)
+                }
+                guard let room = writableNativeReplyRoom(in: target), reply.isCurrent(room: room, state: state) else {
+                    throw APIError.status(code: 409, message: nil)
+                }
+                isSending = true
+                defer { if connectionGeneration == target.generation { isSending = false } }
+                if let turn = try await currentChat.sendFromMacWindow(roomReply: request, expectedRoom: room) {
+                    await observeNativeTurn(
+                        turn.frames, in: target, chat: currentChat, roomTurn: turn, presetQuestions: nil,
+                        keepAcceptedTurnOnCancellation: true
+                    )
+                }
+                return
+            }
             if reply.isWaitingForIdle(in: state) || shouldQueueNativeComposer(for: target) {
                 throw APIError.status(code: 429, message: nil)
             }

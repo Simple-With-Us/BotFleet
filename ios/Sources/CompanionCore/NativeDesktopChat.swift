@@ -516,6 +516,7 @@ public struct NativeDesktopChat: Sendable {
         reply request: NativeMacReplyRequest, presetQuestions: NativeMacPresetQuestions
     ) async throws -> AsyncStream<Frame> {
         let threadId = request.reply.threadID
+        guard request.reply.roomID == nil else { throw NativeDesktopChatError.threadNotOwned(threadId: threadId) }
         let scope = NativeCodexPresetScope(questions: presetQuestions, threadId: threadId, botId: request.reply.botID)
         let events: AsyncStream<TurnEvent>
         do {
@@ -556,6 +557,29 @@ public struct NativeDesktopChat: Sendable {
         try await runtime.desktopRoomService.changeMembers(
             room, members: members, responder: responder, bulletin: bulletin
         )
+    }
+
+    /// A matching retry acknowledges the existing row without starting a second round.
+    public func sendFromMacWindow(
+        roomReply request: NativeMacReplyRequest, expectedRoom room: Room
+    ) async throws -> NativeDesktopRoomTurn? {
+        guard let audience = request.reply.roomAudience, NativeMessageReply.audience(of: room) == audience else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: request.reply.threadID)
+        }
+        try Task.checkCancellation()
+        if try await hasStoredNativeMacReply(request) { return nil }
+        do {
+            return try await runtime.desktopRoomService.sendFromMacWindow(
+                roomReply: request, expectedRoom: room, foreground: runtime.foregroundChat
+            )
+        } catch NativeRoomOrganizationError.membershipChanged, NativeDesktopRoomError.wrongThread {
+            throw NativeDesktopChatError.threadNotOwned(threadId: request.reply.threadID)
+        } catch EngineDriverError.protocolError(code: "duplicate_user_message_id", message: _) {
+            guard try await hasStoredNativeMacReply(request) else {
+                throw NativeDesktopChatError.threadNotOwned(threadId: request.reply.threadID)
+            }
+            return nil
+        }
     }
 
     /// Makes this typed Room round visible to the paired iPhone.

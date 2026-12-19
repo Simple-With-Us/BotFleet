@@ -2119,11 +2119,68 @@ public actor DatabaseService {
         case conversationUnavailable
     }
 
+    /// Room replies use the insertion-order parent chain, unlike chronological
+    /// main conversations.  Check it on the same connection that saves the reply.
+    func saveNativeRoomReply(
+        _ request: NativeMacReplyRequest, authorization: NativeMacQueueAuthorization
+    ) throws -> MessageRecord {
+        let reply = request.reply
+        let changed = NativeDesktopChatError.threadNotOwned(threadId: reply.threadID)
+        guard let roomID = reply.roomID, let audience = reply.roomAudience else { throw changed }
+        let receipt = try NativeMacReplyReceipt(request)
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            if let prior = try loadMessage(id: request.messageID) {
+                guard receipt.matches(prior, request: request) else { throw changed }
+                throw EngineDriverError.protocolError(code: "duplicate_user_message_id", message: "Reply already saved")
+            }
+            guard let room = try loadNativeRoom(id: roomID), NativeMessageReply.audience(of: room) == audience,
+                  let owner = try companionConversationOwners(threadIDs: [reply.threadID])[Data(reply.threadID.utf8)],
+                  owner.groupId?.utf8.elementsEqual(roomID.utf8) == true,
+                  let source = try loadMessage(id: reply.sourceID),
+                  source.threadId.utf8.elementsEqual(reply.threadID.utf8), source.activeLeafId == nil,
+                  ["user", "assistant", "bot"].contains(source.role),
+                  let visible = NativeDesktopFleetSource.message(from: source), reply.matchesSource(visible),
+                  let leaf = try loadMessage(id: reply.leafID), leaf.createdAt.isFinite,
+                  leaf.threadId.utf8.elementsEqual(reply.threadID.utf8), leaf.activeLeafId == nil,
+                  try isOnNativeRoomMessagePath(reply.sourceID, threadId: reply.threadID)
+            else { throw changed }
+            // A backward clock should not put a new reply above its source in a
+            // timestamp-sorted snapshot.  The actual parent still follows rowid.
+            let newest = try withBoundTextStatement("""
+                SELECT max(created_at), count(active_leaf_id) FROM messages WHERE thread_id = ?1;
+                """, [reply.threadID]) { statement -> Double in
+                guard sqlite3_step(statement) == SQLITE_ROW, sqlite3_column_int64(statement, 1) == 0 else {
+                    throw changed
+                }
+                return sqlite3_column_double(statement, 0)
+            }
+            let createdAt = max(Date().timeIntervalSince1970, newest.nextUp)
+            let row = MessageRecord(
+                id: request.messageID, threadId: reply.threadID, role: "user", content: request.text,
+                createdAt: createdAt, metadataJSON: String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self)
+            )
+            guard createdAt.isFinite, try nativeRoomMessageParent(row)?.utf8.elementsEqual(reply.leafID.utf8) == true
+            else { throw changed }
+            return try authorization.whileOpen {
+                try Task.checkCancellation()
+                guard try writeMessage(row, insertOnly: true) else { throw changed }
+                try execute(sql: "COMMIT;")
+                return row
+            }
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
     /// Validate the quote and append the raw user message in the same write transaction.
     /// A retry can recognize its receipt after the conversation has advanced.
     func claimNativeMacReply(
         _ request: NativeMacReplyRequest, model: String?, authorization: NativeMacQueueAuthorization
     ) throws -> CompanionPromptClaim {
+        guard request.reply.roomID == nil else { return .conversationUnavailable }
         let metadata = try NativeMacReplyReceipt(request)
         try Task.checkCancellation()
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
@@ -2169,17 +2226,25 @@ public actor DatabaseService {
         let replyToId: String
         let clientNonce: String
         let nativeMacReplyReceipt: Data
+        let parentId: String?
 
         init(_ request: NativeMacReplyRequest) throws {
             let reply = request.reply
             replyToId = reply.sourceID
+            parentId = reply.roomID == nil ? nil : reply.leafID
             clientNonce = request.requestID
             // Encode byte arrays so canonically equivalent Unicode spellings remain distinct.
-            let fields = [
+            var fields = [
                 Data(reply.botID.utf8), Data(reply.threadID.utf8), Data(reply.sourceID.utf8), Data(reply.leafID.utf8),
                 Data(reply.role.rawValue.utf8), Data(String(reply.timestamp.bitPattern).utf8), reply.sourceBytes,
                 Data(request.requestID.utf8), Data(request.text.utf8)
             ]
+            if let audience = reply.roomAudience {
+                let sender = reply.sourceSender
+                fields += [Data("native-room-v1".utf8), Data((reply.sourceParent ?? "").utf8),
+                           Data((sender?.botId ?? "").utf8), Data((sender?.name ?? "").utf8),
+                           Data((sender?.color ?? "").utf8)] + audience
+            }
             let encoder = JSONEncoder()
             encoder.outputFormatting = .withoutEscapingSlashes
             nativeMacReplyReceipt = Data(SHA256.hash(data: try encoder.encode(fields)))
@@ -2192,7 +2257,8 @@ public actor DatabaseService {
                   record.content.utf8.elementsEqual(request.text.utf8),
                   let json = record.metadataJSON,
                   let stored = try? JSONDecoder().decode(Self.self, from: Data(json.utf8)) else { return false }
-            return stored.replyToId.utf8.elementsEqual(replyToId.utf8)
+            return stored.parentId.map { Data($0.utf8) } == parentId.map { Data($0.utf8) }
+                && stored.replyToId.utf8.elementsEqual(replyToId.utf8)
                 && stored.clientNonce.utf8.elementsEqual(clientNonce.utf8)
                 && stored.nativeMacReplyReceipt == nativeMacReplyReceipt
         }
