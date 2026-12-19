@@ -52,6 +52,67 @@ public struct MacQueuedSendTarget: Hashable, Sendable {
     }
 }
 
+/// A read-only view of the draft captured for one hosted queue receipt.
+public struct MacQueuedSendReview: Sendable {
+    private let conversation: MacComposerTarget
+    private let queueID: String
+    private let queuedAt: Double
+    private let clientNonce: Data?
+    private let wireText: String
+    private let rawText: String?
+    private let attachmentIDs: [UUID]
+    private let attachmentNames: [String]
+
+    /// Mac retains the original composer text separately from uploaded files.
+    /// A file-only send has no caption to show or read to VoiceOver.
+    public static func rowLabel(for entry: QueuedSend) -> String {
+        let caption = entry.rawText ?? entry.text
+        if let first = caption.firstIndex(where: { !$0.isWhitespace }) {
+            return String(caption[first...])
+        }
+        switch entry.attachments.count {
+        case 0: return "Queued message"
+        case 1: return "1 attachment"
+        default: return "\(entry.attachments.count) attachments"
+        }
+    }
+
+    public var text: String { rawText ?? wireText }
+    public var attachmentDisplayNames: [String] { attachmentNames.map(ChatAttachments.attachmentBasename) }
+
+    public init?(conversation: MacComposerTarget, entry: QueuedSend) {
+        let ownerID: String
+        switch conversation.destination {
+        case .bot(let id), .room(let id): ownerID = id
+        }
+        guard conversation.address.host != .nativeThisMac,
+              ConversationImage.isRouteID(ownerID), ConversationImage.isRouteID(conversation.threadId),
+              entry.queued, entry.delivery == nil, ConversationImage.isRouteID(entry.queueId) else { return nil }
+        self.conversation = conversation
+        queueID = entry.queueId
+        queuedAt = entry.at
+        clientNonce = entry.clientNonce.map { Data($0.utf8) }
+        wireText = entry.text
+        rawText = entry.rawText
+        attachmentIDs = entry.attachments.map(\.id)
+        attachmentNames = entry.attachments.map(\.name)
+    }
+
+    public func isCurrent(whileShowing current: MacComposerTarget?, entries: [QueuedSend]) -> Bool {
+        guard let current, conversation == current,
+              conversation.address.attachmentCopyContext.utf8.elementsEqual(current.address.attachmentCopyContext.utf8)
+        else { return false }
+        let matches = entries.filter { $0.queueId.utf8.elementsEqual(queueID.utf8) }
+        guard matches.count == 1, let entry = matches.first, entry.queued, entry.delivery == nil,
+              queuedAt == entry.at, clientNonce == entry.clientNonce.map({ Data($0.utf8) }),
+              wireText.utf8.elementsEqual(entry.text.utf8),
+              (rawText == nil) == (entry.rawText == nil),
+              (rawText ?? "").utf8.elementsEqual((entry.rawText ?? "").utf8),
+              attachmentIDs == entry.attachments.map(\.id) else { return false }
+        return attachmentNames.elementsEqual(entry.attachments.map(\.name)) { $0.utf8.elementsEqual($1.utf8) }
+    }
+}
+
 public struct MacQueuedThreadStopTarget: Hashable, Sendable {
     public let conversation: MacComposerTarget
     let queueIDs: [String]
