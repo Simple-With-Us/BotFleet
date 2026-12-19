@@ -1804,6 +1804,7 @@ public struct RoutineRun: Codable, Hashable, Identifiable, Sendable {
     public var error: String?
     public var createdAt: Double
     public var seenAt: Double?
+    public var coalescedInto: String?
 
     /// Runs the harness will still stop.  Mirrors `cancelRun` in
     /// server/routines.ts and the desktop's "Cancel Run" button, so a run

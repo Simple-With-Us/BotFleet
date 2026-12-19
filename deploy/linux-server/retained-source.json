@@ -1568,6 +1568,7 @@
     {"path":"server/seat-prompt.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/secret-map.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/section-context.ts","category":"runtime","reason":"Import from server/index.ts"},
+    {"path":"server/selected-routine-stop.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/sentry-ai.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/sentry-crons.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/sentry-fleet.ts","category":"runtime","reason":"Import from server/observability.ts"},

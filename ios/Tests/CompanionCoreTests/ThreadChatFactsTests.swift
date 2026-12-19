@@ -351,6 +351,98 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertFalse(strip.accessibilityLabel.contains("example"))
     }
 
+    func testRoomDetailsDescribeConfiguredAudienceWithoutGuessing() throws {
+        func bot(_ id: String, _ name: String) throws -> Bot {
+            try JSONDecoder().decode(Bot.self, from: Data("""
+            {"id":"\(id)","threadId":"bot-\(id)","name":"\(name)","title":"","description":"",
+             "notifications":true,"color":"blue","unread":false,"createdAt":1,
+             "modelSelection":{"instanceId":"engine","model":"model"}}
+            """.utf8))
+        }
+        func room(members: [String], kind: String, botID: String? = nil, thread: String = "room-thread") -> Room {
+            var value = Room(id: "room", threadId: "room-thread", name: "Planning", memberIds: members,
+                             defaultResponder: .init(kind: kind, botId: botID), bulletin: "", unread: false, createdAt: 1)
+            if thread != "room-thread" {
+                var nested = task()
+                nested.threadId = thread
+                value.tasks = [nested]
+            }
+            return value
+        }
+        let alpha = try bot("a", "Alpha")
+        let beta = try bot("b", "Beta")
+
+        XCTAssertEqual(ThreadChatFacts.roomDetails(room: room(members: ["a", "b"], kind: "everyone"), bots: [alpha, beta], threadID: "room-thread"), [
+            .init(label: "Current Room Members", value: "Alpha, Beta"),
+            .init(label: "Current Default Reply Policy", value: "Everyone (available members)")
+        ])
+        let destinationRows = ThreadChatFacts.destinationDetails(
+            hostName: "This Mac", chatName: "Planning", threadID: "room-thread", threadTitle: nil,
+            bot: nil, room: room(members: ["a", "b"], kind: "everyone"), roomBots: [alpha, beta],
+            driverKinds: [:], sending: .readOnly
+        )
+        XCTAssertEqual(Array(destinationRows.suffix(2)), [
+            .init(label: "Current Room Members", value: "Alpha, Beta"),
+            .init(label: "Current Default Reply Policy", value: "Everyone (available members)")
+        ])
+        let noThreadRows = ThreadChatFacts.destinationDetails(
+            hostName: "This Mac", chatName: "Planning", threadID: nil, threadTitle: nil,
+            bot: nil, room: room(members: ["a", "b"], kind: "everyone"), roomBots: [alpha, beta],
+            driverKinds: [:], sending: .unavailable
+        )
+        XCTAssertFalse(noThreadRows.contains { $0.label.hasPrefix("Current ") })
+        XCTAssertEqual(ThreadChatFacts.roomDetails(room: room(members: ["a", "b"], kind: "mentions"), bots: [alpha, beta], threadID: "room-thread").last,
+                       .init(label: "Current Default Reply Policy", value: "Mentioned available members"))
+        XCTAssertEqual(ThreadChatFacts.roomDetails(room: room(members: ["a", "b"], kind: "agent", botID: "b"), bots: [alpha, beta], threadID: "room-thread").last,
+                       .init(label: "Current Default Reply Policy", value: "Beta (when available)"))
+        XCTAssertEqual(ThreadChatFacts.roomDetails(room: room(members: ["a"], kind: "future-policy"), bots: [alpha], threadID: "room-thread").last,
+                       .init(label: "Current Default Reply Policy", value: "Unrecognized reply configuration"))
+
+        let missing = ThreadChatFacts.roomDetails(room: room(members: ["missing"], kind: "member", botID: "missing"), bots: [], threadID: "room-thread")
+        XCTAssertEqual(missing, [
+            .init(label: "Current Room Members", value: "Unavailable member"),
+            .init(label: "Current Default Reply Policy", value: "Unavailable configured member")
+        ])
+        let ambiguous = ThreadChatFacts.roomDetails(room: room(members: ["a"], kind: "member", botID: "a"), bots: [alpha, alpha], threadID: "room-thread")
+        XCTAssertEqual(ambiguous, [
+            .init(label: "Current Room Members", value: "Unavailable member"),
+            .init(label: "Current Default Reply Policy", value: "Unavailable configured member")
+        ])
+        XCTAssertEqual(ThreadChatFacts.roomDetails(room: room(members: ["a", "a"], kind: "everyone"), bots: [alpha], threadID: "room-thread").first,
+                       .init(label: "Current Room Members", value: "Unavailable (duplicate membership)"))
+        XCTAssertTrue(ThreadChatFacts.roomDetails(room: room(members: ["a"], kind: "everyone"), bots: [alpha], threadID: "Room-thread").isEmpty)
+        XCTAssertEqual(ThreadChatFacts.roomDetails(room: room(members: ["a"], kind: "everyone", thread: "nested-thread"), bots: [alpha], threadID: "nested-thread").count, 2)
+        let unrelated = Room(id: "another-room", threadId: "another-thread", name: "Other", memberIds: ["a"],
+                             defaultResponder: .init(kind: "everyone"), bulletin: "", unread: false, createdAt: 1)
+        XCTAssertTrue(ThreadChatFacts.roomDetails(room: unrelated, bots: [alpha], threadID: "room-thread").isEmpty)
+        var active = room(members: ["a"], kind: "member", botID: "a")
+        var mainTask = task()
+        mainTask.threadId = active.threadId
+        active.tasks = [mainTask]
+        XCTAssertEqual(ThreadChatFacts.roomDetails(room: active, bots: [alpha], threadID: active.threadId).last?.value,
+                       "Alpha (when available)")
+        var duplicateThread = room(members: ["a"], kind: "everyone", thread: "nested-thread")
+        var repeatedTask = task()
+        repeatedTask.threadId = "nested-thread"
+        duplicateThread.tasks?.append(repeatedTask)
+        XCTAssertTrue(ThreadChatFacts.roomDetails(room: duplicateThread, bots: [alpha], threadID: "nested-thread").isEmpty)
+        let composed = try bot("Café", "Accent")
+        XCTAssertEqual(ThreadChatFacts.roomDetails(
+            room: room(members: ["Cafe\u{301}"], kind: "everyone"), bots: [composed], threadID: "room-thread"
+        ).first?.value, "Unavailable member")
+        let many = try (0..<8).map { try bot("id\($0)", "Name\($0)") }
+        let bounded = ThreadChatFacts.roomDetails(
+            room: room(members: (0..<8).map { "id\($0)" }, kind: "everyone"), bots: many, threadID: "room-thread"
+        )
+        XCTAssertEqual(bounded.first?.value, "Name0, Name1, Name2, Name3, Name4, Name5, +2 more")
+        let sameName = try bot("c", "Alpha")
+        let nameAmbiguity = ThreadChatFacts.roomDetails(
+            room: room(members: ["a", "c"], kind: "member", botID: "a"), bots: [alpha, sameName], threadID: "room-thread"
+        )
+        XCTAssertEqual(nameAmbiguity.first?.value, "Ambiguous member name, Ambiguous member name")
+        XCTAssertEqual(nameAmbiguity.last?.value, "Ambiguous configured member")
+    }
+
     func testMessageCaptionShowsTimeAndToolWithoutTheLog() {
         XCTAssertEqual(
             ThreadChatFacts.messageCaption(role: .user, speakerName: "ignored", time: "3:42 PM", toolName: nil, toolDuration: nil),
