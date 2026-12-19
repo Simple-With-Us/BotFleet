@@ -15245,6 +15245,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         ];
         const tails = store.messagesTails(allThreadIds, limit);
         return json(res, 200, {
+          supportsScopedRecordingReview: true,
           bots: store.bots.map((bot) => {
             const tail = tails.get(bot.threadId) ?? store.messagesTail(bot.threadId, limit);
             return {
@@ -15270,6 +15271,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         });
       }
       return json(res, 200, {
+        supportsScopedRecordingReview: true,
         bots: store.bots.map((bot) => ({
           ...publicBotHead(bot, store.activeLeafTransient(bot.threadId)),
           ...messagePage(bot.threadId, undefined),
@@ -15337,9 +15339,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             !store.activePathIds(threadId).has(messageId) || !sameRecordingReview(message.recordingReview, edit.expectedReview)) {
           return json(res, 409, { error: "this recording or its review changed" });
         }
-        const updated = store.patchMessage(threadId, messageId, {
-          recordingReview: { correction: edit.correction, comment: edit.comment, updatedAt: Date.now() },
-        });
+        const review = recordingReview(message.recordingReview, edit);
+        if (!review) return json(res, 409, { error: "this recording or its review changed" });
+        const updated = store.patchMessage(threadId, messageId, { recordingReview: review });
         if (!updated) return json(res, 409, { error: "this recording changed" });
         return json(res, 200, { message: updated });
       }
