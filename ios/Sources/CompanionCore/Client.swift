@@ -2027,6 +2027,39 @@ public struct CompanionClient: Sendable {
     ) async throws -> SendMessageResult {
         guard UUID(uuidString: requestID) != nil,
               let text = ScopedConversationActions.editedText(text) else { throw APIError.badURL }
+        if let room = target.audience {
+            struct Selection: Encodable {
+                let text, threadId, replyToId, expectedReplyLeafId, idempotencyKey: String
+                let expectedMemberIds: [String]
+                let expectedResponder: GroupResponder
+                let expectedCreatedAt: Double
+                let expectedSourceSHA256: String
+            }
+            struct Reference: Decodable {
+                let clientNonce, replyToId: String
+            }
+            let selection = Selection(
+                text: text, threadId: target.threadID, replyToId: target.sourceID,
+                expectedReplyLeafId: target.leafID, idempotencyKey: requestID, expectedMemberIds: room.memberIDs,
+                expectedResponder: room.responder, expectedCreatedAt: room.createdAt, expectedSourceSHA256: target.sourceSHA256
+            )
+            let request = try makeRequest("POST", "/api/groups/\(room.id)/messages", encodedBody: ["roomReply": selection])
+            try Task.checkCancellation()
+            let (data, response) = try await perform(request, followsRedirects: false)
+            let unconfirmed = APIError.transport("The computer did not confirm the Room reply.")
+            guard let http = response as? HTTPURLResponse, let url = request.url,
+                  http.url?.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) == true else { throw unconfirmed }
+            if (400...599).contains(http.statusCode) { try Self.check(response, data) }
+            guard http.statusCode == 202, let result = try? JSONDecoder().decode(SendMessageResult.self, from: data),
+                  let reference = try? JSONDecoder().decode(Reference.self, from: data),
+                  reference.clientNonce.utf8.elementsEqual(requestID.utf8),
+                  reference.replyToId.utf8.elementsEqual(target.sourceID.utf8),
+                  result.ok == true, result.ignored == nil, result.queued != true, result.steered != true,
+                  result.queueId == nil, let id = result.messageId, ScopedConversationActions.isID(id),
+                  id != target.sourceID, id != target.leafID,
+                  result.threadId?.utf8.elementsEqual(target.threadID.utf8) == true else { throw unconfirmed }
+            return result
+        }
         let request = try makeRequest("POST", "/api/bots/\(target.botID)/messages", body: [
             "text": text, "threadId": target.threadID, "replyToId": target.sourceID,
             "expectedReplyLeafId": target.leafID, "idempotencyKey": requestID
