@@ -1603,9 +1603,11 @@ public actor NativeCompanionServer {
                     let supportsDirectConversationSend: Bool?
                     let nativeChatTextOnly: Bool?
                     let supportsNativeBotProfile: Bool?
+                    let supportsNativeTextFileSend: Bool?
                 }
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
+                let hasFileStore = await database.nativeMacQueueAttachmentStore() != nil
                 var windowAuthorization: NativeApprovalAuthorization?
                 if let nativeChat {
                     Self.projectPairedBusy(await nativeChat.activeDestinations(), into: &fleet)
@@ -1625,7 +1627,8 @@ public actor NativeCompanionServer {
                 return .json(200, FleetEnvelope(
                     bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true,
                     supportsDirectConversationSend: pairedWrites, nativeChatTextOnly: pairedWrites,
-                    supportsNativeBotProfile: pairedWrites
+                    supportsNativeBotProfile: pairedWrites,
+                    supportsNativeTextFileSend: hasFileStore ? pairedWrites : nil
                 )).requiringWindowAuthorization(windowAuthorization)
             } catch {
                 return .error(500, "failed_to_load_fleet")
@@ -1727,7 +1730,9 @@ public actor NativeCompanionServer {
                 return await handleCancelNativeWait(id: waitId)
             }
             if method == "POST", let nativeChat, let route = matchNativeChatRoute(path) {
-                return await handleNativeChatRoute(route, request: request, deviceID: device.id, broker: nativeChat)
+                return await handleNativeChatRoute(
+                    route, request: request, deviceID: device.id, broker: nativeChat, acceptedByListener: generation
+                )
             }
             if let threadRoute = matchThreadRoute(method: method, path: path) {
                 return await handleThreadRoute(threadRoute, request: request)
@@ -2706,6 +2711,7 @@ public actor NativeCompanionServer {
 
     private enum NativeChatRoute {
         case sendBot(String, task: String?)
+        case sendTextFile(String)
         case sendRoom(String)
         case stopBot(String)
         case stopRoom(String)
@@ -2729,6 +2735,7 @@ public actor NativeCompanionServer {
 
         static let threadID = Self(stringValue: "threadId")
         static let text = Self(stringValue: "text")
+        static let textFileBase64 = Self(stringValue: "textFileBase64")
         static let requestID = Self(stringValue: "idempotencyKey")
         static let pinnedMessageID = Self(stringValue: "pinnedMessageId")
         static let expectedPinnedMessageID = Self(stringValue: "expectedPinnedMessageId")
@@ -2785,6 +2792,42 @@ public actor NativeCompanionServer {
         }
     }
 
+    private struct NativeTextFileBody: Decodable {
+        let threadID: String
+        let text: String
+        let requestID: String
+        let file: NativePairedTextFile
+
+        init(from decoder: Decoder) throws {
+            let fields = try NativeChatBodyKey.decodeFields(
+                decoder, allowing: .threadID, .text, .requestID, .textFileBase64
+            )
+            threadID = try fields.decode(String.self, forKey: .threadID)
+            text = try fields.decode(String.self, forKey: .text)
+            requestID = try fields.decode(String.self, forKey: .requestID)
+            let encoded = try fields.decode(String.self, forKey: .textFileBase64)
+            guard NativeCompanionServer.isValidPairedChatIdentifier(threadID),
+                  NativeCompanionServer.isValidPairedRequestID(requestID),
+                  ConversationImage.isRouteID(threadID), ConversationImage.isRouteID(requestID),
+                  text.utf8.count <= CompanionFieldLimits.messageContent,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !text.utf8.contains(0), !text.contains("<attached-"),
+                  encoded.utf8.count <= 4 * ((NativePairedTextFile.maxBytes + 2) / 3),
+                  let data = Data(base64Encoded: encoded),
+                  data.base64EncodedString().utf8.elementsEqual(encoded.utf8),
+                  let file = NativePairedTextFile(data: data)
+            else { throw NativeCompanionChat.Failure.invalidPrompt }
+            self.file = file
+        }
+    }
+
+    private struct NativeTextFileReceipt: Encodable {
+        let ok = true
+        let threadId: String
+        let messageId: String
+        let textFileBytes: Int
+    }
+
     private struct NativeChatStopBody: Decodable {
         let threadID: String
 
@@ -2809,6 +2852,7 @@ public actor NativeCompanionServer {
         }
         switch (parts[2], parts[4]) {
         case ("bots", "messages"): return .sendBot(id, task: nil)
+        case ("bots", "send-text-file"): return .sendTextFile(id)
         case ("groups", "messages"): return .sendRoom(id)
         case ("bots", "interrupt"): return .stopBot(id)
         case ("groups", "interrupt"): return .stopRoom(id)
@@ -2833,7 +2877,8 @@ public actor NativeCompanionServer {
     }
 
     private func handleNativeChatRoute(
-        _ route: NativeChatRoute, request: CompanionHTTPRequest, deviceID: String, broker: NativeCompanionChat
+        _ route: NativeChatRoute, request: CompanionHTTPRequest, deviceID: String, broker: NativeCompanionChat,
+        acceptedByListener generation: UInt64?
     ) async -> CompanionHTTPResponse {
         guard let data = request.body else { return .error(400, "A JSON object is required.") }
         do {
@@ -2842,6 +2887,33 @@ public actor NativeCompanionServer {
             let sendBody: NativeChatSendBody?
             let stopDestination: NativeCompanionChat.Destination?
             switch route {
+            case .sendTextFile:
+                guard generation == nil || generation == activeListenerGeneration,
+                      request.queryItems.isEmpty, data.count <= 245_760,
+                      request.headerValue(for: "transfer-encoding") == nil,
+                      let contentType = request.headerValue(for: "content-type"),
+                      ChatAttachments.normalizeMIME(contentType) == "application/json"
+                else { return .error(400, "A bounded text file message is required.") }
+                let body = try decoder.decode(NativeTextFileBody.self, from: data)
+                let authorization = actionAuthorization(for: deviceID)
+                let destination = try await nativeChatDestination(route, threadID: body.threadID)
+                guard authorization.isAuthorized, approvalAuthorizations[deviceID] === authorization,
+                      authenticatedDevice(request)?.id == deviceID,
+                      generation == nil || generation == activeListenerGeneration else {
+                    return .error(401, "Pair this device again.")
+                }
+                let receipt = try await broker.submit(
+                    destination, text: body.text, requestID: body.requestID, deviceID: deviceID,
+                    authorization: authorization, textFile: body.file
+                )
+                guard authorization.isAuthorized, approvalAuthorizations[deviceID] === authorization,
+                      authenticatedDevice(request)?.id == deviceID,
+                      generation == nil || generation == activeListenerGeneration else {
+                    return .error(401, "Pair this device again.")
+                }
+                return .json(200, NativeTextFileReceipt(
+                    threadId: receipt.threadId, messageId: receipt.messageId, textFileBytes: body.file.data.count
+                ))
             case .sendBot, .sendRoom:
                 let body = try decoder.decode(NativeChatSendBody.self, from: data)
                 guard let selectedThreadID = body.threadID ?? route.detachedThreadID else {
@@ -2911,6 +2983,10 @@ public actor NativeCompanionServer {
         _ route: NativeChatRoute, threadID: String
     ) async throws -> NativeCompanionChat.Destination {
         switch route {
+        case .sendTextFile(let id):
+            let bot = try await nativeChatBot(id)
+            guard bot.threadId.utf8.elementsEqual(threadID.utf8) else { throw ChatRouteFailure.threadMismatch }
+            return try await ownedBotChat(id: id, threadID: threadID)
         case .sendBot(let id, let task):
             let bot = try await nativeChatBot(id)
             if let task {
@@ -3946,14 +4022,27 @@ public actor NativeCompanionServer {
         let method = String(tokens[0])
         let path = String(tokens[1])
 
+        let isFileSend = path.split(separator: "?", maxSplits: 1).first?.hasSuffix("/send-text-file") == true
+        var sawLength = false
+        var fieldNames = Set<String>()
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
                 let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                if isFileSend {
+                    guard !key.isEmpty, fieldNames.insert(key.lowercased()).inserted,
+                          key.lowercased() != "transfer-encoding" else { return nil }
+                    if key.lowercased() == "content-length" {
+                        guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }),
+                              Int(value) == bodyData.count else { return nil }
+                        sawLength = true
+                    }
+                }
                 headers[key] = value
-            }
+            } else if isFileSend { return nil }
         }
+        guard !isFileSend || (sawLength && data.count <= Self.maxRequestBytes) else { return nil }
         return CompanionHTTPRequest(
             method: method,
             path: path,
