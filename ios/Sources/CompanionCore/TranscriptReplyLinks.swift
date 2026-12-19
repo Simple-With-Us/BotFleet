@@ -241,8 +241,10 @@ public extension CompanionState {
         guard visible.contains(where: { $0.replyToId != nil }), let thread = messages.index(forKey: threadID),
               messages[thread].key.utf8.elementsEqual(threadID.utf8) else { return TranscriptReplyLinks() }
         let bot = bots.first { $0.threadId.utf8.elementsEqual(threadID.utf8) }
+        let room = rooms.first { $0.threadId.utf8.elementsEqual(threadID.utf8) && $0.supportsScopedRoomReplies == true }
+        if bot != nil && room != nil { return TranscriptReplyLinks() }
         return TranscriptReplyLinks(visible: visible, stored: messages[thread].value,
-                                    hostedBot: conversationBranchesSupported && bot != nil,
-                                    activeLeaf: bot?.activeLeafId, hasMore: hasMore[threadID] == true)
+                                    hostedBot: conversationBranchesSupported && (bot != nil || room != nil),
+                                    activeLeaf: bot?.activeLeafId ?? room?.activeLeafId, hasMore: hasMore[threadID] == true)
     }
 }
