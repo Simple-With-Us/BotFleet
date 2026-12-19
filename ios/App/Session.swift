@@ -3755,12 +3755,17 @@ final class Session: ObservableObject {
         let scope: ConversationAttachment.TranscriptScope
         switch target.owner {
         case .bot(let id):
-            guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+            let bots = state.bots.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard bots.count == 1, let bot = bots.first,
                   (state.viewingThreadId(forBotId: id) ?? bot.threadId).utf8.elementsEqual(target.threadID.utf8)
             else { return false }
-            scope = bot.threadId.utf8.elementsEqual(target.threadID.utf8)
-                ? .primary(activeLeafID: bot.activeLeafId) : .roomOrRetained
-        case .room:
+            let primary = bot.threadId.utf8.elementsEqual(target.threadID.utf8)
+            let tasks = bot.tasks?.filter { $0.threadId.utf8.elementsEqual(target.threadID.utf8) } ?? []
+            guard tasks.count <= 1, primary || tasks.count == 1 else { return false }
+            scope = primary ? .primary(activeLeafID: bot.activeLeafId) : .roomOrRetained
+        case .room(let id):
+            let rooms = state.rooms.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard rooms.count == 1, rooms.first?.threadId.utf8.elementsEqual(target.threadID.utf8) == true else { return false }
             scope = .roomOrRetained
         }
         return file.isCurrent(in: state, scope: scope)
@@ -3777,32 +3782,33 @@ final class Session: ObservableObject {
 
     struct DocumentFeedbackTarget: Hashable, Identifiable {
         fileprivate let transcript: TranscriptTarget
-        fileprivate let messageID: String
+        fileprivate let file: ConversationAttachment
+        fileprivate let prompt: Data
         let attachment: DocumentFeedbackAttachment
         var id: Self { self }
     }
 
     func documentFeedbackTarget(
-        for chat: Chat, threadID: String, messageID: String, attachment: DocumentFeedbackAttachment
+        for chat: Chat, threadID: String, message: Message, attachment: DocumentFeedbackAttachment
     ) -> DocumentFeedbackTarget? {
-        guard let transcript = transcriptTarget(for: chat, threadID: threadID) else { return nil }
-        let target = DocumentFeedbackTarget(transcript: transcript, messageID: messageID, attachment: attachment)
+        guard let transcript = transcriptTarget(for: chat, threadID: threadID),
+              let prompt = message.text, attachment.isReferenced(in: message),
+              let file = ConversationAttachment(threadID: threadID, message: message, path: attachment.path)
+        else { return nil }
+        let target = DocumentFeedbackTarget(
+            transcript: transcript, file: file, prompt: Data(prompt.utf8), attachment: attachment
+        )
         return isCurrentDocumentFeedback(target) ? target : nil
     }
 
     func isCurrentDocumentFeedback(_ target: DocumentFeedbackTarget) -> Bool {
         let transcript = target.transcript
-        // A route change can briefly leave a previous host's transcript on
-        // screen. Require this pairing's hydrated roster and exact row.
-        guard isCurrentTranscript(transcript), transcriptExportRosterAuthority == transcript.route.authority else {
-            return false
-        }
-        if case .bot(let id) = transcript.owner {
-            guard let bot = state.bot(id),
-                  (state.viewingThreadId(forBotId: id) ?? bot.threadId) == transcript.threadID else { return false }
-        }
-        guard let message = state.visibleTranscript(forThread: transcript.threadID).first(where: { $0.id == target.messageID })
-        else { return false }
+        // Recheck the hydrated pairing and the exact visible branch on both
+        // sides of the read. A changed prompt invalidates any passage offsets.
+        guard isCurrentConversationAttachment(target.file, in: transcript),
+              let message = state.transcript(forThread: transcript.threadID).first(where: {
+                  $0.id.utf8.elementsEqual(target.file.messageID.utf8)
+              }), message.text?.utf8.elementsEqual(target.prompt) == true else { return false }
         return target.attachment.isReferenced(in: message)
     }
 
@@ -3811,13 +3817,15 @@ final class Session: ObservableObject {
         let transcript = target.transcript
         switch transcript.owner {
         case .bot(let id):
-            guard let bot = state.bot(id), bot.supportsFileComments == true, !bot.isOff,
-                  bot.tasks?.contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil }) != true
+            guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  bot.supportsFileComments == true, !bot.isOff,
+                  bot.tasks?.contains(where: { $0.threadId.utf8.elementsEqual(transcript.threadID.utf8) && $0.archivedAt != nil }) != true
             else { return nil }
-            return bot.threadId == transcript.threadID ? .activeBot(id) : .retainedBot(id)
+            return bot.threadId.utf8.elementsEqual(transcript.threadID.utf8) ? .activeBot(id) : .retainedBot(id)
         case .room(let id):
-            guard let room = state.rooms.first(where: { $0.id == id }), room.supportsFileComments == true,
-                  room.tasks?.contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil }) != true
+            guard let room = state.rooms.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  room.supportsFileComments == true,
+                  room.tasks?.contains(where: { $0.threadId.utf8.elementsEqual(transcript.threadID.utf8) && $0.archivedAt != nil }) != true
             else { return nil }
             return .room(id)
         }
@@ -3829,7 +3837,7 @@ final class Session: ObservableObject {
 
     func loadDocumentFeedbackText(in target: DocumentFeedbackTarget) async throws -> String {
         guard isCurrentDocumentFeedback(target), let client else { throw CancellationError() }
-        let text = try await client.documentText(for: target.attachment)
+        let text = try await client.documentText(for: target.attachment, in: target.file)
         guard isCurrentDocumentFeedback(target) else { throw CancellationError() }
         return text
     }

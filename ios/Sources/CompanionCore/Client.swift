@@ -1400,34 +1400,27 @@ public struct CompanionClient: Sendable {
         return ChatAttachments.isRenderableImageName(String(name))
     }
 
-    /// Fetch only the generated attachment ID through the paired API. Read
-    /// a bounded stream even if a response omits or misstates its length.
-    public func documentText(for attachment: DocumentFeedbackAttachment) async throws -> String {
-        var request = try makeRequest("GET", attachment.fetchPath)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        let (bytes, response) = try await session.bytes(for: request, delegate: DocumentFeedbackRedirectPolicy())
-        guard let http = response as? HTTPURLResponse, http.url == request.url else { throw APIError.badURL }
-        try Self.check(http, Data())
-        guard http.statusCode == 200, attachment.acceptsContentType(http.mimeType) else {
-            throw DocumentFeedbackError.notText
-        }
-        guard http.expectedContentLength <= Int64(DocumentFeedbackAttachment.maxBytes) else {
-            throw DocumentFeedbackError.tooLarge
-        }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < DocumentFeedbackAttachment.maxBytes else { throw DocumentFeedbackError.tooLarge }
-            data.append(byte)
-        }
+    /// Previews and downloads use the same authenticated transcript route.
+    /// A denied read never falls back to looking up the basename alone.
+    public func documentText(
+        for attachment: DocumentFeedbackAttachment, in file: ConversationAttachment
+    ) async throws -> String {
+        guard file.represents(attachment) else { throw ConversationAttachmentError.unavailable }
+        let data = try await readConversationAttachment(file, preview: true, progress: nil)
         return try DocumentFeedbackAttachment.decodeText(data)
+    }
+
+    public func conversationAttachment(
+        _ file: ConversationAttachment,
+        progress: ConversationAttachmentProgressHandler? = nil
+    ) async throws -> Data {
+        try await readConversationAttachment(file, preview: false, progress: progress)
     }
 
     /// Fetch only the exact transcript file. Do not follow a redirect with
     /// the device credential or accept a partial download as a complete file.
-    public func conversationAttachment(
-        _ file: ConversationAttachment,
-        progress: ConversationAttachmentProgressHandler? = nil
+    private func readConversationAttachment(
+        _ file: ConversationAttachment, preview: Bool, progress: ConversationAttachmentProgressHandler?
     ) async throws -> Data {
         var request = try makeRequest("GET", file.fetchPath)
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -1436,12 +1429,14 @@ public struct CompanionClient: Sendable {
         request.setValue(file.contentType, forHTTPHeaderField: "Accept")
         let (bytes, response) = try await session.bytes(for: request, delegate: DocumentFeedbackRedirectPolicy())
         defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse, http.url == request.url,
+        guard let http = response as? HTTPURLResponse, let expectedURL = request.url?.absoluteString,
+              http.url?.absoluteString.utf8.elementsEqual(expectedURL.utf8) == true,
               http.statusCode == 200, http.mimeType?.lowercased() == file.contentType,
               http.value(forHTTPHeaderField: "Content-Range") == nil,
               http.expectedContentLength > 0, http.expectedContentLength <= Int64(ChatAttachments.fileMaxBytes)
         else { throw ConversationAttachmentError.unavailable }
         let size = Int(http.expectedContentLength)
+        if preview, size > DocumentFeedbackAttachment.maxBytes { throw DocumentFeedbackError.tooLarge }
         let sampleInterval = max(64 * 1024, size / 100)
         var nextSample = sampleInterval
         try Task.checkCancellation()

@@ -16,6 +16,12 @@ struct DocumentFeedbackTests {
         try #require(DocumentFeedbackAttachment.referenced(in: prompt(path)).first)
     }
 
+    private func conversationFile(role: Message.Role = .user) throws -> ConversationAttachment {
+        var message = Message(id: "message-id", role: role, kind: .text, at: 1)
+        message.text = prompt(path)
+        return try #require(ConversationAttachment(threadID: "thread-id", message: message, path: path))
+    }
+
     @Test func readsOnlyGeneratedTextIDsFromFileTags() throws {
         let file = try attachment()
         #expect(file.path == path)
@@ -189,18 +195,54 @@ struct DocumentFeedbackTests {
         defer { session.invalidateAndCancel() }
         let literal = "\u{FEFF} <script>literal text</script>\r\n😀"
         DocumentFeedbackRequest.reset(contentType: "text/plain; charset=utf-8", data: Data(literal.utf8))
-        let text = try await client.documentText(for: file)
+        let savedFile = try conversationFile()
+        let text = try await client.documentText(for: file, in: savedFile)
         #expect(text.utf8.elementsEqual(literal.utf8))
         let capture = try #require(DocumentFeedbackRequest.captured().first)
-        #expect(capture.path == file.fetchPath)
+        #expect(capture.url == URL(string: "http://127.0.0.1:8810/api/threads/thread-id/messages/message-id/attachments/\(name)"))
         #expect(capture.authorization == "Bearer fixture-only")
+        #expect(capture.method == "GET")
+        #expect(capture.contentRange == nil)
+        #expect(capture.contentLength == literal.utf8.count)
 
         DocumentFeedbackRequest.reset(contentType: "text/html", data: Data(literal.utf8))
-        await #expect(throws: DocumentFeedbackError.self) { try await client.documentText(for: file) }
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
         DocumentFeedbackRequest.reset(contentType: "text/plain", data: Data([0, 0xFF]))
-        await #expect(throws: DocumentFeedbackError.self) { try await client.documentText(for: file) }
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
         DocumentFeedbackRequest.reset(contentType: "text/plain", data: Data(repeating: 97, count: DocumentFeedbackAttachment.maxBytes + 1))
-        await #expect(throws: DocumentFeedbackError.self) { try await client.documentText(for: file) }
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
+        DocumentFeedbackRequest.reset(status: 206, contentType: "text/plain", data: Data(literal.utf8))
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
+        DocumentFeedbackRequest.reset(contentType: "text/plain", data: Data(literal.utf8), contentRange: "bytes 0-1/2")
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
+        DocumentFeedbackRequest.reset(contentType: "text/plain", data: Data(literal.utf8), contentLength: DocumentFeedbackAttachment.maxBytes + 1)
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
+        DocumentFeedbackRequest.reset(contentType: "text/plain", data: Data(literal.utf8), contentLength: 0)
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
+        DocumentFeedbackRequest.reset(
+            status: 302, contentType: "text/plain", data: Data(literal.utf8),
+            redirectURL: URL(string: "https://example.invalid/\(name)")
+        )
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: savedFile) }
+        #expect(DocumentFeedbackRequest.captured().count == 1)
+        #expect(DocumentFeedbackRequest.captured().first?.url == URL(string: "http://127.0.0.1:8810/api/threads/thread-id/messages/message-id/attachments/\(name)"))
+    }
+
+    @Test func refusesUnpairedOrNonUserConversationFileBeforeSending() async throws {
+        let file = try attachment()
+        let (client, session) = buildClient()
+        defer { session.invalidateAndCancel() }
+
+        DocumentFeedbackRequest.reset()
+        let otherPath = "/different/root/attachments/\(name)"
+        let sameBasename = try #require(DocumentFeedbackAttachment.referenced(in: prompt(otherPath)).first)
+        let savedFile = try conversationFile()
+        await #expect(throws: (any Error).self) { try await client.documentText(for: sameBasename, in: savedFile) }
+        #expect(DocumentFeedbackRequest.captured().isEmpty)
+
+        let botFile = try conversationFile(role: .bot)
+        await #expect(throws: (any Error).self) { try await client.documentText(for: file, in: botFile) }
+        #expect(DocumentFeedbackRequest.captured().isEmpty)
     }
 
     private func buildClient() -> (CompanionClient, URLSession) {
@@ -218,23 +260,31 @@ struct DocumentFeedbackTests {
 private final class DocumentFeedbackRequest: URLProtocol {
     struct Capture {
         let method: String?
-        let path: String
+        let url: URL
         let authorization: String?
         let body: Data
+        let contentRange: String?
+        let contentLength: Int?
     }
 
     private static let lock = NSLock()
     private static var captures: [Capture] = []
     private static var status = 200
     private static var contentType = "application/json"
+    private static var contentRange: String?
+    private static var contentLength: Int?
+    private static var redirectURL: URL?
     private static var data = Data(#"{"ok":true}"#.utf8)
 
-    static func reset(status: Int = 200, contentType: String = "application/json", data: Data = Data(#"{"ok":true}"#.utf8)) {
+    static func reset(status: Int = 200, contentType: String = "application/json", data: Data = Data(#"{"ok":true}"#.utf8), contentRange: String? = nil, contentLength: Int? = nil, redirectURL: URL? = nil) {
         lock.withLock {
             captures = []
             self.status = status
             self.contentType = contentType
             self.data = data
+            self.contentRange = contentRange
+            self.contentLength = contentLength
+            self.redirectURL = redirectURL
         }
     }
 
@@ -245,14 +295,22 @@ private final class DocumentFeedbackRequest: URLProtocol {
 
     override func startLoading() {
         guard let url = request.url else { return }
-        let (response, data) = Self.lock.withLock {
+        let (response, data, redirectURL) = Self.lock.withLock {
             Self.captures.append(Capture(
-                method: request.httpMethod, path: url.path,
-                authorization: request.value(forHTTPHeaderField: "Authorization"), body: readBody()
+                method: request.httpMethod, url: url,
+                authorization: request.value(forHTTPHeaderField: "Authorization"), body: readBody(),
+                contentRange: Self.contentRange, contentLength: Self.contentLength ?? Self.data.count
             ))
+            var headers = ["Content-Type": Self.contentType, "Content-Length": String(Self.contentLength ?? Self.data.count)]
+            if let range = Self.contentRange { headers["Content-Range"] = range }
+            if let redirect = Self.redirectURL { headers["Location"] = redirect.absoluteString }
             return (HTTPURLResponse(
-                url: url, statusCode: Self.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": Self.contentType]
-            )!, Self.data)
+                url: url, statusCode: Self.status, httpVersion: "HTTP/1.1", headerFields: headers
+            )!, Self.data, Self.redirectURL)
+        }
+        if let redirectURL {
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: redirectURL), redirectResponse: response)
+            return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
