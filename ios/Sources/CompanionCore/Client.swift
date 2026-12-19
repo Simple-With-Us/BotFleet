@@ -2031,7 +2031,7 @@ public struct CompanionClient: Sendable {
               idempotencyKey.utf8.count <= 200, ConversationImage.isRouteID(idempotencyKey) else {
             throw APIError.badURL
         }
-        guard text.utf8.count <= CompanionFieldLimits.messageContent else {
+        guard text.utf8.count <= NativePairedTextFile.maxCaptionBytes else {
             throw NativePairedTextFileInputError.promptTooLong
         }
         guard !text.utf8.contains(0), !text.contains("<attached-"),
