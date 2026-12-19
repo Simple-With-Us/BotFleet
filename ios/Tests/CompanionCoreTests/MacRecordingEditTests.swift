@@ -114,6 +114,30 @@ struct MacRecordingEditTests {
         #expect(MacRecordingTranscript(target: target, state: state) == nil)
     }
 
+    @Test func nativeRecordingEditorRequiresTheCurrentRecordingAndNeverUsesAHostedOrigin() throws {
+        let target = target(host: .nativeThisMac)
+        var row = recording()
+        row.recording?.path = "/api/attachments/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.wav"
+        let edit = try #require(MacRecordingEdit(message: row, target: target))
+        #expect(edit.origin == nil)
+        let raw = ##"{"id":"bot","threadId":"conversation","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}"##
+        var bot = try JSONDecoder().decode(Bot.self, from: Data(raw.utf8))
+        var state = CompanionState()
+        state.hydrate(Fleet(bots: [bot], groups: [], usesChronologicalTranscript: true))
+        state.messages[target.threadId] = [row]
+        let current = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(current.message(for: edit.reference, editing: true)?.id == row.id)
+        var replacement = row
+        replacement.text = "Changed message"
+        #expect(!edit.matches(target: target, message: replacement))
+        bot.activeLeafId = "sibling"
+        state.bots = [bot]
+        state.messages[target.threadId] = [row, Message(id: "sibling", role: .user, kind: .text, at: 2)]
+        let other = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(other.message(for: edit.reference, editing: true) == nil)
+        #expect(other.message(for: edit.reference, editing: false)?.id == row.id)
+    }
+
     @Test func editorRequiresExactRecordedRowAndConnection() throws {
         let target = target()
         var row = recording()

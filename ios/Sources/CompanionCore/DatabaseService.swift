@@ -2412,6 +2412,161 @@ public actor DatabaseService {
         }
     }
 
+    /// Resolve the imported branch from the store before the editor opens.
+    /// A native chronological page need not include its selected leaf.
+    func checkNativeRecordingEdit(_ edit: MacRecordingEdit, legacyImport: NativeLegacyStoreImport) throws {
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN DEFERRED TRANSACTION;")
+        defer { try? execute(sql: "ROLLBACK;") }
+        _ = try verifiedRecording(edit, legacyImport: legacyImport)
+    }
+
+    private func verifiedRecording(
+        _ edit: MacRecordingEdit, legacyImport: NativeLegacyStoreImport?
+    ) throws -> StoredTranscriptMessage {
+        let changed = NativeRecordingReviewError.changed
+        let target = edit.reference.target
+        let id = edit.reference.messageID
+        guard target.address.host == .nativeThisMac, edit.origin == nil else { throw changed }
+        guard legacyImport?.canRetainRecordingEdits != false else {
+            throw NativeRecordingReviewError.importPending
+        }
+        guard try ownsRecording(edit.reference),
+              let record = try loadMessage(id: id), record.id.utf8.elementsEqual(id.utf8),
+              record.threadId.utf8.elementsEqual(target.threadId.utf8),
+              record.role == "user", record.kind == "text",
+              let current = NativeDesktopFleetSource.message(from: record),
+              edit.matches(target: target, message: current) else { throw changed }
+        // Display tolerates old malformed fields. Editing must never
+        // mistake an unreadable review for a missing one.
+        let payload = StoredTranscriptMessage(record)
+        guard let raw = payload.isLegacyEnvelope ? record.content : record.metadataJSON,
+              let fields = try? JSONDecoder().decode(RecordingFields.self, from: Data(raw.utf8)),
+              fields.hidden != true, fields.queued != true, fields.queueId != id,
+              MacRecordingEdit.sameReview(fields.recordingReview, edit.expectedReview) else { throw changed }
+        return payload
+    }
+
+    /// Save a correction on the same recorded turn the person reviewed.
+    /// Import, branch selection and owner metadata can all change on a
+    /// second connection while an editor is open.
+    func saveNativeRecordingReview(
+        _ edit: MacRecordingEdit, correction: String, comment: String,
+        legacyImport: NativeLegacyStoreImport? = nil
+    ) throws -> RecordingReview {
+        let changed = NativeRecordingReviewError.changed
+        let target = edit.reference.target
+        let id = edit.reference.messageID
+        guard target.address.host == .nativeThisMac, edit.origin == nil,
+              edit.canSave(correction: correction, comment: comment) else { throw changed }
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let payload = try verifiedRecording(edit, legacyImport: legacyImport)
+            let stamp = max((Date().timeIntervalSince1970 * 1000).rounded(.down), (edit.expectedReview?.updatedAt ?? 0) + 1)
+            let saved = RecordingReview(correction: correction, comment: comment, updatedAt: stamp)
+            guard edit.accepts(saved) else { throw changed }
+            let encoded = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
+            let column = payload.isLegacyEnvelope ? "content" : "metadata_json"
+            // Patch only the review, retaining unknown fields. Bind the
+            // encoded JSON as one value, including any escaped control bytes.
+            let sql = """
+                UPDATE messages
+                SET \(column) = json_set(\(column), '$.recordingReview',
+                    json_patch(CASE WHEN json_type(\(column), '$.recordingReview') = 'object'
+                                    THEN \(column) -> '$.recordingReview' ELSE '{}' END, json(?3)))
+                WHERE id = ?1 AND thread_id = ?2 AND json_valid(\(column))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM json_tree(\(column))
+                      WHERE typeof(key) = 'text' GROUP BY parent, key HAVING COUNT(*) > 1
+                  );
+                """
+            try Task.checkCancellation()
+            try withBoundTextStatement(sql, [id, target.threadId, encoded]) { statement in
+                guard let db, sqlite3_step(statement) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw changed }
+            }
+            guard let updated = try loadMessage(id: id), let message = NativeDesktopFleetSource.message(from: updated),
+                  edit.matchesRecording(message), MacRecordingEdit.sameReview(message.recordingReview, saved)
+            else { throw changed }
+            try Task.checkCancellation()
+            try execute(sql: "COMMIT;")
+            return saved
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private struct RecordingFields: Decodable {
+        let recording: IncomingRecording
+        let recordingReview: RecordingReview?
+        let hidden: Bool?
+        let queued: Bool?
+        let queueId: String?
+    }
+
+    private func ownsRecording(_ reference: MacSavedRecording) throws -> Bool {
+        let threadID = reference.target.threadId
+        guard let owner = try companionConversationOwners(threadIDs: [threadID])[Data(threadID.utf8)],
+              let thread = try loadThread(id: threadID), thread.id.utf8.elementsEqual(threadID.utf8)
+        else { return false }
+        let tasks: [BotTask]
+        var declaredLeaf: String?
+        switch reference.target.destination {
+        case .bot(let id):
+            guard MacSavedRecording.isRouteID(id), owner.botId?.utf8.elementsEqual(id.utf8) == true,
+                  let record = try loadBot(id: id),
+                  let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)) else { return false }
+            try requireWritableDesktopThread(botId: id, threadId: threadID)
+            tasks = (bot.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(threadID.utf8) }
+            if bot.threadId.utf8.elementsEqual(threadID.utf8) { declaredLeaf = bot.activeLeafId }
+        case .room(let id):
+            guard MacSavedRecording.isRouteID(id), owner.groupId?.utf8.elementsEqual(id.utf8) == true,
+                  let room = try loadNativeRoom(id: id) ?? loadLegacyRoom(id: id),
+                  room.threadId.utf8.elementsEqual(threadID.utf8) else { return false }
+            tasks = (room.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(threadID.utf8) }
+        }
+        guard tasks.count <= 1, tasks.first?.archivedAt == nil else { return false }
+        return try recordingIsOnActivePath(reference, declaredLeaf: declaredLeaf)
+    }
+
+    private func recordingIsOnActivePath(_ reference: MacSavedRecording, declaredLeaf: String?) throws -> Bool {
+        let changed = NativeRecordingReviewError.changed
+        let threadID = reference.target.threadId
+        let storedLeaf = try withBoundTextStatement("""
+            SELECT DISTINCT active_leaf_id FROM messages
+            WHERE thread_id = ?1 AND active_leaf_id IS NOT NULL LIMIT 2;
+            """, [threadID]) { statement -> String? in
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { return nil }
+            guard status == SQLITE_ROW, let bytes = sqlite3_column_text(statement, 0) else { throw changed }
+            let id = String(cString: bytes)
+            guard id.utf8.count == Int(sqlite3_column_bytes(statement, 0)),
+                  sqlite3_step(statement) == SQLITE_DONE else { throw changed }
+            return id
+        }
+        if let storedLeaf, let declaredLeaf, !storedLeaf.utf8.elementsEqual(declaredLeaf.utf8) { return false }
+        guard let leaf = storedLeaf ?? declaredLeaf else {
+            // A linked history without a chosen leaf is ambiguous.
+            return try nativeBotMessageBranch(threadId: threadID) == nil
+        }
+        var seen = Set<Data>()
+        var next: String? = leaf
+        var found = false
+        while let id = next {
+            try Task.checkCancellation()
+            guard !id.isEmpty, !id.utf8.contains(0), seen.insert(Data(id.utf8)).inserted,
+                  let row = try loadMessage(id: id), row.id.utf8.elementsEqual(id.utf8),
+                  row.threadId.utf8.elementsEqual(threadID.utf8) else { return false }
+            if id.utf8.elementsEqual(reference.messageID.utf8) { found = true }
+            if let raw = row.metadataJSON, StoredTranscriptMessage.object(raw) == nil { return false }
+            let parent = StoredTranscriptMessage(row).metadata["parentId"]
+            guard parent == nil || parent is NSNull || parent is String else { return false }
+            next = parent as? String
+        }
+        return found
+    }
+
     /// Change just the local user's emoji on an existing, exactly owned row.
     /// Keep ownership, row verification and the patch under the SQLite write
     /// lock so a second connection cannot move or replace the target between them.
@@ -4608,7 +4763,7 @@ extension DatabaseService {
     private func hasUnfinishedNativeMacSends(botId: String, threadId: String? = nil) throws -> Bool {
         let scope = threadId == nil ? "bot_id = ?" : "bot_id = ? AND thread_id = ?"
         let ids = [botId] + (threadId.map { [$0] } ?? [])
-        return try withNativeMacQueueStatement("""
+        return try withBoundTextStatement("""
             SELECT 1 FROM native_mac_send_queue
             WHERE \(scope) AND \(Self.unfinishedNativeMacSend) LIMIT 1;
             """, ids) { statement in
@@ -4678,7 +4833,7 @@ extension DatabaseService {
     }
 
     private func nativeMacQueueCapacity(excluding id: String = "") throws -> (count: Int64, bytes: Int64) {
-        try withNativeMacQueueStatement("""
+        try withBoundTextStatement("""
             SELECT COUNT(*), COALESCE(SUM(length(CAST(prompt AS BLOB))), 0)
             FROM native_mac_send_queue WHERE \(Self.unfinishedNativeMacSend) AND id <> ?;
             """, [id]) { statement in
@@ -4833,7 +4988,7 @@ extension DatabaseService {
     private func readNativeMacQueue(
         where predicate: String, values: [String] = [], limitOne: Bool = false
     ) throws -> [NativeMacQueueRecord] {
-        try withNativeMacQueueStatement("""
+        try withBoundTextStatement("""
             SELECT id, submission_id, bot_id, thread_id, draft, prompt, digest, attachment_count,
                 enqueued_at, state, failure, outcome, revision
             FROM native_mac_send_queue WHERE \(predicate) ORDER BY sequence\(limitOne ? " LIMIT 1" : "");
@@ -4866,7 +5021,7 @@ extension DatabaseService {
     }
 
     private func changeNativeMacQueue(_ sql: String, _ values: [String]) throws -> Int32 {
-        try withNativeMacQueueStatement(sql, values) { statement in
+        try withBoundTextStatement(sql, values) { statement in
             guard let db, sqlite3_step(statement) == SQLITE_DONE else {
                 throw DatabaseError.stepFailed("Could not update the Mac message queue")
             }
@@ -4874,7 +5029,7 @@ extension DatabaseService {
         }
     }
 
-    private func withNativeMacQueueStatement<Value>(
+    private func withBoundTextStatement<Value>(
         _ sql: String, _ values: [String], run: (OpaquePointer) throws -> Value
     ) throws -> Value {
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
@@ -4885,7 +5040,7 @@ extension DatabaseService {
         defer { sqlite3_finalize(statement) }
         for (index, value) in values.enumerated() {
             guard sqlite3_bind_text(statement, Int32(index + 1), (value as NSString).utf8String, -1, SQLITE_TRANSIENT) == SQLITE_OK
-            else { throw DatabaseError.executionFailed("Could not bind the Mac message queue entry") }
+            else { throw DatabaseError.executionFailed("Could not bind a database statement value") }
         }
         return try run(statement)
     }
