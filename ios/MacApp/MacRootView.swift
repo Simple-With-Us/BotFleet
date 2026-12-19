@@ -2967,6 +2967,7 @@ struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @AppStorage(ComposerReturnKey.defaultsKey) private var returnKeyRaw: String = ComposerReturnKey.defaultValue.rawValue
     @State private var showsCommands = false
+    @State private var lastPromptEdit: MacLastPrompt?
     let target: MacSession.ComposerTarget
     @Binding var inputText: String
     let inputFocus: FocusState<MacConversationInput?>.Binding
@@ -3256,6 +3257,19 @@ struct MacComposerBar: View {
                         .font(.body)
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Message")
+                        .onKeyPress(.upArrow, phases: .down) { press in
+                            guard press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+                                  inputFocus.wrappedValue == .composer, !showsCommands, inputText.isEmpty,
+                                  lastPromptEdit == nil,
+                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true,
+                                  let prompt = session.lastPrompt(for: target) else { return .ignored }
+                            if prompt.edit == nil {
+                                Task { await session.recallLastPrompt(prompt) }
+                            } else {
+                                lastPromptEdit = prompt
+                            }
+                            return .handled
+                        }
                         .focused(inputFocus, equals: .composer)
                         .onKeyPress(phases: .down) { press in
                             guard press.key == .return else { return .ignored }
@@ -3279,6 +3293,9 @@ struct MacComposerBar: View {
                             .accessibilityHidden(true)
                     }
                 }
+            }
+            .sheet(item: $lastPromptEdit) { prompt in
+                MacLastPromptEditor(prompt: prompt)
             }
             .padding(6)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
