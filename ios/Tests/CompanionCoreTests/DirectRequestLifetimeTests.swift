@@ -7,7 +7,7 @@ import Testing
 /// client that received the handle can stop the pending transport.
 private final class PendingLineRequest: DirectLLMStreamTransportProtocol, DirectLLMStreamTaskHandle, @unchecked Sendable {
     enum Delivery { case immediate, delayed }
-    enum Ending { case pending, complete, failed }
+    enum Ending { case pending, complete, failed, done }
     enum FixtureError: Error { case lineReadFailed }
 
     static let request = DirectLLMStreamRequest(
@@ -53,12 +53,18 @@ private final class PendingLineRequest: DirectLLMStreamTransportProtocol, Direct
                 stream.yield("data: malformed payload")
                 stream.yield("")
             }
-            stream.yield(#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#)
+            let frame = ending == .done
+                ? #"data: {"choices":[{"delta":{"content":"Final text"},"finish_reason":"length"}]}"#
+                : #"data: {"choices":[{"delta":{"content":"Hello"}}]}"#
+            stream.yield(frame)
             stream.yield("")
             switch ending {
             case .pending: break
             case .complete: stream.finish()
             case .failed: stream.finish(throwing: FixtureError.lineReadFailed)
+            case .done:
+                stream.yield("data: [DONE]")
+                stream.yield("")
             }
         }
     }
@@ -98,8 +104,11 @@ private final class PendingSSEURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        let frame = #"data: {"choices":[{"delta":{"content":"Hello"}}]}"# + "\n\n"
-        client?.urlProtocol(self, didLoad: Data(frame.utf8))
+        var frames = #"data: {"choices":[{"delta":{"content":"Hello"}}]}"# + "\n\n"
+        if url.host?.hasPrefix("done-") == true {
+            frames += "data: [DONE]\n\n"
+        }
+        client?.urlProtocol(self, didLoad: Data(frames.utf8))
         // Leave the response open so only cancellation stops loading.
     }
 
@@ -111,53 +120,61 @@ private final class PendingSSEURLProtocol: URLProtocol, @unchecked Sendable {
 
 @Suite("Direct model request lifetime", .timeLimit(.minutes(1)))
 struct DirectRequestLifetimeTests {
-    private enum URLSessionFixtureError: Error { case timedOutWaitingForDeltaAndStop }
+    private enum URLSessionFixtureError: Error { case timedOutWaitingForResponseAndStop }
 
-    @Test func exitingAfterFirstDeltaStopsURLSessionLoading() async throws {
-        let host = "\(UUID().uuidString.lowercased()).direct-stream-lifetime.invalid"
-        let (stops, stopped) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let center = NotificationCenter.default
-        let observer = center.addObserver(
-            forName: PendingSSEURLProtocol.stoppedNotification(for: host), object: nil, queue: nil
-        ) { _ in
-            stopped.yield(())
-        }
-        defer { center.removeObserver(observer) }
+    @Test(arguments: [false, true])
+    func earlyExitOrDoneStopsURLSessionLoading(providerFinishes: Bool) async throws {
+        try await confirmation("URLSession stops the response once", expectedCount: 1) { stopLoading in
+            let prefix = providerFinishes ? "done-" : "break-"
+            let host = "\(prefix)\(UUID().uuidString.lowercased()).direct-stream-lifetime.invalid"
+            let (stops, stopped) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let center = NotificationCenter.default
+            let observer = center.addObserver(
+                forName: PendingSSEURLProtocol.stoppedNotification(for: host), object: nil, queue: nil
+            ) { _ in
+                stopLoading()
+                stopped.yield(())
+            }
+            defer { center.removeObserver(observer) }
 
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [PendingSSEURLProtocol.self]
-        configuration.timeoutIntervalForResource = 60
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PendingSSEURLProtocol.self]
+            configuration.timeoutIntervalForResource = 60
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
 
-        let client = DirectLLMStreamingClient(
-            resolver: NativeInfisicalResolver(environmentValue: { _ in "fixture" }),
-            transport: URLSessionDirectLLMStreamTransport(session: session), operatorAllowedHosts: [host]
-        )
-        let request = DirectLLMStreamRequest(
-            provider: .openAICompatible, model: "fixture",
-            messages: [DirectLLMChatMessage(role: "user", content: "Stream")], baseURL: "https://\(host)"
-        )
-        let first = try await withThrowingTaskGroup(of: DirectLLMStreamDelta?.self) { group in
-            group.addTask {
-                var first: DirectLLMStreamDelta?
-                for try await delta in client.streamTurn(request) {
-                    first = delta
-                    break
+            let client = DirectLLMStreamingClient(
+                resolver: NativeInfisicalResolver(environmentValue: { _ in "fixture" }),
+                transport: URLSessionDirectLLMStreamTransport(session: session), operatorAllowedHosts: [host]
+            )
+            let request = DirectLLMStreamRequest(
+                provider: .openAICompatible, model: "fixture",
+                messages: [DirectLLMChatMessage(role: "user", content: "Stream")], baseURL: "https://\(host)"
+            )
+            let deltas = try await withThrowingTaskGroup(of: [DirectLLMStreamDelta].self) { group in
+                group.addTask {
+                    var deltas: [DirectLLMStreamDelta] = []
+                    for try await delta in client.streamTurn(request) {
+                        deltas.append(delta)
+                        if !providerFinishes { break }
+                    }
+                    var stopIterator = stops.makeAsyncIterator()
+                    guard await stopIterator.next() != nil else { throw CancellationError() }
+                    return deltas
                 }
-                guard let first else { return nil }
-                var stopIterator = stops.makeAsyncIterator()
-                guard await stopIterator.next() != nil else { return nil }
-                return first
+                group.addTask {
+                    try await Task.sleep(for: .seconds(5))
+                    throw URLSessionFixtureError.timedOutWaitingForResponseAndStop
+                }
+                defer { group.cancelAll() }
+                let result = try await group.next()
+                return try #require(result)
             }
-            group.addTask {
-                try await Task.sleep(for: .seconds(5))
-                throw URLSessionFixtureError.timedOutWaitingForDeltaAndStop
-            }
-            defer { group.cancelAll() }
-            return try await group.next() ?? nil
+            let expected: [DirectLLMStreamDelta] = providerFinishes
+                ? [.text("Hello"), .completed(finishReason: "stop")]
+                : [.text("Hello")]
+            #expect(deltas == expected)
         }
-        #expect(first == .text("Hello"))
     }
 
     @Test func scopedExitStopsTheRequestEvenWhenTheStreamIsRetained() async throws {
@@ -215,6 +232,21 @@ struct DirectRequestLifetimeTests {
         #expect(request.cancellations == 0)
         try request.deliverHandle()
         #expect(request.cancellations == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func doneKeepsOneExplicitFinishReasonAndStopsTheRequest(delayed: Bool) async throws {
+        let transport = PendingLineRequest(delayed ? .delayed : .immediate, ending: .done)
+        var deltas: [DirectLLMStreamDelta] = []
+        for try await delta in transport.makeClient().streamTurn(PendingLineRequest.request) {
+            deltas.append(delta)
+        }
+        #expect(deltas == [.text("Final text"), .completed(finishReason: "length")])
+        if delayed {
+            #expect(transport.cancellations == 0)
+            try transport.deliverHandle()
+        }
+        #expect(transport.cancellations == 1)
     }
 
     @Test func normalEndDoesNotCancelTheRequest() async throws {
