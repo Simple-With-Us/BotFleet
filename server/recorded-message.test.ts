@@ -107,6 +107,19 @@ describe("recordingReview", () => {
     });
   });
 
+  it("cannot reuse a review version when the clock stalls or moves backward", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    const before = { correction: "A", updatedAt: 1_000 };
+    const middle = recordingReview(before, { correction: "B" });
+    expect(middle?.updatedAt).toBe(1_001);
+    vi.setSystemTime(999);
+    const back = recordingReview(middle ?? undefined, { correction: "A" });
+    expect(back).toEqual({ correction: "A", updatedAt: 1_002 });
+    expect(sameRecordingReview(before, back ?? undefined)).toBe(false);
+    expect(recordingReview({ updatedAt: Number.MAX_SAFE_INTEGER }, { comment: "Stop" })).toBeNull();
+  });
+
   it("rejects overlong or non-text fields", () => {
     expect(recordingReview(undefined, {})).toBeNull();
     expect(recordingReview(undefined, { correction: 1 })).toBeNull();

@@ -1,5 +1,17 @@
 import Foundation
 
+/// Both Apple clients use the same conditional write on capable servers.
+struct RecordingEditRequest: Encodable, Sendable {
+    struct Payload: Encodable, Sendable {
+        let expectedAt: Double
+        let expectedPath: String
+        let expectedReview: RecordingReview?
+        let correction: String
+        let comment: String
+    }
+    let recordingEdit: Payload
+}
+
 /// A sheet edits one saved recording.  The host can return an updated message
 /// before or after its stream delivers the same annotation.
 public struct PhoneRecordingDraft: Sendable {
@@ -36,6 +48,16 @@ public struct PhoneRecordingDraft: Sendable {
     public var hasChanges: Bool {
         !correction.utf8.elementsEqual((original?.correction ?? "").utf8) ||
             !comment.utf8.elementsEqual((original?.comment ?? "").utf8)
+    }
+
+    var scopedRequest: RecordingEditRequest? {
+        guard withinLimit, hasChanges, MacRecordingEdit.validTimestamp(sentAt),
+              MacRecordingEdit.isSafePath(recording.path),
+              original.map(MacRecordingEdit.validExpectedReview) != false else { return nil }
+        return RecordingEditRequest(recordingEdit: .init(
+            expectedAt: sentAt, expectedPath: recording.path, expectedReview: original,
+            correction: correction, comment: comment
+        ))
     }
 
     public func matches(_ message: Message) -> Bool {

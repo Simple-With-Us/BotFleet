@@ -90,7 +90,11 @@ export function recordingReview(
   const comment = reviewText(rec.comment);
   if (correction === null || comment === null) return null;
   if (correction === undefined && comment === undefined) return null;
-  const next: RecordingReview = { updatedAt: Date.now() };
+  // Both phone and desktop writes advance the same version, even if a note
+  // is changed and immediately changed back within one clock tick.
+  const updatedAt = Math.max(Date.now(), Math.floor(existing?.updatedAt ?? -1) + 1);
+  if (!Number.isSafeInteger(updatedAt)) return null;
+  const next: RecordingReview = { updatedAt };
   const nextCorrection = correction !== undefined ? correction : existing?.correction;
   const nextComment = comment !== undefined ? comment : existing?.comment;
   if (nextCorrection !== undefined) next.correction = nextCorrection;
