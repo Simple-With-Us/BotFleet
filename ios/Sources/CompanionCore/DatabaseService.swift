@@ -2846,7 +2846,7 @@ public actor DatabaseService {
 
     func messageAttachment(
         threadId: String, messageId: String, filename: String,
-        progress: ConversationAttachmentProgressHandler? = nil
+        documentPrompt: String? = nil, progress: ConversationAttachmentProgressHandler? = nil
     ) async throws -> (data: Data, mime: String)? {
         guard databasePath != ":memory:", ConversationAttachment.mime(for: filename) != nil,
               threadId.utf8.count <= 256, ConversationImage.isRouteID(threadId),
@@ -2854,12 +2854,19 @@ public actor DatabaseService {
               let original = try messageAttachmentSnapshot(threadId: threadId, messageId: messageId),
               original.message.content.utf8.count <= 256 * 1_024,
               let message = NativeDesktopFleetSource.message(from: original.message) else { return nil }
+        if let documentPrompt {
+            guard message.role == .user, message.text?.utf8.elementsEqual(documentPrompt.utf8) == true,
+                  DocumentFeedbackAttachment.referenced(in: documentPrompt).contains(where: {
+                      $0.name.utf8.elementsEqual(filename.utf8)
+                  }) else { return nil }
+        }
         try Task.checkCancellation()
         let directory = URL(fileURLWithPath: databasePath).deletingLastPathComponent()
             .appendingPathComponent("attachments", isDirectory: true)
         let store = NativeMacChatAttachmentStore(directory: directory)
         guard let file = try await store.messageFile(
-            named: filename, threadId: threadId, referencedBy: message, progress: progress
+            named: filename, threadId: threadId, referencedBy: message,
+            documentPreview: documentPrompt != nil, progress: progress
         ) else { return nil }
         try Task.checkCancellation()
         guard let current = try messageAttachmentSnapshot(threadId: threadId, messageId: messageId),

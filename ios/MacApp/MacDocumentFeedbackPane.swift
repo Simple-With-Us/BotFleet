@@ -72,9 +72,15 @@ struct MacDocumentFeedbackPane: View {
                         || draft.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if !canWrite {
-                Text("Feedback is unavailable for this conversation.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Group {
+                    if target.composer.address.host == .nativeThisMac {
+                        Text("Select text to copy it into a reply.")
+                    } else {
+                        Text("Feedback is unavailable for this conversation.")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             if let sendError {
                 Text(verbatim: sendError)
