@@ -2234,12 +2234,37 @@ public struct CompanionClient: Sendable {
         guard ConversationImage.isRouteID(threadId), ConversationImage.isRouteID(messageId),
               correction.utf16.count <= PhoneRecordingDraft.limit, comment.utf16.count <= PhoneRecordingDraft.limit
         else { throw APIError.badURL }
-        var request = try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
+        let request = try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
             "correction": correction, "comment": comment,
         ])
+        return try await recordingReply(request, messageId: messageId, correction: correction, comment: comment)
+    }
+
+    public func reviewRecording(_ draft: PhoneRecordingDraft, conditional: Bool) async throws -> Message {
+        guard draft.hasChanges, draft.withinLimit else { throw APIError.badURL }
+        if !conditional {
+            return try await reviewRecording(threadId: draft.threadID, messageId: draft.messageID,
+                                             correction: draft.correction, comment: draft.comment)
+        }
+        guard let body = draft.scopedRequest else { throw APIError.badURL }
+        let path = "/api/threads/\(draft.threadID)/messages/\(draft.messageID)/recording-review"
+        let request = try makeRequest("PATCH", path, encodedBody: body)
+        let reply = try await recordingReply(request, messageId: draft.messageID,
+                                             correction: draft.correction, comment: draft.comment)
+        guard draft.verifiedMessage(from: reply, current: reply) != nil else {
+            throw APIError.transport("The computer didn’t confirm the original recording.")
+        }
+        return reply
+    }
+
+    private func recordingReply(
+        _ original: URLRequest, messageId: String, correction: String, comment: String
+    ) async throws -> Message {
+        var request = original
         request.cachePolicy = .reloadIgnoringLocalCacheData
         try Task.checkCancellation()
         let (data, response) = try await perform(request, followsRedirects: false)
+        try Task.checkCancellation()
         try Self.check(response, data)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == request.url,
               let reply = try? JSONDecoder().decode(MessageResponse.self, from: data).message,
@@ -2252,23 +2277,15 @@ public struct CompanionClient: Sendable {
     }
 
     public func reviewRecording(_ edit: MacRecordingEdit, correction: String, comment: String) async throws -> RecordingReview {
-        struct Payload: Encodable {
-            let expectedAt: Double
-            let expectedPath: String
-            let expectedReview: RecordingReview?
-            let correction: String
-            let comment: String
-        }
-        struct Body: Encodable {
-            let recordingEdit: Payload
-        }
         guard edit.canSave(correction: correction, comment: comment) else {
             throw APIError.transport("Change the correction or comment and keep each within 12,000 characters.")
         }
         let reference = edit.reference
         let path = "/api/threads/\(reference.target.threadId)/messages/\(reference.messageID)/recording-review"
-        let body = Body(recordingEdit: Payload(expectedAt: edit.expectedAt, expectedPath: reference.recording.path,
-                                               expectedReview: edit.expectedReview, correction: correction, comment: comment))
+        let body = RecordingEditRequest(recordingEdit: .init(
+            expectedAt: edit.expectedAt, expectedPath: reference.recording.path, expectedReview: edit.expectedReview,
+            correction: correction, comment: comment
+        ))
         var request = try makeRequest("PATCH", path, encodedBody: body)
         guard let origin = edit.origin, let url = request.url, try HostOrigin(origin.absoluteString).contains(url) else {
             throw SavedHostError.differentOrigin
