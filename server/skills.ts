@@ -21,7 +21,10 @@
 // CLI's own file tools — or its native .claude/skills discovery — read
 // them on demand.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  type BigIntStats, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  readdirSync, readFileSync, readSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import { NATIVE_SKILL_DIRS } from "../shared/skill-usage.ts";
@@ -266,6 +269,45 @@ export function readSkillFile(botId: string, name: string): string | null {
   }
 }
 
+type MarkdownFile = { name: string; content: string };
+
+function sameSkillFile(current: BigIntStats | undefined, saved: BigIntStats): boolean {
+  return !!current?.isFile() && current.nlink === 1n && current.dev === saved.dev && current.ino === saved.ino &&
+    current.size === saved.size && current.ctimeNs === saved.ctimeNs;
+}
+
+// Recovery never deletes or rewrites a pre-existing skill. Verify the complete
+// intended set, including the installation marker, through bounded open handles.
+function matchingSkillFiles(dir: string, files: MarkdownFile[], current: () => boolean): Map<string, BigIntStats> | null {
+  const result = new Map<string, BigIntStats>();
+  try {
+    if (!current() || readdirSync(dir).length !== files.length) return null;
+    for (const file of files) {
+      const path = join(dir, file.name);
+      const listed = lstatSync(path, { bigint: true });
+      const expected = Buffer.from(file.content, "utf8");
+      if (!listed.isFile() || listed.nlink !== 1n || listed.size !== BigInt(expected.length) || !current()) return null;
+      const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+      try {
+        if (!sameSkillFile(fstatSync(fd, { bigint: true }), listed) || !current()) return null;
+        const actual = Buffer.alloc(expected.length);
+        for (let offset = 0; offset < actual.length;) {
+          const count = readSync(fd, actual, offset, actual.length - offset, null);
+          if (!count) return null;
+          offset += count;
+        }
+        if (!actual.equals(expected) || !sameSkillFile(fstatSync(fd, { bigint: true }), listed)) return null;
+        result.set(file.name, listed);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
 /** Install a fetched skill, DISABLED. The caller has already fetched the
  * files; this validates, scans, writes, and records provenance. Returns the
  * listing (with warnings) for the review screen. */
@@ -274,7 +316,8 @@ export function installSkill(
   source: string,
   files: Array<{ path: string; content: string }>,
 ): SkillListing | { error: string } {
-  const skillMd = files.find((file) => file.path === "SKILL.md" || file.path.endsWith("/SKILL.md"));
+  const entryIndex = files.findIndex((file) => file.path === "SKILL.md" || file.path.endsWith("/SKILL.md"));
+  const skillMd = files[entryIndex];
   if (!skillMd) return { error: "no SKILL.md found at that location" };
   if (Buffer.byteLength(skillMd.content, "utf8") > SKILL_FILE_MAX_BYTES) {
     return { error: `SKILL.md is larger than ${SKILL_FILE_MAX_BYTES / 1024}KB` };
@@ -284,34 +327,40 @@ export function installSkill(
 
   // markdown-only v1: everything else is recorded as skipped, not written
   const prefix = skillMd.path.slice(0, skillMd.path.length - "SKILL.md".length);
-  const siblings = files.filter((file) => file !== skillMd && file.path.startsWith(prefix));
-  const markdown = siblings.filter(
-    (file) => file.path.toLowerCase().endsWith(".md") && Buffer.byteLength(file.content, "utf8") <= SKILL_FILE_MAX_BYTES,
-  );
-  const skippedFiles = siblings.filter((file) => !markdown.includes(file)).map((file) => file.path.slice(prefix.length));
+  const markdown: Array<{ name: string; content: string }> = [];
+  const skippedFiles: string[] = [];
+  const targets = new Set(["skill.md"]);
+  const deviceName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]) *\./i;
+  for (const [index, file] of files.entries()) {
+    if (index === entryIndex || !file.path.startsWith(prefix)) continue;
+    const name = file.path.slice(prefix.length);
+    const folded = name.toLowerCase();
+    // Only portable, single-level Markdown targets may be scanned and written.
+    if (!folded.endsWith(".md") || !/^[\w][\w .-]{0,199}\.md$/i.test(name) || deviceName.test(name) ||
+        Buffer.byteLength(file.content, "utf8") > SKILL_FILE_MAX_BYTES) {
+      skippedFiles.push(name);
+      continue;
+    }
+    if (targets.has(folded)) return { error: `ambiguous markdown names for ${name}` };
+    targets.add(folded);
+    markdown.push({ name, content: file.content });
+  }
+
+  const root = skillsDir(botId);
+  const existingRoot = lstatSync(root, { throwIfNoEntry: false });
+  if (existingRoot && !existingRoot.isDirectory()) return { error: "the skills folder is unavailable" };
+  const manifestFile = lstatSync(manifestPath(botId), { throwIfNoEntry: false });
+  if (manifestFile && (!manifestFile.isFile() || manifestFile.nlink !== 1)) {
+    return { error: "the skills manifest is unavailable" };
+  }
+  const { manifest, status } = readSkillManifest(botId);
+  if (status === "corrupt") return { error: "the skills manifest needs repair before importing" };
+  if (manifest[parsed.name]) return { error: `a skill named "${parsed.name}" is already imported — remove it first` };
 
   const warnings = [
     ...scanSkillText(skillMd.content),
-    ...markdown.flatMap((file) => scanSkillText(file.content).map((w) => `${file.path.slice(prefix.length)}: ${w}`)),
+    ...markdown.flatMap((file) => scanSkillText(file.content).map((w) => `${file.name}: ${w}`)),
   ];
-
-  const manifest = readManifest(botId);
-  if (manifest[parsed.name]) return { error: `a skill named "${parsed.name}" is already imported — remove it first` };
-
-  const dir = join(skillsDir(botId), parsed.name);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, "SKILL.md"), skillMd.content, { mode: 0o600 });
-  for (const file of markdown) {
-    const relative = file.path.slice(prefix.length);
-    // same gate as the skill name: single-level markdown files only in v1
-    if (!/^[\w][\w .-]{0,199}\.md$/i.test(relative)) {
-      skippedFiles.push(relative);
-      continue;
-    }
-    writeFileSync(join(dir, relative), file.content, { mode: 0o600 });
-  }
-
   const entry: SkillManifestEntry = {
     description: parsed.description,
     enabled: false,
@@ -323,6 +372,74 @@ export function installSkill(
     warnings,
     skippedFiles,
   };
+  const published = join(root, parsed.name);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const base = lstatSync(root, { bigint: true });
+  if (!base.isDirectory()) return { error: "the skills folder is unavailable" };
+  const existing = lstatSync(published, { bigint: true, throwIfNoEntry: false });
+  if (existing && !existing.isDirectory()) return { error: "that skill folder already exists" };
+  // One private staging slot per name. A retry never allocates a second
+  // copy or removes files by pathname. Bound failures across different names.
+  const stagePrefix = ".skill-import-";
+  let dir = existing ? published : join(root, stagePrefix + parsed.name);
+  const staged = existing ? undefined : lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (staged && !staged.isDirectory()) return { error: "the interrupted skill import needs inspection" };
+  if (!existing && !staged) {
+    if (readdirSync(root).filter((name) => name.startsWith(stagePrefix)).length >= 8) {
+      return { error: "inspect unfinished skill imports before starting another" };
+    }
+    mkdirSync(dir, { mode: 0o700 });
+  }
+  const folder = existing ?? staged ?? lstatSync(dir, { bigint: true });
+  const stillOurs = () => {
+    const parent = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    if (!parent?.isDirectory() || parent.dev !== base.dev || parent.ino !== base.ino) return false;
+    const current = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+    return !!current?.isDirectory() && current.dev === folder.dev && current.ino === folder.ino;
+  };
+  const marker = ".pending-import";
+  const intended = [{ name: "SKILL.md", content: skillMd.content }, ...markdown];
+  const stamp = createHash("sha256").update(JSON.stringify([
+    "skill-import-v2", botId, parsed.name, source, String(folder.dev), String(folder.ino),
+    intended.map((file) => file.name + ":" + createHash("sha256").update(file.content).digest("hex")).sort(),
+  ])).digest("hex");
+  intended.unshift({ name: marker, content: stamp });
+  const present = staged && stillOurs() ? new Set(readdirSync(dir)) : undefined;
+  if (staged && !present?.has(marker)) return { error: "the interrupted skill import needs inspection" };
+  const expected = present ? intended.filter((file) => present.has(file.name)) : intended;
+  const created = existing || staged ? matchingSkillFiles(dir, expected, stillOurs) : new Map<string, BigIntStats>();
+  if (!created) return { error: existing ? "that skill folder already exists" : "the interrupted skill import needs inspection" };
+  const unchanged = () => stillOurs() && readdirSync(dir).length === intended.length &&
+    [...created].every(([name, saved]) => sameSkillFile(lstatSync(join(dir, name), { bigint: true, throwIfNoEntry: false }), saved));
+  // Keep the receipt for an exact retry because a pathname can be replaced
+  // after its last identity check and cannot be safely unlinked here.
+  // Only an entry in the manifest makes a completed import visible.
+  if (!existing) {
+    for (const file of intended) {
+      if (created.has(file.name)) continue;
+      if (!stillOurs()) throw new Error("the skill folder changed during import");
+      const path = join(dir, file.name);
+      const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+      try {
+        const opened = fstatSync(fd, { bigint: true });
+        if (!stillOurs() || !opened.isFile() || opened.nlink !== 1n || opened.size !== 0n ||
+            !sameSkillFile(lstatSync(path, { bigint: true, throwIfNoEntry: false }), opened)) {
+          throw new Error("the new skill file changed before writing");
+        }
+        writeFileSync(fd, file.content);
+        fsyncSync(fd);
+        created.set(file.name, fstatSync(fd, { bigint: true }));
+      } finally {
+        closeSync(fd);
+      }
+    }
+    if (!unchanged() || lstatSync(published, { throwIfNoEntry: false })) {
+      throw new Error("the skill folder changed before publication");
+    }
+    renameSync(dir, published);
+    dir = published;
+  }
+  if (!unchanged()) throw new Error("the skill folder changed during import");
   manifest[parsed.name] = entry;
   writeManifest(botId, manifest);
   return skillListing(parsed.name, entry);

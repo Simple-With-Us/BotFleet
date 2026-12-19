@@ -7209,10 +7209,8 @@ describe("bot memory API", () => {
   });
 });
 
-// The import route's second door: a skill folder already on this computer,
-// so the fleet's own ~/.claude/skills can be imported one skill at a time
-// through the same scan the GitHub door runs.  Provenance is the folder,
-// and the skill lands DISABLED like every other import.
+// Local imports require a visible folder outside protected locations.
+// The folder supplies provenance and each import starts disabled.
 describe("bot skills API — importing a folder from this computer", () => {
   const skillFolder = (name: string, body: string, extras: Record<string, string> = {}): string => {
     const dir = join(home, "agent-skills", name);

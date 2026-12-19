@@ -92,6 +92,7 @@ describe("the routes only the Mac window builds", () => {
   // computer-only. The shared transport takes a path but the paired phone
   // builds none of these calls.
   const macFiles = [
+    "LocalSkillFolderReceipt.swift",
     "MacConversationSteps.swift",
     "MacFileExports.swift",
     "MacResourceTriggers.swift",
@@ -123,6 +124,7 @@ describe("the routes only the Mac window builds", () => {
     // A guard that matched nothing would pass forever.
     const routes = macFiles.flatMap(macOnlyRoutes);
     expect(routes).toEqual(expect.arrayContaining([
+      { method: "POST", path: "/api/bots/1/skills" },
       { method: "GET", path: "/api/threads/1/events" },
       { method: "GET", path: "/api/threads/1/items/1/io" },
       { method: "POST", path: "/api/teams/export" },

@@ -2982,6 +2982,19 @@ public struct CompanionClient: Sendable {
 
     // MARK: - Skills
 
+    #if os(macOS)
+    /// A paired connection must never be given a path on this computer,
+    /// even if a saved route points back to loopback.
+    public var canImportLocalSkillFolder: Bool {
+        guard token == nil, gateCredential == nil, connection.pairedHostKind == nil,
+              connection.bridge == nil, let base = connection.baseURL, base.scheme == "http",
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              let address = base.host, hostOrigin?.contains(base) != false else { return false }
+        let host = Connection.urlHost(address)
+        return (host == "127.0.0.1" || host == "[::1]") && host == connection.host
+    }
+    #endif
+
     /// A bot's imported skills.
     public func botSkills(botId: String) async throws -> SkillsResponse {
         try await send(try makeRequest("GET", "/api/bots/\(botId)/skills"), as: SkillsResponse.self)
