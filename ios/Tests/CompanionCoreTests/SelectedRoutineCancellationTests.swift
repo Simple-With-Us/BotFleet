@@ -100,7 +100,7 @@ final class SelectedRoutineCancellationTests: XCTestCase {
 
     func testWaitingRunSendsOnlyExpectedRunAndReturnsSettledReceipt() async throws {
         let receipt = cancelled(waiting)
-        try stub(receipt)
+        try stub(receipt, interruption: "requested")
         let result = try await client.cancelSelectedRoutineRun(waiting)
         XCTAssertEqual(result, receipt)
         try assertRequest(for: waiting, additionallyExpecting: [
@@ -114,7 +114,7 @@ final class SelectedRoutineCancellationTests: XCTestCase {
         queued.threadId = nil
         queued.startedAt = nil
         let receipt = cancelled(queued)
-        try stub(receipt)
+        try stub(receipt, interruption: "not-needed")
         let result = try await client.cancelSelectedRoutineRun(queued)
         XCTAssertEqual(result, receipt)
         try assertRequest(for: queued)
@@ -163,6 +163,61 @@ final class SelectedRoutineCancellationTests: XCTestCase {
         XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
     }
 
+    func testUnconfirmedInterruptionReportsPartialUncertaintyAfterMatchingReceiptOnly() async throws {
+        try stub(cancelled(waiting), interruption: "unconfirmed")
+        do {
+            _ = try await client.cancelSelectedRoutineRun(waiting)
+            XCTFail("Expected uncertainty for an unconfirmed active conversation")
+        } catch let error as APIError {
+            guard case let .transport(message) = error else {
+                return XCTFail("Expected a transport error")
+            }
+            XCTAssertTrue(message.contains("scheduler cancelled the run"))
+            XCTAssertTrue(message.contains("conversation may still be running"))
+            XCTAssertTrue(message.contains("Check the conversation"))
+        }
+        XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
+
+        var mismatched = cancelled(waiting)
+        mismatched.id = "973ffe19-29db-42b0-825e-a1ed8d622a05"
+        try stub(mismatched, interruption: "unconfirmed")
+        do {
+            _ = try await client.cancelSelectedRoutineRun(waiting)
+            XCTFail("Accepted a mismatched unconfirmed receipt")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.contains("conversation may still be running"))
+        }
+        XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
+    }
+
+    func testInterruptionMustMatchRunState() async throws {
+        try stub(cancelled(waiting), interruption: "prevented")
+        _ = try await client.cancelSelectedRoutineRun(waiting)
+        XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
+
+        var queued = waiting
+        queued.status = "queued"
+        queued.threadId = nil
+        queued.startedAt = nil
+        try stub(cancelled(queued), interruption: "requested")
+        await assertRejected(queued, reason: "queued run with active interruption")
+        XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
+
+        try stub(cancelled(waiting), interruption: "not-needed")
+        await assertRejected(waiting, reason: "active run with queued interruption")
+        XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
+
+        try stub(cancelled(waiting), interruption: "unknown")
+        await assertRejected(waiting, reason: "unknown interruption status")
+        XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
+
+        let runJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cancelled(waiting)))
+        let missingStatus = try JSONSerialization.data(withJSONObject: ["run": runJSON])
+        SelectedRoutineRequestStub.reset(reply: missingStatus)
+        await assertRejected(waiting, reason: "missing interruption status")
+        XCTAssertEqual(SelectedRoutineRequestStub.captures.count, 1)
+    }
+
     private func cancelled(_ run: RoutineRun) -> RoutineRun {
         var receipt = run
         receipt.status = "cancelled"
@@ -170,8 +225,11 @@ final class SelectedRoutineCancellationTests: XCTestCase {
         return receipt
     }
 
-    private func stub(_ receipt: RoutineRun, status: Int = 200, url: URL? = nil) throws {
-        let body = try JSONEncoder().encode(["run": receipt])
+    private func stub(_ receipt: RoutineRun, interruption: String = "requested", status: Int = 200, url: URL? = nil) throws {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "run": try JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt)),
+            "interruption": interruption,
+        ])
         SelectedRoutineRequestStub.reset(reply: body, status: status, url: url)
     }
 

@@ -290,7 +290,9 @@ struct MacRoutinesView: View {
             do {
                 try await session.cancelSelectedRoutineRun(selected.run, on: selected.target)
                 guard runOperation == operation, session.routineListTarget == selected.target else { return }
-                notice = "Cancelled the selected run of \(selected.run.routineName)."
+                notice = selected.run.status == "queued"
+                    ? "Cancelled the selected run of \(selected.run.routineName)."
+                    : "The scheduler cancelled the selected run of \(selected.run.routineName).\u{00A0} The conversation may still be running."
             } catch {
                 guard runOperation == operation, session.routineListTarget == selected.target else { return }
                 failure = error.localizedDescription
