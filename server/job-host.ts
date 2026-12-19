@@ -127,9 +127,11 @@ export interface JobHostBody {
 }
 
 export interface JobHost {
-  coordinate(input: CoordinateInput): { status: number; body: JobHostBody };
+  /** Bind the requesting turn's root before recording any handoffs. */
+  coordinate(input: CoordinateInput, bindRoot?: (rootId: string) => void): { status: number; body: JobHostBody };
   status(fromBotId: string, fromThreadId: string, id?: string): { status: number; body: JobHostBody };
   stopThread(botId: string, threadId: string): void;
+  stopSelectedRoot(botId: string, threadId: string, rootId: string): void;
   onTurnSettled(threadId: string, ok: boolean, text: string): void;
   boot(): void;
   tick(): void;
@@ -365,12 +367,13 @@ export function createJobHost(deps: JobHostDeps): JobHost {
     return labels.length ? { outward: labels } : undefined;
   }
 
-  function runningRoot(botId: string, threadId: string): Assignment | undefined {
+  function runningRoot(botId: string, threadId: string, ownRequestOnly = false): Assignment | undefined {
     return store.all({ nonTerminal: true }).find((row) =>
       row.parentId === undefined &&
       row.status === "running" &&
       row.assignee.botId === botId &&
-      row.assignee.destination.threadId === threadId
+      row.assignee.destination.threadId === threadId &&
+      (!ownRequestOnly || (row.requester.botId === botId && row.requester.threadId === threadId))
     );
   }
 
@@ -438,7 +441,7 @@ export function createJobHost(deps: JobHostDeps): JobHost {
   }
 
   const host: JobHost = {
-    coordinate(input) {
+    coordinate(input, bindRoot) {
       if (input.depth >= 1) {
         return { status: 200, body: { error: "delegation chains are limited to one hop — do this one yourself" } };
       }
@@ -453,13 +456,15 @@ export function createJobHost(deps: JobHostDeps): JobHost {
       }
       const requester: EnqueueRequest["requester"] = { kind: "bot_turn", botId: from.id, threadId: input.fromThreadId };
       if (from.chiefOfStaff) requester.chief = true;
-      const root = runningRoot(from.id, input.fromThreadId) ?? runtime.begin({
+      // Imported inbound work can also be parentless on this conversation.
+      const root = runningRoot(from.id, input.fromThreadId, Boolean(bindRoot)) ?? runtime.begin({
         origin: { kind: "person", source: "chat", ref: input.fromThreadId, quote: message.slice(0, 400) },
         requester,
         assignee: { botId: from.id, destination: { kind: "standing_thread", threadId: input.fromThreadId } },
         brief: message,
         level: from.autoApprove ? "auto" : "ask",
       });
+      bindRoot?.(root.id);
       const assignments: PublicAssignment[] = [];
       const errors: string[] = [];
       const seen = new Set<string>();
@@ -546,6 +551,9 @@ export function createJobHost(deps: JobHostDeps): JobHost {
     },
     stopThread(botId, threadId) {
       runtime.stopRequester({ botId, threadId }, "Stopped by user");
+    },
+    stopSelectedRoot(botId, threadId, rootId) {
+      runtime.stopRequesterRoot({ botId, threadId }, rootId);
     },
     onTurnSettled(threadId, ok, text) {
       if (dispatching.has(threadId)) return;

@@ -101,6 +101,73 @@ describe("job host", () => {
     expect(view.body.assignment).toMatchObject({ status: "cancelled", outcome: "stopped" });
   });
 
+  it("stops the selected request root and preserves running peers and inbound work on the same thread", async () => {
+    const { from, target } = setup(async (botId, text) => { starts.push({ botId, text }); });
+    const blocked = store.createBot({ name: "Busy Peer" }, { seedMessages: false });
+    const neighbor = store.createBot({ name: "Other Asker" }, { seedMessages: false });
+    store.setActivity(blocked.id, "working");
+    store.setActivity(from.id, "working");
+
+    const request = { fromBotId: from.id, fromThreadId: from.threadId, depth: 0 };
+    const bindings: string[] = [];
+    const running = host.coordinate({ ...request, botIds: [target.id], message: "Already running" }, (rootId) => {
+      expect(host.status(from.id, from.threadId, rootId).body.children).toEqual([]);
+      bindings.push(rootId);
+    }).body.assignments?.[0];
+    const queued = host.coordinate({ ...request, botIds: [blocked.id], message: "Waiting for a peer" }, (rootId) => {
+      expect(host.status(from.id, from.threadId, rootId).body.children?.map((row) => row.id)).toEqual([running?.id]);
+      bindings.push(rootId);
+    }).body.assignments?.[0];
+    expect(bindings).toHaveLength(2);
+    expect(bindings[0]).toBe(bindings[1]);
+    const rootId = bindings[0]!;
+    expect(running?.id).toBeDefined();
+    expect(queued?.id).toBeDefined();
+
+    const inbound = host.coordinate({
+      fromBotId: neighbor.id,
+      fromThreadId: neighbor.threadId,
+      botIds: [from.id],
+      message: "Unrelated work for this conversation",
+      depth: 0,
+    }).body.assignments?.[0];
+    expect(inbound?.id).toBeDefined();
+    host.onTurnSettled(neighbor.threadId, true, "Neighbor sent its handoff");
+    host.onTurnSettled(from.threadId, true, "Requester sent its handoffs");
+
+    await viWait(() => starts.some((start) => start.botId === target.id));
+    expect(host.status(from.id, from.threadId, running?.id).body.assignment?.status).toBe("running");
+    expect(host.status(from.id, from.threadId, queued?.id).body.assignment?.status).toBe("queued");
+    expect(host.status(from.id, from.threadId, inbound?.id).body.assignment?.status).toBe("queued");
+    expect(() => host.stopSelectedRoot(neighbor.id, neighbor.threadId, rootId)).toThrow(/requesting conversation/);
+    expect(() => host.stopSelectedRoot(from.id, from.threadId, inbound!.id)).toThrow(/requesting conversation/);
+
+    host.stopSelectedRoot(from.id, from.threadId, "missing-root");
+    host.stopSelectedRoot(from.id, from.threadId, rootId);
+    host.stopSelectedRoot(from.id, from.threadId, rootId);
+
+    expect(host.status(from.id, from.threadId, rootId).body.assignment).toMatchObject({ status: "cancelled", outcome: "stopped" });
+    expect(host.status(from.id, from.threadId, queued?.id).body.assignment).toMatchObject({ status: "cancelled", outcome: "stopped" });
+    expect(host.status(from.id, from.threadId, inbound?.id).body.assignment?.status).toBe("queued");
+    expect(host.status(from.id, from.threadId, running?.id).body.assignment?.status).toBe("running");
+    listener?.({ type: "turn.completed", threadId: target.threadId, ok: true });
+    await viWait(() => host.status(from.id, from.threadId, running?.id).body.assignment?.status === "completed");
+  });
+
+  it("binds a root only after checking that the requester owns the source thread", () => {
+    const { from, target } = setup();
+    const bindings: string[] = [];
+    const result = host.coordinate({
+      fromBotId: from.id,
+      fromThreadId: target.threadId,
+      botIds: [target.id],
+      message: "Wrong conversation",
+      depth: 0,
+    }, (rootId) => bindings.push(rootId));
+    expect(result.status).toBe(403);
+    expect(bindings).toEqual([]);
+  });
+
   it("starts the peer only after the requesting turn settles", async () => {
     const { from, target } = setup();
     host.coordinate({

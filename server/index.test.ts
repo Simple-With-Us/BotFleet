@@ -3883,12 +3883,14 @@ describe("harness HTTP API", () => {
       expect(queued.status).toBe("queued");
       const cancelledQueue = await api("POST", `/api/routine-runs/${queuedId}/cancel-selected`, { expectedRun: queued });
       expect(cancelledQueue.status).toBe(200);
+      expect(cancelledQueue.body.interruption).toBe("not-needed");
       expect(cancelledQueue.body.run).toMatchObject({ id: queuedId, status: "cancelled", finishedAt: expect.any(Number) });
       expect(await getRun(target.runId)).toMatchObject(expectedRun);
       expect(await isBusy(target.botId)).toBe(true);
 
       const cancelledTarget = await api("POST", targetPath, { expectedRun });
       expect(cancelledTarget.status).toBe(200);
+      expect(cancelledTarget.body.interruption).toBe("requested");
       expect(cancelledTarget.body.run).toMatchObject({ id: target.runId, status: "cancelled", finishedAt: expect.any(Number) });
       await expect.poll(() => isBusy(target.botId), { timeout: winSettleMs(5_000) }).toBe(false);
       expect((await api("POST", targetPath, { expectedRun })).status).toBe(409);

@@ -634,16 +634,33 @@ export class Runtime {
         if (!ownsConversation(snapshot, owner)) continue;
         const n = this.store.get(snapshot.id);
         if (!n || isTerminal(n)) continue;
-        for (const child of this.store.children(n.id)) {
-          if (isTerminal(child)) continue;
-          if (child.status === "queued" && (child.executions === 0 || child.restart === "rerun")) {
-            this.cancelTree(child, child.restart === "rerun" ? "Stopped before it resumed" : "Stopped before it started", "cancelled", "stopped");
-          } else left.push(child);
-        }
-        this.settle(n, "cancelled", "stopped", reason);
+        this.stopRequesterNode(n, reason, left);
       }
     });
     return left;
+  }
+
+  /** Stop the requester root captured by a single turn on a shared conversation. */
+  stopRequesterRoot(owner: { botId: string; threadId: string }, rootId: string, reason = "Stopped by user"): void {
+    this.withBatch(() => {
+      const root = this.store.get(rootId);
+      if (!root || isTerminal(root)) return;
+      if (root.parentId !== undefined || !ownsConversation(root, owner) ||
+          root.requester.botId !== owner.botId || root.requester.threadId !== owner.threadId) {
+        throw new Error("The selected assignment does not belong to this requesting conversation");
+      }
+      this.stopRequesterNode(root, reason);
+    });
+  }
+
+  private stopRequesterNode(node: Assignment, reason: string, left?: Assignment[]): void {
+    for (const child of this.store.children(node.id)) {
+      if (isTerminal(child)) continue;
+      if (child.status === "queued" && (child.executions === 0 || child.restart === "rerun")) {
+        this.cancelTree(child, child.restart === "rerun" ? "Stopped before it resumed" : "Stopped before it started", "cancelled", "stopped");
+      } else left?.push(child);
+    }
+    this.settle(node, "cancelled", "stopped", reason);
   }
 
   status(id: string): StatusView | undefined {
