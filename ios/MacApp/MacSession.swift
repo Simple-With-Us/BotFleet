@@ -156,6 +156,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         check: MacNewConversationCommand.Check, result: MacNewConversationCommand
     )?
     private let nativeAttachmentStore: NativeMacChatAttachmentStore
+    private let recordingImport: NativeLegacyStoreImport
     private var uncertainNativeAttachmentSends: [MacComposerDraftAddress: NativeAttachmentAttempt] = [:]
     @Published public private(set) var host: String = "127.0.0.1"
     @Published public private(set) var port: Int = 8799
@@ -470,6 +471,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             policyStore.dataDir,
             harnessPlists: Self.harnessAgentLabels.map { startupPolicyStore.launchAgentPlist(label: $0) }
         )
+        self.recordingImport = legacyImport
         let nativeRuntimeHost = NativeMacRuntimeHost(prepare: { database in
             switch await legacyImport.runIfNeeded(into: database) {
             case .imported(let bots, let threads, let messages, let parityVerified):
@@ -4593,7 +4595,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func recordingRow(_ reference: MacSavedRecording, editing: Bool) -> Message? {
         let target = reference.target
         guard composerTarget == target, status.isConnected,
-              !editing || transcriptHarness(for: target) != nil else { return nil }
+              !editing || (target.address.host == .nativeThisMac && nativeChat != nil)
+                || transcriptHarness(for: target) != nil else { return nil }
         if recordingTranscript?.target != target {
             recordingTranscript = MacRecordingTranscript(target: target, state: state)
         }
@@ -4609,10 +4612,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func saveRecordingEdit(_ edit: MacRecordingEdit, visit: UUID, correction: String, comment: String) async throws {
         let target = edit.reference.target
         let changed = MacRecordingEditChanged()
-        guard !Task.isCancelled, canEditRecording(edit, visit: visit),
-              let client = transcriptHarness(for: target) else { throw changed }
+        guard !Task.isCancelled, canEditRecording(edit, visit: visit) else { throw changed }
         let token = state.hydrationToken
-        let review = try await client.reviewRecording(edit, correction: correction, comment: comment)
+        let review: RecordingReview
+        if target.address.host == .nativeThisMac {
+            guard let nativeChat else { throw changed }
+            review = try await nativeChat.saveNativeRecordingReview(
+                edit, correction: correction, comment: comment, legacyImport: recordingImport
+            )
+        } else {
+            guard let client = transcriptHarness(for: target) else { throw changed }
+            review = try await client.reviewRecording(edit, correction: correction, comment: comment)
+        }
         // Navigation can end the editor visit while the write is in flight.
         // Confirm only against the original host, reducer and recording.
         guard connectionGeneration == target.generation, composerHost == target.address.host,
