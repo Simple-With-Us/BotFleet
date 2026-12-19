@@ -1349,6 +1349,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let messageID: String
         let prompt: String
         let attachment: DocumentFeedbackAttachment
+        let file: ConversationAttachment
 
         static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
 
@@ -1397,9 +1398,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               let prompt = message.text,
               let attachment = DocumentFeedbackAttachment.referenced(in: prompt).first(where: {
                   $0.path.utf8.elementsEqual(path.utf8)
-              }) else { return nil }
+              }), let file = ConversationAttachment(threadID: threadID, message: message, path: path) else { return nil }
         let target = DocumentFeedbackTarget(
-            composer: composer, destination: route.destination, messageID: message.id, prompt: prompt, attachment: attachment
+            composer: composer, destination: route.destination, messageID: message.id, prompt: prompt,
+            attachment: attachment, file: file
         )
         return isDocumentFeedbackCurrent(target) ? target : nil
     }
@@ -1414,17 +1416,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard matches.count == 1, let row = matches.first,
               row.role == .user, row.kind == .text, row.queued != true,
               row.text?.utf8.elementsEqual(target.prompt.utf8) == true else { return false }
-        if local {
-            guard let file = ConversationAttachment(
-                threadID: composer.threadId, message: row, path: target.attachment.path
-            ) else { return false }
-            return isCurrentConversationAttachment(file, for: composer)
-        }
-        if state.conversationBranchesSupported, let leafID = route.activeLeafID,
-           !stored.contains(where: { $0.id.utf8.elementsEqual(leafID.utf8) }) { return false }
-        return state.visibleTranscript(forThread: composer.threadId, activeLeafId: route.activeLeafID).contains {
-            $0.id.utf8.elementsEqual(row.id.utf8) && $0 == row
-        }
+        return isCurrentConversationAttachment(target.file, for: composer)
     }
 
     func canSendDocumentFeedback(_ target: DocumentFeedbackTarget) -> Bool {
@@ -1442,7 +1434,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             )
         } else {
             guard let client = transcriptHarness(for: target.composer) else { throw CancellationError() }
-            text = try await client.documentText(for: target.attachment)
+            text = try await client.documentText(for: target.attachment, in: target.file)
         }
         guard !Task.isCancelled, isDocumentFeedbackCurrent(target) else { throw CancellationError() }
         return text
