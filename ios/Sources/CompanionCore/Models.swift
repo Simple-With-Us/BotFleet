@@ -381,6 +381,8 @@ public struct SendMessageResult: Codable, Hashable, Sendable {
     /// stored the prompt under a different ID, the row is rekeyed to this one
     /// so the echoed prompt retires it.
     public var messageId: String?
+    /// The original UTF-8 byte count confirmed by the paired text-file route.
+    public var textFileBytes: Int?
 }
 
 // MARK: - Bots and rooms
@@ -798,10 +800,11 @@ public struct Fleet: Decodable, Sendable {
     public private(set) var supportsDirectConversationSend = false
     public private(set) var nativeChatTextOnly = false
     public private(set) var supportsNativeBotProfile = false
+    public private(set) var supportsNativeTextFileSend = false
 
     private enum CodingKeys: String, CodingKey {
         case bots, groups, usesChronologicalTranscript, supportsDirectConversationSend, nativeChatTextOnly
-        case supportsNativeBotProfile
+        case supportsNativeBotProfile, supportsNativeTextFileSend
     }
 
     public init(
@@ -822,6 +825,7 @@ public struct Fleet: Decodable, Sendable {
         supportsDirectConversationSend = (try? container.decode(Bool.self, forKey: .supportsDirectConversationSend)) ?? false
         nativeChatTextOnly = (try? container.decode(Bool.self, forKey: .nativeChatTextOnly)) ?? false
         supportsNativeBotProfile = (try? container.decode(Bool.self, forKey: .supportsNativeBotProfile)) ?? false
+        supportsNativeTextFileSend = (try? container.decode(Bool.self, forKey: .supportsNativeTextFileSend)) ?? false
     }
 }
 

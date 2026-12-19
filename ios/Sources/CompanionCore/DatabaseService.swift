@@ -2272,6 +2272,23 @@ public actor DatabaseService {
                     throw NativeMacQueueError.conflict
                 }
             }
+            // The desktop tools may have suspended since admission. Check the
+            // original primary conversation and device before publishing a file.
+            let pairedOwner = NativePairedPromptOwner.current
+            if let plan = pairedOwner?.pairedFile {
+                guard !fromNativeMacQueue, roomId == nil, plan.authorization.isAuthorized,
+                      plan.botID.utf8.elementsEqual(botId.utf8),
+                      try pairedOwner?.metadataForInsert(message) != nil,
+                      let record = try loadBot(id: botId),
+                      let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                      bot.id.utf8.elementsEqual(botId.utf8), bot.threadId.utf8.elementsEqual(message.threadId.utf8),
+                      record.threadId?.utf8.elementsEqual(message.threadId.utf8) != false,
+                      !bot.isOff, bot.busy != true, bot.inflightThreadId == nil, bot.activeLeafId == nil,
+                      try !hasUnfinishedNativeMacSends(botId: botId),
+                      try !hasBlockingDesktopThreadWait(botId: botId)
+                else { throw NativeCompanionChat.Failure.unavailable }
+                try requireWritableDesktopThread(botId: botId, threadId: message.threadId)
+            }
             func commitPrompt() throws -> CompanionPromptClaim {
                 try Task.checkCancellation()
                 let claim: CompanionPromptClaim = try writeMessage(message, insertOnly: true) ? .stored : .duplicate
@@ -2283,11 +2300,21 @@ public actor DatabaseService {
                         """, [message.id])
                     guard changed == 1 else { throw NativeMacQueueError.conflict }
                 }
-                try execute(sql: "COMMIT;")
+                if case .stored = claim, let plan = pairedOwner?.pairedFile {
+                    try plan.persistAndCommit { try execute(sql: "COMMIT;") }
+                } else {
+                    try execute(sql: "COMMIT;")
+                }
                 return claim
             }
             if let nativeMacQueueAuthorization { return try nativeMacQueueAuthorization.whileOpen(commitPrompt) }
             return try commitPrompt()
+        } catch NativeCompanionChat.Failure.unavailable {
+            try execute(sql: "ROLLBACK;")
+            return .conversationUnavailable
+        } catch is NativeDesktopChatError where NativePairedPromptOwner.current?.pairedFile != nil {
+            try execute(sql: "ROLLBACK;")
+            return .conversationUnavailable
         } catch {
             try? execute(sql: "ROLLBACK;")
             throw error
