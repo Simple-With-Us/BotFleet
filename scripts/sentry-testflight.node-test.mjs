@@ -9,7 +9,7 @@ import { createReceipt, validateReceipt } from './sentry-testflight-receipt.mjs'
 import { reportTestFlight } from './sentry-report-testflight.mjs';
 const sha = 'a'.repeat(40);
 const fixture = () => ({ archive: { bundleId:'app.botfleet.ios', marketingVersion:'1.0.79', buildNumber:'2126' },
-  readiness:{ok:true,version:'2126',buildId:'asc-build-123',internalBuildState:'IN_BETA_TESTING',externalInstallPath:true},
+  readiness:{ok:true,version:'2126',buildId:'asc-build-123',internalBuildState:'IN_BETA_TESTING',externalBuildState:'IN_BETA_TESTING',externalGroupId:'external-group-1',externalInstallPath:true},
   sourceCommit:sha,expectedCommit:sha,bundleId:'app.botfleet.ios',marketingVersion:'1.0.79',buildNumber:'2126',now:new Date('2026-10-06T02:30:00.000Z') });
 const receipt = () => createReceipt(fixture());
 const root = new URL('../', import.meta.url);
@@ -223,7 +223,7 @@ test('ship receipt follows recorded success only after exact ASC readiness; skip
     writeFileSync(join(fleetDir,'tf-ready-rc.sh'),rcSh);
     for (const [status, receiptStatus] of [[0,0],[0,1],[2,0],[3,0],[4,0]]) {
       const out=join(dir,`out-${status}-${receiptStatus}`); writeFileSync(out,'');
-      const script=`set -euo pipefail\nlog(){ :; }\nnode(){ if [[ "$1" == *asc-api.mjs ]]; then printf '{"ok":true,"buildId":"b1","version":"2126","internalBuildState":"IN_BETA_TESTING","externalInstallPath":true}'; return ${status}; elif [[ ${receiptStatus} == 1 ]]; then return 1; else echo emitted >> "$GITHUB_OUTPUT"; fi; }\n${prefix}\n${ensure}\n${emit}\nensure_tf_ready\nemit_sentry_deployment_receipt\n`;
+      const script=`set -euo pipefail\nlog(){ :; }\nnode(){ if [[ "$1" == *asc-api.mjs ]]; then printf '{"ok":true,"buildId":"b1","version":"2126","internalBuildState":"IN_BETA_TESTING","externalBuildState":"IN_BETA_TESTING","externalGroupId":"external-group-1","externalInstallPath":true}'; return ${status}; elif [[ ${receiptStatus} == 1 ]]; then return 1; else echo emitted >> "$GITHUB_OUTPUT"; fi; }\n${prefix}\n${ensure}\n${emit}\nensure_tf_ready\nemit_sentry_deployment_receipt\n`;
       const scriptFile=join(dir,'fixture.sh'); writeFileSync(scriptFile,script);
       const result=spawnSync('bash',[shellPath(scriptFile)],{env:{PATH:process.env.PATH,APP_KEY:'botfleet',GITHUB_OUTPUT:shellPath(out),BUNDLE_ID:'app.botfleet.ios',BUILD_NUM:'2126',MARKETING:'1.0.79',REPO_ROOT:shellPath(dir),PREV_SHIP_SHA:sha,DISPLAY_NAME:'BotFleet',IOS_PATH_PREFIX:'ios',FLEET_DIR:shellPath(fleetDir),LOG_DIR:shellPath(dir),ARCHIVE_PATH:shellPath(dir),SENTRY_ARCHIVE_COMMIT:sha,IOS_DEFER_SENTRY_RECEIPT:'0'},encoding:'utf8'});
       assert.equal(result.status,0,result.stderr);
@@ -308,7 +308,7 @@ test('a confirmed upload survives receipt failure and the same source is not upl
     writeFileSync(join(fleetDir,'tf-ready-rc.sh'),rcSh);
     // Only local fixture builtins replace time/permissions/publication; the
     // production state writer, duplicate-upload gate, and receipt guard run.
-    const script=`set -euo pipefail\nlog(){ :; }\njson_get(){ :; }\ndate(){ echo 1791280000; }\nmkdir(){ :; }\nchmod(){ :; }\nbash(){ return 1; }\n${stateFunctions}\nrepo_head_sha(){ echo ${sha}; }\nnode(){ if [[ "$1" == *asc-api.mjs ]]; then printf '{"ok":true,"buildId":"b1","version":"2126","internalBuildState":"IN_BETA_TESTING","externalInstallPath":true}'; return 0; else return 1; fi; }\n${prefix}\n${ensure}\n${emit}\nprintf uploaded > "$STATE_DIR/uploaded"\nensure_tf_ready\nrecord_successful_ship\nemit_sentry_deployment_receipt\nevaluate_ship_gate\nprintf '%s' "$SHIP_GATE_DECISION"\n`;
+    const script=`set -euo pipefail\nlog(){ :; }\njson_get(){ :; }\ndate(){ echo 1791280000; }\nmkdir(){ :; }\nchmod(){ :; }\nbash(){ return 1; }\n${stateFunctions}\nrepo_head_sha(){ echo ${sha}; }\nnode(){ if [[ "$1" == *asc-api.mjs ]]; then printf '{"ok":true,"buildId":"b1","version":"2126","internalBuildState":"IN_BETA_TESTING","externalBuildState":"IN_BETA_TESTING","externalGroupId":"external-group-1","externalInstallPath":true}'; return 0; else return 1; fi; }\n${prefix}\n${ensure}\n${emit}\nprintf uploaded > "$STATE_DIR/uploaded"\nensure_tf_ready\nrecord_successful_ship\nemit_sentry_deployment_receipt\nevaluate_ship_gate\nprintf '%s' "$SHIP_GATE_DECISION"\n`;
     // A file avoids Windows/Git Bash inline-command length and quoting limits.
     const scriptFile=join(dir,'fixture.sh'); writeFileSync(scriptFile,script);
     const result=spawnSync('bash',[shellPath(scriptFile)],{env:{PATH:process.env.PATH,APP_KEY:'botfleet',GITHUB_OUTPUT:shellPath(out),STATE_DIR:shellPath(dir),FORCE_SHIP:'0',EXPORT_ONLY:'0',DEFAULT_MIN_INTERVAL_SEC:'3600',BUNDLE_ID:'app.botfleet.ios',BUILD_NUM:'2126',MARKETING:'1.0.79',REPO_ROOT:shellPath(dir),PREV_SHIP_SHA:'',DISPLAY_NAME:'BotFleet',IOS_PATH_PREFIX:'ios',FLEET_DIR:shellPath(fleetDir),LOG_DIR:shellPath(dir),ARCHIVE_PATH:shellPath(dir),SENTRY_ARCHIVE_COMMIT:sha,IOS_DEFER_SENTRY_RECEIPT:'0'},encoding:'utf8'});
@@ -336,4 +336,14 @@ test("receipt errors stay single-line for values JSON cannot render", () => {
     () => validateReceipt({ bundleId: 10n, marketingVersion: Symbol("a\nb") }),
     (error) => error instanceof Error && !(error instanceof TypeError) && /bundleId 10 is not a string/.test(error.message) && /marketingVersion Symbol\(a b\) is not a string/.test(error.message) && !/[\r\n]/.test(error.message),
   );
+});
+
+test("receipt rejects an older app-level success or a pending external review", () => {
+  const legacy = fixture();
+  delete legacy.readiness.externalGroupId;
+  delete legacy.readiness.externalBuildState;
+  assert.throws(() => createReceipt(legacy), /external approval/);
+  const pending = fixture();
+  pending.readiness.externalBuildState = "WAITING_FOR_BETA_REVIEW";
+  assert.throws(() => createReceipt(pending), /external approval/);
 });
