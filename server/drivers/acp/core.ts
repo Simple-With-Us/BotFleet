@@ -1379,7 +1379,10 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             result: { outcome: { outcome: "selected", optionId }, _meta: { botfleetPermissionReceipt: receipt } },
           }, (ok) => { if (!ok) finishDelivery("unconfirmed"); });
         });
-        const request = (method: string, params: unknown, timeoutMs?: number, idleMs?: number) =>
+        let pendingPromptWrite: number | null = null;
+        const request = (
+          method: string, params: unknown, timeoutMs?: number, idleMs?: number, delivery?: "turn-prompt",
+        ) =>
           new Promise<any>((resolve, reject) => {
             const id = nextId++;
             // Idle watchdog — unlike `timer` below, this restarts on every
@@ -1409,6 +1412,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                 }
                 rpcPending.delete(id);
                 if (timer) clearTimeout(timer);
+                if (pendingPromptWrite === id) settleUnconfirmedPrompt();
                 reject(new AcpPromptIdleError(method, idleMs));
               }, idleMs);
               idleTimer.unref?.();
@@ -1418,13 +1422,26 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               timer = setTimeout(() => {
                 rpcPending.delete(id);
                 clearIdle();
+                if (pendingPromptWrite === id) settleUnconfirmedPrompt();
                 reject(new AcpRpcTimeoutError(method));
               }, timeoutMs);
               timer.unref?.();
             }
             armIdle();
             rpcPending.set(id, { resolve, reject, timer, armIdle, clearIdle });
-            send({ jsonrpc: "2.0", id, method, params });
+            const message = { jsonrpc: "2.0", id, method, params };
+            if (delivery !== "turn-prompt") {
+              send(message);
+              return;
+            }
+            // Distinguish the user's prompt from the separate session/prompt
+            // used for background compression.
+            pendingPromptWrite = id;
+            send(message, (ok) => {
+              if (pendingPromptWrite !== id) return;
+              pendingPromptWrite = null;
+              if (!ok && rpcPending.has(id)) settleUnconfirmedPrompt();
+            });
           });
 
         // One force-kill per child, however many paths call stop().
@@ -1569,6 +1586,22 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           if (gate && gate.denials.length > 0) completed.denials = [...gate.denials];
           emit(completed);
           stop(); // the agent process does not exit on its own
+        };
+
+        // A failed pipe write can follow receipt of the complete prompt.
+        // Settle directly so neither transient retry nor a backup replays it.
+        const settleUnconfirmedPrompt = () => {
+          if (state.settled || state.retrying || state.deadlineTerminating) return;
+          if (retry.cancelled || preflightCancelled || disposed) {
+            settle(false, "interrupted");
+            return;
+          }
+          emit({
+            ...base(threadId, turnId),
+            type: "runtime.error",
+            message: "Prompt delivery could not be confirmed.\u00A0 Check the conversation before trying again.",
+          });
+          settle(false, "acp_prompt_delivery_unknown");
         };
 
         /** Absorb a transient provider or transport failure by relaunching
@@ -2116,6 +2149,9 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             if (msg.method !== "session/update" || (state.promptSent && msg.params?._meta?.isReplay !== true)) {
               appendNative(threadId, { dir: "in", source: SOURCE, msg });
             }
+            // The pipe can still drain after the turn has ended or the child
+            // has been retired for retry, including pending permission asks.
+            if (state.settled || state.retrying || state.deadlineTerminating) continue;
             // Inbound traffic proves the child is alive and making progress
             // — a message chunk, a thought chunk, a tool call or result, a
             // permission request, this response itself, anything — so every
@@ -2129,6 +2165,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               const responseID = response.data;
               const pend = rpcPending.get(responseID);
               if (pend) {
+                if (pendingPromptWrite === responseID) pendingPromptWrite = null;
                 rpcPending.delete(responseID);
                 if (pend.timer) clearTimeout(pend.timer);
                 pend.clearIdle();
@@ -2154,11 +2191,14 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           if (stderr.length > 8192) stderr = stderr.slice(-8192);
         });
         child.on("error", (e) => {
+          if (state.settled || state.retrying || state.deadlineTerminating) return;
+          if (pendingPromptWrite !== null) return settleUnconfirmedPrompt();
           emit({ ...base(threadId, turnId), type: "runtime.error", ...describeSpawnFailure(e, config.cli) });
           settle(false, "spawn_error");
         });
         child.on("close", (code) => {
           if (!state.settled && !state.deadlineTerminating && !state.retrying) {
+            if (pendingPromptWrite !== null) return settleUnconfirmedPrompt();
             // A user stop cancels the retry and kills the process (audit
             // E6): the close that follows is the interrupt landing, not a
             // crash — no runtime.error, settle interrupted (#647
@@ -2918,6 +2958,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               },
               turnConfig.promptTimeoutMs ?? DEFAULT_PROMPT_MAX_MS,
               turnConfig.promptIdleMs ?? DEFAULT_PROMPT_IDLE_MS,
+              "turn-prompt",
             );
             // The agent answered, so this session has had its first prompt.
             if (markerRecordedFor) firstReplyLedger.answered(markerRecordedFor);

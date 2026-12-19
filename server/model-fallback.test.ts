@@ -557,6 +557,17 @@ describe("selectTurnFallback", () => {
     expect(decide(afterUser, { ok: false, stopReason: "prompt_too_large" })).toBeUndefined();
   });
 
+  it("does not replay an unknown ACP prompt delivery even with an explicit chain and transient error text", () => {
+    const transientFailure: FallbackScanMessage[] = [
+      { role: "bot", kind: "text", text: "Service Unavailable" },
+    ];
+    expect(decide(transientFailure, {
+      ok: false,
+      stopReason: "acp_prompt_delivery_unknown",
+      chain: [{ instanceId: "claude", model: "claude-sonnet-5" }],
+    })).toBeUndefined();
+  });
+
   it("walks the saved chain by used count", () => {
     const afterUser: FallbackScanMessage[] = [];
     expect(decide(afterUser, { ok: false, used: 1 })).toEqual({

@@ -847,6 +847,9 @@ export function selectTurnFallback(input: {
 }): TurnFallbackPick | undefined {
   if (input.ok) return undefined;
   if (input.stopReason === "interrupted" || input.stopReason === "cancelled") return undefined;
+  // Replaying an unconfirmed prompt through a backup could duplicate work
+  // even when the accompanying text resembles a transient provider failure.
+  if (input.stopReason === "acp_prompt_delivery_unknown") return undefined;
   // The next engine receives the same prompt.  Falling over is how Compiler
   // showed both `session/prompt timed out` and Antigravity's argv-only
   // "prompt too large" on one webhook turn.
