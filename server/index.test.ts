@@ -4,6 +4,7 @@
 // suite is deterministic with or without agent CLIs installed — and pins
 // the shadow-instance behavior end to end while it's at it.
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer, request, type Server } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
@@ -2100,6 +2101,107 @@ describe("harness HTTP API", () => {
       await api("DELETE", `/api/groups/${room.id}`);
       await api("DELETE", `/api/bots/${bot.id}`);
       await api("DELETE", `/api/bots/${foreign.id}`);
+    }
+  }, 30000);
+
+  it("accepts a scoped room reply once, preserves its quote, and replays its committed result", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Scoped reply", memberIds: [bot.id] })).body.group;
+    const path = `/api/groups/${room.id}/messages`;
+    try {
+      expect((await api("PATCH", `/api/groups/${room.id}/setup`, { action: "skip" })).status).toBe(200);
+      expect((await api("PATCH", `/api/groups/${room.id}`, { defaultResponder: { kind: "mentions" } })).status).toBe(200);
+      const sourceText = "Quoted source with exact UTF-8: café ☕";
+      expect((await api("POST", path, { text: sourceText })).status).toBe(202);
+      const state = (await api("GET", "/api/bots?messages=20")).body.groups.find(
+        (candidate: { id: string }) => candidate.id === room.id,
+      );
+      const source = state.messages.at(-1);
+      expect(source).toMatchObject({ kind: "text", role: "user", text: sourceText });
+      expect(state).toMatchObject({ supportsScopedRoomReplies: true, activeLeafId: source.id });
+      const key = crypto.randomUUID();
+      const reply = {
+        text: "A scoped follow-up",
+        threadId: state.threadId,
+        replyToId: source.id,
+        expectedReplyLeafId: state.activeLeafId,
+        idempotencyKey: key,
+        expectedMemberIds: state.memberIds,
+        expectedResponder: state.defaultResponder,
+        expectedCreatedAt: state.createdAt,
+        expectedSourceSHA256: createHash("sha256").update(sourceText, "utf8").digest("hex"),
+      };
+      const first = await api("POST", path, { roomReply: reply });
+      expect(first.status).toBe(202);
+      expect(first.body).toMatchObject({
+        ok: true, threadId: state.threadId, clientNonce: key, replyToId: source.id,
+        messageId: expect.any(String),
+      });
+      const afterFirst = (await api("GET", `/api/threads/${state.threadId}/messages?limit=200`)).body.messages;
+      expect(afterFirst.filter((message: { id: string }) => message.id === first.body.messageId)).toHaveLength(1);
+      expect(afterFirst.find((message: { id: string }) => message.id === first.body.messageId)).toMatchObject({
+        id: first.body.messageId, text: reply.text, replyToId: source.id,
+      });
+      expect(afterFirst.some((message: { id: string; text?: string }) =>
+        message.id === source.id && message.text === sourceText)).toBe(true);
+
+      const replay = await api("POST", path, { roomReply: reply });
+      expect(replay.status).toBe(202);
+      expect(replay.body).toMatchObject({
+        ok: true, threadId: state.threadId, clientNonce: key, replyToId: source.id,
+        messageId: first.body.messageId,
+      });
+      const changed = await api("POST", path, { roomReply: { ...reply, text: "Changed under the same key" } });
+      expect(changed.status).toBe(409);
+      const afterRetries = (await api("GET", `/api/threads/${state.threadId}/messages?limit=200`)).body.messages;
+      expect(afterRetries.filter((message: { id: string }) => message.id === first.body.messageId)).toHaveLength(1);
+      expect(afterRetries.filter((message: { text?: string }) => message.text === "Changed under the same key")).toHaveLength(0);
+    } finally {
+      await api("DELETE", `/api/groups/${room.id}`);
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  }, 30000);
+
+  it("refuses stale and malformed scoped room replies without appending a message", async () => {
+    const firstBot = (await api("POST", "/api/bots")).body.bot;
+    const secondBot = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Scoped guards", memberIds: [firstBot.id] })).body.group;
+    const path = `/api/groups/${room.id}/messages`;
+    try {
+      expect((await api("PATCH", `/api/groups/${room.id}/setup`, { action: "skip" })).status).toBe(200);
+      expect((await api("PATCH", `/api/groups/${room.id}`, { defaultResponder: { kind: "mentions" } })).status).toBe(200);
+      const sourceText = "Guarded quote";
+      expect((await api("POST", path, { text: sourceText })).status).toBe(202);
+      const state = (await api("GET", "/api/bots?messages=20")).body.groups.find(
+        (candidate: { id: string }) => candidate.id === room.id,
+      );
+      const source = state.messages.at(-1);
+      const reply = {
+        text: "This should stay unsent",
+        threadId: state.threadId,
+        replyToId: source.id,
+        expectedReplyLeafId: state.activeLeafId,
+        idempotencyKey: crypto.randomUUID(),
+        expectedMemberIds: state.memberIds,
+        expectedResponder: state.defaultResponder,
+        expectedCreatedAt: state.createdAt,
+        expectedSourceSHA256: createHash("sha256").update(sourceText, "utf8").digest("hex"),
+      };
+      const before = (await api("GET", `/api/threads/${state.threadId}/messages?limit=200`)).body.messages.length;
+      expect((await api("POST", path, { roomReply: reply, text: "mixed form" })).status).toBe(400);
+      expect((await api("POST", path, { roomReply: { ...reply, idempotencyKey: "not-a-uuid" } })).status).toBe(400);
+      expect((await api("POST", path, { roomReply: { ...reply, expectedSourceSHA256: "bad" } })).status).toBe(400);
+      expect((await api("POST", path, { roomReply: { ...reply, expectedSourceSHA256: "0".repeat(64) } })).status).toBe(409);
+      expect((await api("POST", path, { roomReply: { ...reply, expectedReplyLeafId: "stale-leaf" } })).status).toBe(409);
+      expect((await api("POST", path, { roomReply: { ...reply, expectedMemberIds: [secondBot.id] } })).status).toBe(409);
+      expect((await api("POST", path, { roomReply: { ...reply, expectedResponder: { kind: "everyone" } } })).status).toBe(409);
+      expect((await api("POST", path, { roomReply: { ...reply, expectedCreatedAt: state.createdAt + 1 } })).status).toBe(409);
+      const after = (await api("GET", `/api/threads/${state.threadId}/messages?limit=200`)).body.messages;
+      expect(after).toHaveLength(before);
+      expect(after.filter((message: { text?: string }) => message.text === reply.text)).toHaveLength(0);
+    } finally {
+      await api("DELETE", `/api/groups/${room.id}`);
+      for (const bot of [firstBot, secondBot]) await api("DELETE", `/api/bots/${bot.id}`);
     }
   }, 30000);
 

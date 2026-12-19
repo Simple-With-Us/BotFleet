@@ -757,6 +757,11 @@ public struct CompanionState: Sendable {
             if supportsConversationBranches, let index = bots.firstIndex(where: { $0.threadId == threadId }) {
                 bots[index].activeLeafId = message.id
             }
+            if inserted, supportsConversationBranches,
+               let index = rooms.firstIndex(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) }),
+               rooms[index].supportsScopedRoomReplies == true {
+                rooms[index].activeLeafId = message.id
+            }
             // A settled reply supersedes whatever was streaming into it.
             // Without this the live bubble survives alongside the real one:
             // the tail renders below any card or chip that settled next, and
@@ -782,6 +787,10 @@ public struct CompanionState: Sendable {
         case let .thread(threadId, activeLeafId):
             if supportsConversationBranches, let index = bots.firstIndex(where: { $0.threadId == threadId }) {
                 bots[index].activeLeafId = activeLeafId
+            }
+            if supportsConversationBranches, let index = rooms.firstIndex(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) }),
+               rooms[index].supportsScopedRoomReplies == true {
+                rooms[index].activeLeafId = activeLeafId
             }
             // A branch switch changes which in-flight tail is meaningful.
             // Keeping the old branch's partial answer below the new leaf is
