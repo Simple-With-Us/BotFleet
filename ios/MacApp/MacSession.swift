@@ -1277,6 +1277,31 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    func isCurrentConversationImageOriginal(_ reference: ConversationImage, for target: ComposerTarget) -> Bool {
+        guard !Task.isCancelled, composerTarget == target, status.isConnected,
+              let route = documentFeedbackRoute(for: target),
+              conversationImages(for: target).contains(reference) else { return false }
+        let scope: ConversationAttachment.TranscriptScope
+        switch route.destination {
+        case .activeBot: scope = .primary(activeLeafID: route.activeLeafID)
+        case .retainedBot, .room: scope = .roomOrRetained
+        }
+        return reference.isCurrentOriginal(in: state, threadID: target.threadId, scope: scope)
+    }
+
+    func conversationImageOriginal(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
+        guard isCurrentConversationImageOriginal(reference, for: target),
+              case .attachment(_, let path) = reference.id.origin else { return nil }
+        let bytes: Data?
+        if target.address.host == .nativeThisMac, nativeChat != nil {
+            bytes = try? await nativeAttachmentStore.imageData(at: path)
+        } else if let client = transcriptHarness(for: target) {
+            bytes = try? await client.originalImage(for: reference)
+        } else { return nil }
+        guard isCurrentConversationImageOriginal(reference, for: target) else { return nil }
+        return bytes
+    }
+
     func conversationImageData(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
         guard !Task.isCancelled, conversationImages(for: target).contains(reference),
               let row = state.macConversationProjection(for: target.threadId).visible.first(where: {

@@ -25,6 +25,7 @@ struct PhoneConversationImageGallery: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selected: ConversationImage.ID
     @State private var picture: UIImage?
+    @State private var exportableOriginal: ConversationImageOriginalPreview?
     @State private var unavailable = false
     @State private var loadingEarlier = false
 
@@ -36,6 +37,7 @@ struct PhoneConversationImageGallery: View {
     var body: some View {
         let images = session.conversationImages(in: request.target)
         let index = images.firstIndex { $0.id == selected }
+        let visible = index.map { images[$0] }
         VStack(spacing: 12) {
             HStack {
                 Button("Previous Image", systemImage: "chevron.left") { step(-1) }
@@ -45,8 +47,21 @@ struct PhoneConversationImageGallery: View {
                 Spacer()
                 Button("Next Image", systemImage: "chevron.right") { step(1) }
                     .disabled(index.map { $0 + 1 == images.count } ?? true)
-                Button("Done") { dismiss() }
-                    .labelStyle(.titleOnly)
+                if let preview = exportableOriginal {
+                    let original = preview.image
+                    ConversationImageOriginalSaveButton(preview: preview) {
+                        exportableOriginal == preview && selected == original.id
+                            && session.isCurrentConversationImageOriginal(original, in: request.target)
+                    } load: {
+                        await session.conversationImageOriginal(original, in: request.target)
+                    }
+                    .id(preview)
+                }
+                Button("Done") {
+                    exportableOriginal = nil
+                    dismiss()
+                }
+                .labelStyle(.titleOnly)
             }
             .labelStyle(.iconOnly)
 
@@ -82,26 +97,37 @@ struct PhoneConversationImageGallery: View {
             }
         }
         .padding(16)
-        .task(id: selected) { await load(selected) }
+        .task(id: visible) {
+            guard !Task.isCancelled else { return }
+            picture = nil
+            exportableOriginal = nil
+            unavailable = false
+            if let visible { await load(visible) }
+        }
     }
 
     private func step(_ delta: Int) {
         let images = session.conversationImages(in: request.target)
         guard let index = images.firstIndex(where: { $0.id == selected }), images.indices.contains(index + delta) else { return }
         picture = nil
+        exportableOriginal = nil
         unavailable = false
         selected = images[index + delta].id
     }
 
-    private func load(_ id: ConversationImage.ID) async {
-        guard let image = session.conversationImages(in: request.target).first(where: { $0.id == id }) else { return }
+    private func load(_ image: ConversationImage) async {
+        guard !Task.isCancelled, selected == image.id else { return }
         let data = await session.conversationImageData(image, in: request.target)
         guard !Task.isCancelled else { return }
-        let thumbnail = await Task.detached {
-            data.flatMap { ComposerPendingThumbnailCache.downsample(data: $0, maxPixelSize: 1_920)?.cgImage }
+        let (thumbnail, preview) = await Task.detached { () -> (CGImage?, ConversationImageOriginalPreview?) in
+            guard let data,
+                  let thumbnail = ComposerPendingThumbnailCache.downsample(data: data, maxPixelSize: 1_920)?.cgImage
+            else { return (nil, nil) }
+            return (thumbnail, ConversationImageOriginalPreview(image, data: data))
         }.value
-        guard !Task.isCancelled, selected == id, session.conversationImages(in: request.target).contains(image) else { return }
+        guard !Task.isCancelled, selected == image.id, session.conversationImages(in: request.target).contains(image) else { return }
         picture = thumbnail.map { UIImage(cgImage: $0) }
+        exportableOriginal = preview
         unavailable = picture == nil
     }
 }
