@@ -627,7 +627,7 @@ struct ChatView: View {
 
     private func openDocument(_ message: Message, _ attachment: DocumentFeedbackAttachment) {
         guard let target = session.documentFeedbackTarget(
-            for: current, threadID: displayedThreadId, messageID: message.id, attachment: attachment
+            for: current, threadID: displayedThreadId, message: message, attachment: attachment
         ) else {
             session.actionError = "This attachment is no longer available in the current conversation."
             return

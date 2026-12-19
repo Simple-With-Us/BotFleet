@@ -141,6 +141,14 @@ public struct ConversationAttachment: Hashable, Sendable {
 
     var fetchPath: String { "/api/threads/\(threadID)/messages/\(messageID)/attachments/\(filename)" }
 
+    /// A feedback document belongs to a user prompt, including its original
+    /// path spelling. A bot reply or a different path with the same basename
+    /// cannot authorize reading that document.
+    func represents(_ document: DocumentFeedbackAttachment) -> Bool {
+        !isReply && document.path.utf8.elementsEqual(pathBytes)
+            && document.name.utf8.elementsEqual(filename.utf8) && document.acceptsContentType(contentType)
+    }
+
     public func accepts(data: Data, mime: String) -> Bool {
         !data.isEmpty && data.count <= ChatAttachments.fileMaxBytes && mime.lowercased() == contentType
     }
