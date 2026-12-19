@@ -88,6 +88,12 @@ public struct NativeMacChatAttachmentStore: Sendable {
         self.legacyRecordingsDirectory = legacyRecordingsDirectory
     }
 
+    func planPairedFile(
+        _ file: NativePairedFileSubmission, botID: String, authorization: NativeApprovalAuthorization
+    ) -> NativePairedFileCommit {
+        NativePairedFileCommit(directory: directory, botID: botID, authorization: authorization, submission: file)
+    }
+
     private static let extensionsByMIME = [
         "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
         "image/heic": "heic", "image/heif": "heif", "image/avif": "avif", "image/bmp": "bmp",
@@ -274,7 +280,7 @@ public struct NativeMacChatAttachmentStore: Sendable {
         // Foundation can spell the system data directory as /var/folders even
         // after resolving a URL. Verify the one system alias, then walk the
         // literal /private/var path with O_NOFOLLOW at every level.
-        if components.first == "var", Self.isSystemVarAlias(in: descriptor) {
+        if components.first == "var", Self.isSystemVarAlias() {
             components.insert("private", at: 0)
         }
         #endif
@@ -292,15 +298,15 @@ public struct NativeMacChatAttachmentStore: Sendable {
         return descriptor
     }
 
-    #if os(macOS)
-    private static func isSystemVarAlias(in root: Int32) -> Bool {
+    #if canImport(Darwin)
+    static func isSystemVarAlias() -> Bool {
         var metadata = stat()
-        guard fstatat(root, "var", &metadata, AT_SYMLINK_NOFOLLOW) == 0,
+        guard fstatat(AT_FDCWD, "/var", &metadata, AT_SYMLINK_NOFOLLOW) == 0,
               metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK), metadata.st_uid == 0 else { return false }
         var target = [CChar](repeating: 0, count: 32)
         let count = target.withUnsafeMutableBufferPointer { buffer -> Int in
             guard let bytes = buffer.baseAddress else { return -1 }
-            return readlinkat(root, "var", bytes, buffer.count)
+            return readlinkat(AT_FDCWD, "/var", bytes, buffer.count)
         }
         guard count > 0, count < target.count else { return false }
         let destination = target.prefix(count).map { UInt8(bitPattern: $0) }

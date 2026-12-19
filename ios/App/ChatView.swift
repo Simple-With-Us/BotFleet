@@ -30,6 +30,8 @@ struct ChatView: View {
     @State private var draftVoiceOwner = UUID()
     @State private var isChatVisible = false
     @State private var pendingAttachments: [PendingChatAttachment] = []
+    @State private var pendingAttachmentsGeneration: Int?
+    @State private var nativeFileDraft: NativeFileDraft?
     @State private var showingTasks = false
     @State private var showingRoutines = false
     @State private var showingComputer = false
@@ -39,8 +41,11 @@ struct ChatView: View {
     @State private var botProfilePresentation: BotProfilePresentation?
     @State private var showCommandHUD = false
     @State private var pickingPhoto = false
+    @State private var photoPickerGeneration: Int?
     @State private var photoItem: PhotosPickerItem?
     @State private var pickingFile = false
+    @State private var filePickerDestination: FilePickerDestination?
+    @State private var readingNativeFile = false
     @State private var sending = false
     @State private var recordingCapabilityTask: Task<Void, Never>?
     @State private var shareFile: ShareFile?
@@ -69,6 +74,21 @@ struct ChatView: View {
     /// stays on the bottom while they land, which is what keeps the rows on
     /// screen in place.
     @State private var prepending = false
+
+    private struct NativeFileDraft {
+        let selection: PendingChatAttachment
+        let origin: Session.TranscriptTarget
+    }
+
+    private enum FilePickerDestination {
+        case hosted(Int)
+        case native(Session.TranscriptTarget)
+
+        var allowsMultipleSelection: Bool {
+            if case .hosted = self { return true }
+            return false
+        }
+    }
 
     /// The live bubble's scroll target. A constant because there is at most
     /// one per chat and it has no message id to borrow.
@@ -412,18 +432,15 @@ struct ChatView: View {
         .dynamicTypeSize(...DynamicTypeSize.accessibility5)
         .photosPicker(isPresented: $pickingPhoto, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, item in
-            guard let item else { return }
-            Task { await addPhoto(item); photoItem = nil }
+            guard let item, let generation = photoPickerGeneration else { return }
+            Task { await addPhoto(item, on: generation); photoItem = nil }
         }
         .fileImporter(
             isPresented: $pickingFile,
             allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            if case let .success(urls) = result {
-                Task { await addFiles(urls) }
-            }
-        }
+            allowsMultipleSelection: filePickerDestination?.allowsMultipleSelection == true,
+            onCompletion: handleFilePicker
+        )
         .navigationDestination(isPresented: $showingComputer) {
             if case let .bot(bot) = current { ComputerView(bot: bot) }
         }
@@ -514,6 +531,17 @@ struct ChatView: View {
             session.stopDraftVoice(owner: draftVoiceOwner)
             recordingCapabilityTask?.cancel()
             if dictation.isStarting || dictation.isListening { dictation.stop() }
+        }
+        .onChange(of: fileDraftMoved) { _, moved in
+            guard moved, let file = nativeFileDraft, fileDraftMoved else { return }
+            // This local caption and file belong to the previous composer.
+            // A removed pairing cannot reclaim either from the session.
+            session.parkFileDraft(file.selection, text: draft, from: file.origin)
+            nativeFileDraft = nil
+            draft = ""
+        }
+        .onChange(of: session.chatDraftRecoveryGeneration) { _, generation in
+            if !pendingAttachments.isEmpty, pendingAttachmentsGeneration != generation { clearPendingAttachments() }
         }
         .onChange(of: showingComputer) { _, shown in
             if shown {
@@ -1548,11 +1576,26 @@ struct ChatView: View {
             out.append(PlusAction(
                 id: "photo", systemImage: "photo", title: "Photo",
                 subtitle: "Attach a photo from your library"
-            ) { pickingPhoto = true })
+            ) {
+                photoPickerGeneration = session.chatDraftRecoveryGeneration
+                pickingPhoto = true
+            })
             out.append(PlusAction(
                 id: "file", systemImage: "doc", title: "File",
                 subtitle: "Attach any file from Files"
-            ) { pickingFile = true })
+            ) {
+                filePickerDestination = .hosted(session.chatDraftRecoveryGeneration)
+                pickingFile = true
+            })
+        } else if nativeFileDraft == nil, !readingNativeFile, let target = nativeTextFileTarget {
+            out.append(PlusAction(
+                id: "file", systemImage: "doc", title: "File",
+                subtitle: "Attach one UTF-8 text file up to 128 KB"
+            ) {
+                guard nativeTextFileTarget == target, nativeFileDraft == nil, !readingNativeFile else { return }
+                filePickerDestination = .native(target)
+                pickingFile = true
+            })
         }
         out.append(PlusAction(
             id: "dictate",
@@ -1735,9 +1778,32 @@ struct ChatView: View {
         )
     }
 
+    private var nativeTextFileTarget: Session.TranscriptTarget? {
+        guard isChatVisible, !sending, pendingAttachments.isEmpty,
+              !dictation.isListening, !dictation.isStarting, dictation.recordedWAV == nil else { return nil }
+        return session.nativeTextFileTarget(for: current, threadID: displayedThreadId)
+    }
+
+    private var fileDraftMoved: Bool {
+        guard let file = nativeFileDraft else { return false }
+        return !session.ownsFileDraft(file.origin, for: current, threadID: displayedThreadId)
+    }
+
+    private func sendTarget(for file: NativeFileDraft) -> Session.TranscriptTarget? {
+        guard session.ownsFileDraft(file.origin, for: current, threadID: displayedThreadId),
+              session.isCurrentSendDestination(file.origin, for: current, threadID: displayedThreadId) else { return nil }
+        return nativeTextFileTarget
+    }
+
     private var canSend: Bool {
-        guard !displayingArchive else { return false }
+        guard !displayingArchive, !readingNativeFile else { return false }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let nativeFileDraft {
+            return !text.isEmpty && sendTarget(for: nativeFileDraft) != nil
+        }
+        guard pendingAttachments.isEmpty || pendingAttachmentsGeneration == session.chatDraftRecoveryGeneration else {
+            return false
+        }
         let nativeTurnIsBusy = session.nativeChatTextOnly == true && current.busy && displayedThreadId == current.threadId
         return (!text.isEmpty || !pendingAttachments.isEmpty) && !sending
             && !nativeTurnIsBusy && !(dictation.recordedWAV != nil && current.busy)
@@ -1771,7 +1837,7 @@ struct ChatView: View {
 
     @discardableResult
     private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Bool, Never>? {
-        guard !displayingArchive else { return nil }
+        guard !displayingArchive, !readingNativeFile else { return nil }
         // This also cancels an in-flight permission prompt before it can
         // open the microphone after the message has already been sent.
         recordingCapabilityTask?.cancel()
@@ -1782,6 +1848,17 @@ struct ChatView: View {
             dictation.recordedTranscript.map { (data: data, transcript: $0) }
         }
         guard !text.isEmpty || !outgoing.isEmpty, !sending else { return nil }
+        let nativeFile = nativeFileDraft
+        let nativeFileTarget: Session.TranscriptTarget?
+        if let nativeFile {
+            guard explicitText == nil, busyDelivery == nil, !text.isEmpty,
+                  outgoing.isEmpty, recording == nil,
+                  let target = sendTarget(for: nativeFile) else { return nil }
+            nativeFileTarget = target
+        } else {
+            nativeFileTarget = nil
+            guard outgoing.isEmpty || pendingAttachmentsGeneration == session.chatDraftRecoveryGeneration else { return nil }
+        }
         // The server intentionally refuses recorded sends while a bot is
         // steering; keep the capture locally rather than upload an orphan.
         guard recording == nil || !current.busy else { return nil }
@@ -1825,6 +1902,7 @@ struct ChatView: View {
         let recoveryGeneration = session.chatDraftRecoveryGeneration
         draft = ""
         clearPendingAttachments()
+        nativeFileDraft = nil
         dictation.discardRecording()
         showCommandHUD = false
         // Sending is the reader asking to be at the newest message again,
@@ -1855,15 +1933,20 @@ struct ChatView: View {
             : explicitDelivery
         let delivery = resolvedDelivery?.rawValue
         let task = Task {
-            let outcome = await session.send(
-                sentText,
-                to: targetChat,
-                intoConversation: targetThread,
-                attachments: outgoing,
-                recording: recording,
-                busyDelivery: delivery,
-                on: routeGeneration
-            )
+            let outcome: Session.MessageSendOutcome
+            if let nativeFile, let nativeFileTarget {
+                outcome = await session.sendNativeTextFile(nativeFile.selection, text: sentText, to: nativeFileTarget)
+            } else {
+                outcome = await session.send(
+                    sentText,
+                    to: targetChat,
+                    intoConversation: targetThread,
+                    attachments: outgoing,
+                    recording: recording,
+                    busyDelivery: delivery,
+                    on: routeGeneration
+                )
+            }
             sending = false
             if outcome.ok,
                case let .bot(bot) = targetChat,
@@ -1885,6 +1968,16 @@ struct ChatView: View {
                 clientNonce: outcome.clientNonce,
                 transcript: transcript
             ) else { return outcome.ok }
+            if let nativeFile {
+                guard isChatVisible, draft.isEmpty, nativeFileDraft == nil, !readingNativeFile,
+                      pendingAttachments.isEmpty, !dictation.isListening, !dictation.isStarting,
+                      dictation.recordedWAV == nil,
+                      session.ownsFileDraft(nativeFile.origin, for: current, threadID: displayedThreadId),
+                      session.isCurrentSendDestination(nativeFile.origin, for: current, threadID: threadId),
+                      session.takeRejectedSendDraft(outcome.clientNonce, for: current, threadID: threadId) != nil
+                else { return outcome.ok }
+                nativeFileDraft = nativeFile
+            }
             if draft.isEmpty { draft = sentText }
             if pendingAttachments.isEmpty { replacePendingAttachments(outgoing) }
             if let recording, dictation.recordedWAV == nil {
@@ -1897,7 +1990,7 @@ struct ChatView: View {
 
     private var canRestoreRejectedDraft: Bool {
         isChatVisible && canShowComposerForDisplayedThread && !current.isOff && !sending && draft.isEmpty && pendingAttachments.isEmpty
-            && !dictation.isListening && !dictation.isStarting && dictation.recordedWAV == nil
+            && nativeFileDraft == nil && !dictation.isListening && !dictation.isStarting && dictation.recordedWAV == nil
     }
 
     private func restoreRejectedDraft(_ id: String, focus: Bool = false) {
@@ -1905,6 +1998,9 @@ struct ChatView: View {
               let unsent = session.takeRejectedSendDraft(id, for: current, threadID: displayedThreadId) else { return }
         draft = unsent.text
         replacePendingAttachments(unsent.attachments)
+        if let file = unsent.nativeTextFile, let origin = session.transcriptTarget(for: current, threadID: displayedThreadId) {
+            nativeFileDraft = NativeFileDraft(selection: file, origin: origin)
+        }
         if let recording = unsent.recording {
             dictation.restoreRecording(recording.data, transcript: recording.transcript)
         }
@@ -2161,10 +2257,11 @@ struct ChatView: View {
                 .padding(.horizontal, 4)
             }
 
-            if !pendingAttachments.isEmpty {
+            let composerAttachments = pendingAttachments + (fileDraftMoved ? [] : nativeFileDraft.map { [$0.selection] } ?? [])
+            if !composerAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(pendingAttachments) { item in
+                        ForEach(composerAttachments) { item in
                             HStack(spacing: 6) {
                                 PendingAttachmentGlyph(item: item)
                                 VStack(alignment: .leading, spacing: 1) {
@@ -2176,8 +2273,12 @@ struct ChatView: View {
                                         .foregroundStyle(Color.secondary)
                                 }
                                 Button {
-                                    ComposerPendingThumbnailCache.remove(id: item.id)
-                                    pendingAttachments.removeAll { $0.id == item.id }
+                                    if nativeFileDraft?.selection.id == item.id {
+                                        nativeFileDraft = nil
+                                    } else {
+                                        ComposerPendingThumbnailCache.remove(id: item.id)
+                                        pendingAttachments.removeAll { $0.id == item.id }
+                                    }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(Color.secondary)
@@ -2267,8 +2368,9 @@ struct ChatView: View {
         .padding(.top, 6)
         .padding(.bottom, 8)
         .onDrop(of: [.image, .fileURL, .pdf, .data], isTargeted: nil) { providers in
-            guard session.nativeChatTextOnly != true else { return false }
-            Task { await addDropItems(providers) }
+            let generation = session.chatDraftRecoveryGeneration
+            guard allowsHostedAttachment(on: generation) else { return false }
+            Task { await addDropItems(providers, on: generation) }
             return true
         }
     }
@@ -2356,6 +2458,11 @@ struct ChatView: View {
     /// belongs to that conversation:  queued there while the bot works, and
     /// the active conversation is moved first when the bot is idle.
     private var sendHint: String {
+        if nativeFileDraft != nil {
+            return draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Enter a message to send this file"
+                : "Sends your message with the text file"
+        }
         guard let viewed = viewedThreadId, viewed != current.threadId else {
             if case .bot = current, current.busy, session.nativeChatTextOnly == false {
                 return busySendDefaultMode() == "steer"
@@ -2486,18 +2593,20 @@ struct ChatView: View {
     }
 
     private func pasteFromClipboard() {
+        let generation = session.chatDraftRecoveryGeneration
+        guard allowsHostedAttachment(on: generation) else { return }
         let board = UIPasteboard.general
         if board.hasImages, let image = board.image {
-            addUIImage(image, name: "pasted-image.jpg")
+            addUIImage(image, name: "pasted-image.jpg", on: generation)
             return
         }
         if let urls = board.urls, !urls.isEmpty {
-            Task { await addFiles(urls) }
+            Task { await addFiles(urls, on: generation) }
             return
         }
         if let data = board.data(forPasteboardType: UTType.pdf.identifier)
             ?? board.data(forPasteboardType: "com.adobe.pdf") {
-            enqueue(name: "pasted.pdf", mime: "application/pdf", data: data)
+            enqueue(name: "pasted.pdf", mime: "application/pdf", data: data, on: generation)
             return
         }
         for item in board.items {
@@ -2510,24 +2619,27 @@ struct ChatView: View {
                 let mime = ChatAttachments.sniffImageMIME(data)
                     ?? ChatAttachments.mime(forExtension: ut?.preferredFilenameExtension ?? "")
                 let ext = ut?.preferredFilenameExtension.map { ".\($0)" } ?? ""
-                enqueue(name: "pasted-file\(ext)", mime: mime, data: data)
+                enqueue(name: "pasted-file\(ext)", mime: mime, data: data, on: generation)
                 return
             }
         }
         session.actionError = "The clipboard has no image or file to attach."
     }
 
-    private func addPhoto(_ item: PhotosPickerItem) async {
-        guard let data = try? await item.loadTransferable(type: Data.self) else {
+    private func addPhoto(_ item: PhotosPickerItem, on generation: Int) async {
+        guard allowsHostedAttachment(on: generation) else { return }
+        let loaded = try? await item.loadTransferable(type: Data.self)
+        guard allowsHostedAttachment(on: generation) else { return }
+        guard let data = loaded else {
             session.actionError = "That photo could not be read."
             return
         }
         if let mime = ChatAttachments.sniffImageMIME(data) {
-            enqueue(name: suggestedPhotoName(mime: mime), mime: mime, data: data)
+            enqueue(name: suggestedPhotoName(mime: mime), mime: mime, data: data, on: generation)
             return
         }
         if let image = UIImage(data: data) {
-            addUIImage(image, name: "photo.jpg")
+            addUIImage(image, name: "photo.jpg", on: generation)
             return
         }
         session.actionError = "Choose a PNG, JPEG, GIF, or WebP image."
@@ -2542,48 +2654,103 @@ struct ChatView: View {
         }
     }
 
-    private func addUIImage(_ image: UIImage, name: String) {
+    private func addUIImage(_ image: UIImage, name: String, on generation: Int) {
         guard let data = image.jpegData(compressionQuality: 0.9) else {
             session.actionError = "That image could not be attached."
             return
         }
-        enqueue(name: name, mime: "image/jpeg", data: data)
+        enqueue(name: name, mime: "image/jpeg", data: data, on: generation)
     }
 
-    private func addFiles(_ urls: [URL]) async {
+    private func handleFilePicker(_ result: Result<[URL], Error>) {
+        let destination = filePickerDestination
+        filePickerDestination = nil
+        guard case let .success(urls) = result else { return }
+        switch destination {
+        case .hosted(let generation):
+            Task { await addFiles(urls, on: generation) }
+        case .native(let target):
+            guard !readingNativeFile, urls.count == 1, let url = urls.first else { return }
+            readingNativeFile = true
+            Task {
+                defer { readingNativeFile = false }
+                await addNativeTextFile(url, from: target)
+            }
+        case nil:
+            break
+        }
+    }
+
+    private func addNativeTextFile(_ url: URL, from target: Session.TranscriptTarget) async {
+        guard nativeTextFileTarget == target, nativeFileDraft == nil else { return }
+        do {
+            let data = try await Task.detached(priority: .userInitiated) {
+                try Self.readNativeTextFile(url)
+            }.value
+            guard nativeTextFileTarget == target, nativeFileDraft == nil else { return }
+            let selection = PendingChatAttachment(name: url.lastPathComponent, mime: "text/plain", data: data)
+            if NativePairedTextFile(selection: selection) == nil {
+                session.actionError = "Choose a supported, nonempty UTF-8 text file."
+            } else {
+                nativeFileDraft = NativeFileDraft(selection: selection, origin: target)
+            }
+        } catch let error as CocoaError where error.code == .fileReadTooLarge {
+            guard nativeTextFileTarget == target else { return }
+            session.actionError = "Choose a text file no larger than 128 KB."
+        } catch {
+            guard nativeTextFileTarget == target else { return }
+            session.actionError = "Could not read \(url.lastPathComponent)."
+        }
+    }
+
+    nonisolated private static func readNativeTextFile(_ url: URL) throws -> Data {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        return try NativePairedTextFile.readSelectedFile(at: url)
+    }
+
+    private func allowsHostedAttachment(on generation: Int) -> Bool {
+        session.chatDraftRecoveryGeneration == generation && session.nativeChatTextOnly != true && nativeFileDraft == nil
+    }
+
+    private func addFiles(_ urls: [URL], on generation: Int) async {
+        guard allowsHostedAttachment(on: generation) else { return }
         for url in urls {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
                 let mime = ChatAttachments.selectedFileMIME(name: url.lastPathComponent, data: data)
-                enqueue(name: url.lastPathComponent, mime: mime, data: data)
+                enqueue(name: url.lastPathComponent, mime: mime, data: data, on: generation)
             } catch {
                 session.actionError = "Could not read \(url.lastPathComponent)."
             }
         }
     }
 
-    private func addDropItems(_ providers: [NSItemProvider]) async {
+    private func addDropItems(_ providers: [NSItemProvider], on generation: Int) async {
         for provider in providers {
+            guard allowsHostedAttachment(on: generation) else { return }
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 if let url = await loadFileURL(from: provider) {
-                    await addFiles([url])
+                    await addFiles([url], on: generation)
                 }
                 continue
             }
             if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 if let data = try? await loadData(from: provider, type: UTType.image) {
+                    guard allowsHostedAttachment(on: generation) else { return }
                     if let mime = ChatAttachments.sniffImageMIME(data) {
-                        enqueue(name: "dropped-image", mime: mime, data: data)
+                        enqueue(name: "dropped-image", mime: mime, data: data, on: generation)
                     } else if let image = UIImage(data: data) {
-                        addUIImage(image, name: "dropped-image.jpg")
+                        addUIImage(image, name: "dropped-image.jpg", on: generation)
                     }
                 }
                 continue
             }
             if let data = try? await loadData(from: provider, type: UTType.data) {
-                enqueue(name: "dropped-file", mime: "application/octet-stream", data: data)
+                guard allowsHostedAttachment(on: generation) else { return }
+                enqueue(name: "dropped-file", mime: "application/octet-stream", data: data, on: generation)
             }
         }
     }
@@ -2615,7 +2782,9 @@ struct ChatView: View {
         }
     }
 
-    private func enqueue(name: String, mime: String, data: Data) {
+    private func enqueue(name: String, mime: String, data: Data, on generation: Int) {
+        guard allowsHostedAttachment(on: generation), !readingNativeFile else { return }
+        if !pendingAttachments.isEmpty, pendingAttachmentsGeneration != generation { clearPendingAttachments() }
         let normalized = ChatAttachments.normalizeMIME(mime)
         let resolved = ChatAttachments.isAllowedMIME(normalized) ? normalized : "application/octet-stream"
         let ceiling = ChatAttachments.maxBytes(forMIME: resolved)
@@ -2643,9 +2812,11 @@ struct ChatView: View {
             }
             let jpegName = (name as NSString).deletingPathExtension + ".jpg"
             pendingAttachments.append(PendingChatAttachment(name: jpegName, mime: "image/jpeg", data: jpeg))
+            pendingAttachmentsGeneration = generation
             return
         }
         pendingAttachments.append(PendingChatAttachment(name: name, mime: resolved, data: data))
+        pendingAttachmentsGeneration = generation
     }
 
     /// Drop decoded thumbs for attachments that leave the strip.
@@ -2663,6 +2834,7 @@ struct ChatView: View {
             ComposerPendingThumbnailCache.reinstate(id: item.id)
         }
         pendingAttachments = next
+        pendingAttachmentsGeneration = next.isEmpty ? nil : session.chatDraftRecoveryGeneration
     }
 }
 

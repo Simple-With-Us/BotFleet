@@ -2246,8 +2246,9 @@ public actor DatabaseService {
     /// A deleted conversation cannot be recreated by an in-flight send.
     func claimCompanionPrompt(
         _ message: MessageRecord, botId: String, roomId: String?,
-        nativeMacQueueAuthorization: NativeMacQueueAuthorization? = nil
-    ) throws -> CompanionPromptClaim {
+        nativeMacQueueAuthorization: NativeMacQueueAuthorization? = nil,
+        beforePairedFileSync: (@Sendable () async -> Void)? = nil
+    ) async throws -> CompanionPromptClaim {
         guard !message.id.isEmpty, !message.id.utf8.contains(0),
               !message.id.hasPrefix(NativeMacReplyRequest.messageIDPrefix) else { return .invalidMessageId }
         let fromNativeMacQueue = nativeMacQueueAuthorization != nil
@@ -2255,6 +2256,27 @@ public actor DatabaseService {
         guard !message.threadId.isEmpty, !message.threadId.utf8.contains(0),
               !botId.isEmpty, !botId.utf8.contains(0),
               roomId.map({ !$0.isEmpty && !$0.utf8.contains(0) }) ?? true else { return .conversationUnavailable }
+        try Task.checkCancellation()
+        let pairedOwner = NativePairedPromptOwner.current
+        let prepared: NativePairedFileCommit.Prepared?
+        if let plan = pairedOwner?.pairedFile {
+            guard !fromNativeMacQueue, roomId == nil, plan.botID.utf8.elementsEqual(botId.utf8),
+                  try pairedOwner?.metadataForInsert(message) != nil,
+                  try canClaimCompanionPrompt(threadId: message.threadId, botId: botId, roomId: roomId)
+            else { return .conversationUnavailable }
+            do {
+                prepared = try await plan.prepare(beforeSync: beforePairedFileSync)
+            } catch NativeCompanionChat.Failure.unavailable {
+                return .conversationUnavailable
+            }
+        } else {
+            prepared = nil
+        }
+        var keepPreparedFile = false
+        defer { prepared?.finish(keepingFile: keepPreparedFile) }
+
+        // File preparation can suspend.  Start a fresh claim with no further
+        // suspension and recheck all mutable conversation and pairing state.
         try Task.checkCancellation()
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
@@ -2272,6 +2294,21 @@ public actor DatabaseService {
                     throw NativeMacQueueError.conflict
                 }
             }
+            // The desktop tools may have suspended since admission. Check the
+            // original primary conversation and device before publishing a file.
+            if let plan = pairedOwner?.pairedFile {
+                guard prepared != nil, plan.authorization.isAuthorized,
+                      plan.listener.isAuthorized, plan.admission.isAuthorized,
+                      let record = try loadBot(id: botId),
+                      let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                      bot.id.utf8.elementsEqual(botId.utf8), bot.threadId.utf8.elementsEqual(message.threadId.utf8),
+                      record.threadId?.utf8.elementsEqual(message.threadId.utf8) != false,
+                      !bot.isOff, bot.busy != true, bot.inflightThreadId == nil, bot.activeLeafId == nil,
+                      try !hasUnfinishedNativeMacSends(botId: botId),
+                      try !hasBlockingDesktopThreadWait(botId: botId)
+                else { throw NativeCompanionChat.Failure.unavailable }
+                try requireWritableDesktopThread(botId: botId, threadId: message.threadId)
+            }
             func commitPrompt() throws -> CompanionPromptClaim {
                 try Task.checkCancellation()
                 let claim: CompanionPromptClaim = try writeMessage(message, insertOnly: true) ? .stored : .duplicate
@@ -2283,11 +2320,22 @@ public actor DatabaseService {
                         """, [message.id])
                     guard changed == 1 else { throw NativeMacQueueError.conflict }
                 }
-                try execute(sql: "COMMIT;")
+                if case .stored = claim, let prepared {
+                    try prepared.commit { try execute(sql: "COMMIT;") }
+                    keepPreparedFile = true
+                } else {
+                    try execute(sql: "COMMIT;")
+                }
                 return claim
             }
             if let nativeMacQueueAuthorization { return try nativeMacQueueAuthorization.whileOpen(commitPrompt) }
             return try commitPrompt()
+        } catch NativeCompanionChat.Failure.unavailable {
+            try execute(sql: "ROLLBACK;")
+            return .conversationUnavailable
+        } catch is NativeDesktopChatError where NativePairedPromptOwner.current?.pairedFile != nil {
+            try execute(sql: "ROLLBACK;")
+            return .conversationUnavailable
         } catch {
             try? execute(sql: "ROLLBACK;")
             throw error

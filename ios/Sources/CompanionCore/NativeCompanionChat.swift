@@ -10,6 +10,7 @@ struct NativePairedPromptOwner: Sendable {
     let threadID: String
     let text: String
     let admissionKey: String
+    let pairedFile: NativePairedFileCommit?
 
     func metadataForInsert(_ message: MessageRecord) throws -> String? {
         guard message.id.utf8.elementsEqual(messageID.utf8), message.threadId.utf8.elementsEqual(threadID.utf8),
@@ -66,7 +67,7 @@ actor NativeCompanionChat {
     }
 
     enum Failure: Error, Equatable, Sendable {
-        case invalidPrompt, invalidRequestID, missingConversation, unavailable, busy, conflict
+        case invalidPrompt, invalidRequestID, missingConversation, unavailable, busy, conflict, fileNotAccepted
     }
 
     enum Event: Sendable {
@@ -108,6 +109,7 @@ actor NativeCompanionChat {
     private struct Admission {
         let destination: Destination
         let text: String
+        let fileBytes: Data?
         let task: Task<Receipt, Error>
     }
 
@@ -180,10 +182,19 @@ actor NativeCompanionChat {
 
     func submit(
         _ destination: Destination, text: String, requestID: String, deviceID: String,
-        authorization: NativeApprovalAuthorization? = nil
+        authorization: NativeApprovalAuthorization? = nil, textFile: NativePairedFileSubmission? = nil
     ) async throws -> Receipt {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !prompt.utf8.contains(0) else { throw Failure.invalidPrompt }
+        if prompt.contains("<attached-") {
+            // Only a computer-generated marker can link an attachment to a
+            // paired message. Ordinary prose may still mention the tag name.
+            let parts = ChatAttachments.split(prompt)
+            guard parts.files.isEmpty, parts.images.isEmpty else { throw Failure.invalidPrompt }
+        }
+        if textFile != nil {
+            guard case .bot = destination, authorization != nil else { throw Failure.unavailable }
+        }
         guard !deviceID.isEmpty, !deviceID.utf8.contains(0), Self.isValidRequestID(requestID) else {
             throw Failure.invalidRequestID
         }
@@ -197,7 +208,8 @@ actor NativeCompanionChat {
         let admissionKey = "phone-\(digest)"
         let messageId = requestID
         if let pending = admissions[admissionKey] {
-            guard pending.destination == destination, pending.text.utf8.elementsEqual(prompt.utf8) else {
+            guard pending.destination == destination, pending.text.utf8.elementsEqual(prompt.utf8),
+                  pending.fileBytes == textFile?.file.data else {
                 throw Failure.conflict
             }
             return try await pending.task.value
@@ -207,10 +219,10 @@ actor NativeCompanionChat {
         let task = Task {
             try await admit(
                 destination, text: prompt, messageId: messageId, admissionKey: admissionKey,
-                deviceID: Data(deviceID.utf8), authorization: authorization
+                deviceID: Data(deviceID.utf8), authorization: authorization, textFile: textFile
             )
         }
-        admissions[admissionKey] = Admission(destination: destination, text: prompt, task: task)
+        admissions[admissionKey] = Admission(destination: destination, text: prompt, fileBytes: textFile?.file.data, task: task)
         defer { admissions.removeValue(forKey: admissionKey) }
         return try await task.value
     }
@@ -431,19 +443,43 @@ actor NativeCompanionChat {
 
     private func admit(
         _ destination: Destination, text: String, messageId: String, admissionKey: String,
-        deviceID: Data, authorization: NativeApprovalAuthorization?
+        deviceID: Data, authorization: NativeApprovalAuthorization?, textFile: NativePairedFileSubmission?
     ) async throws -> Receipt {
         let threadId = destination.threadId
         let owned = try await validate(destination)
         let receipt = Receipt(threadId: threadId, messageId: messageId)
-        if let prior = try await acceptedReceipt(receipt, text: text, admissionKey: admissionKey) { return prior }
+        // The wire identity is independent of the random local filename.
+        // A replay checks its original pairing, content and destination
+        // before any filesystem change or provider action.
+        let storedKey: String
+        let pairedFile: NativePairedFileCommit?
+        let prompt: String
+        if let textFile {
+            guard case .bot(let bot) = owned, let authorization,
+                  let store = await database.nativeMacQueueAttachmentStore() else { throw Failure.unavailable }
+            storedKey = admissionKey + "-file-" + SHA256.hash(data: textFile.file.data).map { String(format: "%02x", $0) }.joined()
+            let plan = store.planPairedFile(textFile, botID: bot.id, authorization: authorization)
+            pairedFile = plan
+            prompt = plan.compose(text)
+            guard prompt.utf8.count <= CompanionFieldLimits.messageContent,
+                  plan.matches(prompt: prompt, messageID: messageId, threadID: threadId) else {
+                throw Failure.invalidPrompt
+            }
+        } else {
+            pairedFile = nil
+            storedKey = admissionKey
+            prompt = text
+        }
+        if let prior = try await acceptedReceipt(
+            receipt, text: text, admissionKey: storedKey, pairedFile: pairedFile
+        ) { return prior }
 
         let dispatch: @Sendable () async throws -> AsyncStream<Frame>
         switch owned {
         case .bot(let bot):
             guard let availability = try? JSONDecoder().decode(BotAvailability.self, from: Data(bot.rawJSON.utf8)),
                   availability.off != true else { throw Failure.unavailable }
-            dispatch = { try await self.send(bot.id, threadId, text, messageId) }
+            dispatch = { try await self.send(bot.id, threadId, prompt, messageId) }
         case .nativeRoom(let room):
             // Keep the validated recipients across transcript and interaction setup.
             guard let roomTurns else { throw Failure.unavailable }
@@ -469,7 +505,7 @@ actor NativeCompanionChat {
             let interaction = await openInteraction(key, generation: generation)
             guard authorization?.isAuthorized != false else { throw Failure.unavailable }
             let owner = NativePairedPromptOwner(
-                messageID: messageId, threadID: threadId, text: text, admissionKey: admissionKey
+                messageID: messageId, threadID: threadId, text: prompt, admissionKey: storedKey, pairedFile: pairedFile
             )
             frames = try await NativePairedPromptOwner.$current.withValue(owner) {
                 if let interaction { return try await interaction.withProviderContext(dispatch) }
@@ -481,9 +517,24 @@ actor NativeCompanionChat {
                 turns.removeValue(forKey: key)
                 publish(.busy(destination, false))
             }
+            if let pairedFile {
+                // A failed dispatcher can lose its receipt after commit.
+                // Fence any late claim before checking SQLite. Never invite
+                // a retry unless the request is provably absent.
+                pairedFile.admission.invalidate()
+                if let prior = try await acceptedReceipt(
+                    receipt, text: text, admissionKey: storedKey, pairedFile: pairedFile
+                ) { return prior }
+                guard pairedFile.authorization.isAuthorized, pairedFile.listener.isAuthorized else {
+                    throw Failure.unavailable
+                }
+                throw Failure.fileNotAccepted
+            }
             if let error = error as? NativeDesktopChatError, case .turnAlreadyActive = error { throw Failure.busy }
             if case .protocolError(code: "duplicate_user_message_id", message: _)? = error as? EngineDriverError {
-                if let prior = try await acceptedReceipt(receipt, text: text, admissionKey: admissionKey) { return prior }
+                if let prior = try await acceptedReceipt(
+                    receipt, text: text, admissionKey: storedKey, pairedFile: pairedFile
+                ) { return prior }
                 throw Failure.conflict
             }
             throw Failure.unavailable
@@ -525,11 +576,14 @@ actor NativeCompanionChat {
         }
     }
 
-    private func acceptedReceipt(_ receipt: Receipt, text: String, admissionKey: String) async throws -> Receipt? {
+    private func acceptedReceipt(
+        _ receipt: Receipt, text: String, admissionKey: String, pairedFile: NativePairedFileCommit?
+    ) async throws -> Receipt? {
         guard let prior = try await database.loadMessage(id: receipt.messageId) else { return nil }
         guard NativePairedPromptOwner.recordedKey(in: prior) == admissionKey,
               prior.threadId.utf8.elementsEqual(receipt.threadId.utf8), prior.role == "user", prior.kind == "text",
-              prior.content.utf8.elementsEqual(text.utf8) else { throw Failure.conflict }
+              pairedFile?.matchesReplay(prior: prior, text: text) ?? prior.content.utf8.elementsEqual(text.utf8)
+        else { throw Failure.conflict }
         return receipt
     }
 
