@@ -129,9 +129,28 @@ actor NativeDesktopRoomService {
                        foreground: foreground, expectedRoom: expectedRoom)
     }
 
+    func sendFromMacWindow(
+        roomReply request: NativeMacReplyRequest, expectedRoom room: Room, foreground: NativeForegroundChatActivity
+    ) async throws -> NativeDesktopRoomTurn {
+        guard let audience = request.reply.roomAudience, NativeMessageReply.audience(of: room) == audience else {
+            throw NativeDesktopRoomError.wrongThread
+        }
+        let authorization = NativeMacQueueAuthorization()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await send(
+                roomId: room.id, threadId: room.threadId, text: request.text, origin: .macWindow,
+                foreground: foreground, expectedRoom: room, reply: (request, authorization)
+            )
+        } onCancel: {
+            authorization.invalidate()
+        }
+    }
+
     private func send(
         roomId: String, threadId: String, text: String, origin requestedOrigin: NativeTurnOrigin,
-        foreground: NativeForegroundChatActivity? = nil, expectedRoom: Room? = nil
+        foreground: NativeForegroundChatActivity? = nil, expectedRoom: Room? = nil,
+        reply: (request: NativeMacReplyRequest, authorization: NativeMacQueueAuthorization)? = nil
     ) async throws -> NativeDesktopRoomTurn {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw NativeDesktopChatError.emptyMessage }
@@ -161,6 +180,7 @@ actor NativeDesktopRoomService {
             }
         }
         let roster = try await storedBots()
+        // Only the newly typed text can address speakers, even if the source mentions everyone.
         let speakers = NativeRoomRouting.responders(to: text, members: room.memberIds.compactMap { roster[$0] },
                                                     policy: room.defaultResponder)
         try Task.checkCancellation()
@@ -172,8 +192,14 @@ actor NativeDesktopRoomService {
         )
         let storedHuman: MessageRecord
         do {
-            storedHuman = try await database.saveNativeRoomMessage(human, roomId: roomId, requireNewID: origin.userMessageId != nil)
-            try Task.checkCancellation()
+            if let reply {
+                // Cancellation and the insert share a gate.  A committed reply belongs to
+                // the window even if the sheet closes just after the database returns.
+                storedHuman = try await database.saveNativeRoomReply(reply.request, authorization: reply.authorization)
+            } else {
+                storedHuman = try await database.saveNativeRoomMessage(human, roomId: roomId, requireNewID: origin.userMessageId != nil)
+                try Task.checkCancellation()
+            }
             guard !stopped else { throw NativeRuntimeServicesError.stopped }
         } catch {
             rounds.removeValue(forKey: roomId)
@@ -184,6 +210,7 @@ actor NativeDesktopRoomService {
         emit(storedHuman, to: output)
         let foreground = origin.isMacWindow ? foreground : nil
         let destination = NativeCompanionChat.Destination.room(id: room.id, threadId: room.threadId)
+        let linkedReply = reply?.request
         let task = Task {
             var ending: NativeForegroundChatActivity.Ending = .completed
             defer {
@@ -203,7 +230,8 @@ actor NativeDesktopRoomService {
                 guard spoken.insert(speaker.id).inserted else { continue }
                 do {
                     let reply = try await speak(
-                        speaker.id, in: state, redactStoredReply: origin.userMessageId != nil, output: output
+                        speaker.id, in: state, redactStoredReply: origin.userMessageId != nil,
+                        linkedReply: linkedReply, output: output
                     )
                     if canInvite, let reply, reply.contains("@") {
                         try Task.checkCancellation()
@@ -279,7 +307,8 @@ actor NativeDesktopRoomService {
     }
 
     private func speak(
-        _ botId: String, in state: Room, redactStoredReply: Bool, output: AsyncStream<Frame>.Continuation
+        _ botId: String, in state: Room, redactStoredReply: Bool,
+        linkedReply: NativeMacReplyRequest?, output: AsyncStream<Frame>.Continuation
     ) async throws -> String? {
         // A member the Node harness still owns is fenced before any turn
         // preparation, so the room round names that fence instead of
@@ -292,8 +321,15 @@ actor NativeDesktopRoomService {
         guard let speaker = members.first(where: { $0.id.utf8.elementsEqual(botId.utf8) }),
               speaker.hidden != true, !speaker.isOff else { return nil }
         let page = try await database.loadRecentMessages(forThread: state.threadId, limit: 30)
-        let prompt = NativeRoomRouting.prompt(room: state, speaker: speaker, members: members,
-                                              history: page.messages.compactMap(NativeDesktopFleetSource.message))
+        if let linkedReply {
+            guard let current = try await database.loadNativeRoom(id: state.id),
+                  current.hasSameNativeAudience(as: state),
+                  try await database.hasStoredNativeMacReply(linkedReply) else { throw NativeDesktopRoomError.wrongThread }
+        }
+        let prompt = NativeRoomRouting.prompt(
+            room: state, speaker: speaker, members: members,
+            history: page.messages.compactMap(NativeDesktopFleetSource.message), linkedReply: linkedReply
+        )
         let providerId = "room-turn-\(UUID().uuidString.lowercased())"
         let authority = NativeRoomLaunchAuthority(
             roomId: state.id, roomThreadId: state.threadId, invocationId: providerId, responderBotId: speaker.id
