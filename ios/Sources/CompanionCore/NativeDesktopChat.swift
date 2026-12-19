@@ -343,6 +343,16 @@ public struct NativeDesktopChat: Sendable {
         }
     }
 
+    /// A legacy import can replace message metadata until its marker is
+    /// durable. Keep an editor draft available through that interval.
+    public func saveNativeRecordingReview(
+        _ edit: MacRecordingEdit, correction: String, comment: String, legacyImport: NativeLegacyStoreImport
+    ) async throws -> RecordingReview {
+        try await database.saveNativeRecordingReview(
+            edit, correction: correction, comment: comment, legacyImport: legacyImport
+        )
+    }
+
     /// Set a reaction on an existing local message without starting a turn.
     public func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
         try await service.setReaction(request)

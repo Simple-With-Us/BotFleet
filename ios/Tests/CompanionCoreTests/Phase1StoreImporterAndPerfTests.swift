@@ -737,6 +737,63 @@ struct Phase1StoreImporterAndPerfTests {
 
     // MARK: - Review Fix 5: the JSON metadata the native columns cannot carry is preserved
 
+    @Test("An imported recording keeps its correction on relaunch and excludes inactive alternatives")
+    func importedRecordingReviewSurvivesRelaunch() async throws {
+        let root = try makeTempDir("recording-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bot = #"{"id":"bot-a","threadId":"thread-a","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1700000000000}"#
+        try Data("[\(bot)]".utf8).write(to: root.appendingPathComponent("bots.json"))
+        func row(_ id: String, _ at: Int64, parent: String? = nil) -> LegacyRow {
+            let relationship = parent.map { #","parentId":"\#($0)""# } ?? ""
+            let fields = #"{"id":"\#(id)","role":"user","kind":"text","at":\#(at),"text":"Message","recording":{"path":"/api/attachments/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.wav","mime":"audio/wav","transcript":"Speech","engine":"apple-on-device"}\#(relationship)}"#
+            return LegacyRow(threadId: "thread-a", id: id, at: at, role: "user", kind: "text", text: "Message", json: fields)
+        }
+        try createLegacyDb(
+            at: root.appendingPathComponent("messages.db").path,
+            rows: [
+                row("root", 1_700_000_000_000), row("other", 1_700_000_001_000, parent: "root"),
+                row("leaf", 1_700_000_002_000, parent: "root"),
+            ],
+            threadState: [(threadId: "thread-a", activeLeafId: "leaf")]
+        )
+        let path = root.appendingPathComponent("native.sqlite").path
+        let db = try DatabaseService(path: path)
+        let legacy = NativeLegacyStoreImport(
+            sourceDirectory: root, markerURL: root.appendingPathComponent("import.json"), harnessIsGone: { true }
+        )
+        // Reproduce a previous run that copied the rows but wrote no marker.
+        _ = try await StoreImporter(batchSize: 10).importStore(from: root, into: db)
+        let target = MacComposerTarget(generation: UUID(), address: .init(
+            host: .nativeThisMac, destination: .bot("bot-a"), threadId: "thread-a"
+        ))
+        func capture(_ id: String) async throws -> MacRecordingEdit {
+            let record = try #require(try await db.loadMessage(id: id))
+            let message = try #require(NativeDesktopFleetSource.message(from: record))
+            return try #require(MacRecordingEdit(message: message, target: target))
+        }
+        let draft = try await capture("root")
+        do {
+            _ = try await db.saveNativeRecordingReview(draft, correction: "Draft", comment: "", legacyImport: legacy)
+            Issue.record("Accepted an edit while the next launch could replace it")
+        } catch NativeRecordingReviewError.importPending {}
+        _ = await legacy.runIfNeeded(into: db)
+        try #require(legacy.canRetainRecordingEdits)
+        let sibling = try await capture("other")
+        do {
+            _ = try await db.saveNativeRecordingReview(sibling, correction: "Stale", comment: "", legacyImport: legacy)
+            Issue.record("Edited an inactive recording")
+        } catch NativeRecordingReviewError.changed {}
+        let accepted = try await db.saveNativeRecordingReview(
+            draft, correction: "Corrected", comment: "Retain this note", legacyImport: legacy
+        )
+        let reopened = try DatabaseService(path: path)
+        #expect(await legacy.runIfNeeded(into: reopened) == .skipped(.alreadyImported))
+        let original = try #require(try await reopened.loadMessage(id: "root"))
+        let other = try #require(try await reopened.loadMessage(id: "other"))
+        #expect(NativeDesktopFleetSource.message(from: original)?.recordingReview == accepted)
+        #expect(NativeDesktopFleetSource.message(from: other)?.recordingReview == nil)
+    }
+
     @Test("StoreImporter preserves the JSON metadata the native columns cannot carry")
     func storeImporterPreservesMessageMetadata() async throws {
         let tempDir = try makeTempDir("metadata-test")

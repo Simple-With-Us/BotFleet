@@ -2270,7 +2270,7 @@ public struct CompanionClient: Sendable {
         let body = Body(recordingEdit: Payload(expectedAt: edit.expectedAt, expectedPath: reference.recording.path,
                                                expectedReview: edit.expectedReview, correction: correction, comment: comment))
         var request = try makeRequest("PATCH", path, encodedBody: body)
-        guard let url = request.url, try HostOrigin(edit.origin.absoluteString).contains(url) else {
+        guard let origin = edit.origin, let url = request.url, try HostOrigin(origin.absoluteString).contains(url) else {
             throw SavedHostError.differentOrigin
         }
         request.cachePolicy = .reloadIgnoringLocalCacheData

@@ -221,7 +221,9 @@ private struct MacRecordingEditor: View {
                 selection.edit, visit: selection.visit, correction: correction, comment: comment
             )
             dismiss()
-        } catch is MacRecordingEditChanged {
+        } catch NativeRecordingReviewError.importPending {
+            saveFailure = "The Mac hasn’t finished importing chat history.\u{00A0} Keep a copy of your draft before closing."
+        } catch NativeRecordingReviewError.changed, is MacRecordingEditChanged {
             saveFailure = Self.changedMessage
         } catch let error as APIError where error.isConflict || error.isNotFound {
             saveFailure = Self.changedMessage
