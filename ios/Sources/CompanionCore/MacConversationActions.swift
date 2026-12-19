@@ -241,8 +241,11 @@ public struct MacLastPrompt: Identifiable, Equatable, Sendable {
     public let leafID: String?
     public let edit: ScopedConversationActions.Action?
     private let source: Message
+    private let draftRevision: UUID?
 
-    public init?(target: MacComposerTarget, visit: UUID, draft: MacComposerDraft, state: CompanionState) {
+    public init?(
+        target: MacComposerTarget, visit: UUID, draft: MacComposerDraft, state: CompanionState, draftRevision: UUID? = nil
+    ) {
         guard draft.canAcceptReusedPrompt, draft.attachmentError == nil,
               case let .bot(botID) = target.destination,
               ScopedConversationActions.isID(botID), ScopedConversationActions.isID(target.threadId),
@@ -282,6 +285,7 @@ public struct MacLastPrompt: Identifiable, Equatable, Sendable {
         }
         self.target = target
         self.visit = visit
+        self.draftRevision = draftRevision
         source = row
         messageID = row.id
         text = original
@@ -290,7 +294,7 @@ public struct MacLastPrompt: Identifiable, Equatable, Sendable {
 
     /// The request ID belongs to one presentation and is excluded from revalidation.
     public static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.target == rhs.target && lhs.visit == rhs.visit
+        lhs.target == rhs.target && lhs.visit == rhs.visit && lhs.draftRevision == rhs.draftRevision
             && lhs.leafID.map({ Data($0.utf8) }) == rhs.leafID.map({ Data($0.utf8) })
             && lhs.edit == rhs.edit && lhs.matchesSource(rhs.source)
     }
