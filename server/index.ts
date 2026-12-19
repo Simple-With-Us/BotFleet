@@ -1472,6 +1472,20 @@ const SCOPED_REPLY_BODY = z.object({
   expectedReplyLeafId: REPLY_MESSAGE_ID,
   idempotencyKey: z.uuid(),
 }).strict();
+// Keep text nested so a host predating scoped Room replies rejects the
+// request instead of accepting an unquoted or misdirected ordinary send.
+const SCOPED_ROOM_REPLY = z.object({
+  roomReply: SCOPED_REPLY_BODY.extend({
+    expectedMemberIds: z.array(REPLY_MESSAGE_ID).min(1).max(256),
+    expectedResponder: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("mentions") }).strict(),
+      z.object({ kind: z.literal("everyone") }).strict(),
+      z.object({ kind: z.literal("member"), botId: REPLY_MESSAGE_ID }).strict(),
+    ]),
+    expectedCreatedAt: z.number().finite(),
+    expectedSourceSHA256: z.string().regex(/^[0-9a-f]{64}$/),
+  }).strict(),
+}).strict();
 const CLIENT_NONCE_ERROR = "clientNonce must be a UUID";
 // Request schema for the explicit per-context send route.  Bodies are
 // untrusted input; the handler only ever sees parsed values.
@@ -3648,6 +3662,8 @@ function publicGroupState(group: GroupRecord) {
     memberIds: publicGroupMemberIds(group),
     supportsFileComments: true,
     supportsScopedMessagePins: true,
+    supportsScopedRoomReplies: group.dm ? undefined : !placementRollbackReadOnly,
+    activeLeafId: store.activeLeaf(group.threadId),
     supportsScopedRoomEdits: group.dm ? undefined : true,
     roomEditsBlocked: group.dm ? undefined : channelTaskBlocked(group),
     working: groupIsWorking(group),
@@ -3685,7 +3701,6 @@ const groupWithThread = (group: GroupRecord) => {
   return {
     ...state,
     messages: store.messagesFor(group.threadId),
-    activeLeafId: store.activeLeaf(group.threadId),
     ...(group.dm ? {} : { tasks: state.tasks ?? store.groupTasks(group.id).map(wireGroupTask) }),
   };
 };
@@ -11454,6 +11469,44 @@ async function runGroupMemberTurn(
   return true;
 }
 
+// No await between checking a Room's audience, resolving its active source,
+// looking for the exact saved receipt and appending the user message.
+// A generic idempotency cache keyed only by UUID could confirm changed text.
+function sendScopedRoomReply(groupId: string, choice: z.infer<typeof SCOPED_ROOM_REPLY>["roomReply"]): RouteReply {
+  const group = store.group(groupId);
+  const stale = { status: 409, body: { error: "The Room or message changed.\u00A0 Select it again." } };
+  if (!group || group.dm || group.threadId !== choice.threadId || group.createdAt !== choice.expectedCreatedAt
+    || group.memberIds.length !== choice.expectedMemberIds.length
+    || new Set(group.memberIds).size !== group.memberIds.length
+    || group.memberIds.some((id, i) => id !== choice.expectedMemberIds[i] || !store.bot(id))
+    || group.defaultResponder.kind !== choice.expectedResponder.kind
+    || (group.defaultResponder.kind === "member" && (choice.expectedResponder.kind !== "member"
+      || group.defaultResponder.botId !== choice.expectedResponder.botId || !group.memberIds.includes(group.defaultResponder.botId)))) {
+    return stale;
+  }
+  const rows = store.messagesFor(choice.threadId);
+  const original = conversationReplyTarget(rows, choice.expectedReplyLeafId, choice.replyToId);
+  if (!original?.text || (original.role !== "user" && original.role !== "bot")
+    || createHash("sha256").update(original.text).digest("hex") !== choice.expectedSourceSHA256) return stale;
+
+  const accepted = (row: Message): RouteReply => ({
+    status: 202,
+    body: { ok: true, threadId: choice.threadId, messageId: row.id, clientNonce: choice.idempotencyKey, replyToId: original.id },
+  });
+  const prior = rows.filter((row) => row.clientNonce === choice.idempotencyKey);
+  if (prior.length) {
+    const row = prior[0];
+    if (prior.length !== 1 || row.role !== "user" || row.kind !== "text" || row.queued || row.queueId || row.steered
+      || row.replyToId !== original.id || row.parentId !== choice.expectedReplyLeafId || row.text !== choice.text) return stale;
+    return accepted(row);
+  }
+  if (store.activeLeaf(choice.threadId) !== choice.expectedReplyLeafId) return stale;
+  if (channelTaskBlocked(group) || updateDrain.active || runtimeQuiescing) {
+    return { status: 429, body: { error: "Wait for the Room to finish before replying." } };
+  }
+  return accepted(startGroupTurn(groupId, choice.text, { replyTo: original, clientNonce: choice.idempotencyKey }));
+}
+
 function startGroupTurn(
   groupId: string, text: string,
   {
@@ -11483,7 +11536,7 @@ function startGroupTurn(
   };
   if (clientNonce) message.clientNonce = clientNonce;
   if (fileComments?.length) message.fileComments = fileComments;
-  store.appendMessage(threadId, message);
+  const stored = store.appendMessage(threadId, message);
   if (!group.dm) store.titleGroupTaskFromFirstMessage(group.id, text, threadId);
 
   const members = group.memberIds
@@ -11544,7 +11597,7 @@ function startGroupTurn(
         tool: { name: unavailableMessage, ok: false },
       });
     }
-    return;
+    return stored;
   }
 
   const operation = beginGroupTurnOperation(groupId, threadId);
@@ -11594,6 +11647,7 @@ function startGroupTurn(
   });
   const tracked = next.finally(() => finishGroupTurnOperation(groupId, operation));
   groupQueues.set(groupId, tracked.catch(() => {}));
+  return stored;
 }
 
 function roomSetupPending(group: GroupRecord): boolean {
@@ -16180,8 +16234,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!switched) return json(res, 404, { error: "no such channel task" });
       const fresh = groupWithThread(switched);
       broadcast({ kind: "group", group: fresh });
+      // A compact switch acknowledges the task only. The full SSE frame
+      // above carries the matching transcript and leaf together.
       const responseGroup = url.searchParams.get("messages") === "0"
-        ? { ...publicGroupState(switched), tasks: store.groupTasks(switched.id).map(wireGroupTask) }
+        ? { ...fresh, messages: undefined, activeLeafId: undefined }
         : fresh;
       return json(res, 200, { group: responseGroup });
     }
@@ -16487,6 +16543,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const body = await readBody(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return json(res, 400, { error: "body must be a JSON object" });
+      }
+      if (Object.hasOwn(body, "roomReply")) {
+        const parsed = SCOPED_ROOM_REPLY.safeParse(body);
+        if (!parsed.success) return json(res, 400, { error: "Invalid Room reply." });
+        const result = sendScopedRoomReply(m[1], parsed.data.roomReply);
+        return json(res, result.status, result.body);
       }
       const text = String(body.text ?? "").trim();
       if (!text) return json(res, 400, { error: "text required" });

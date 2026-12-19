@@ -766,6 +766,8 @@ public struct Room: Codable, Hashable, Identifiable, Sendable {
     public var supportsFileComments: Bool? = nil
     public var supportsScopedMessagePins: Bool? = nil
     public var supportsScopedRoomEdits: Bool? = nil
+    public var supportsScopedRoomReplies: Bool? = nil
+    public var activeLeafId: String? = nil
     public var roomEditsBlocked: Bool? = nil
     public var messages: [Message]?
     public var hasMore: Bool?
