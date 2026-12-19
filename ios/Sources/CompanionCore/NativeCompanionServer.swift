@@ -858,6 +858,7 @@ public actor NativeCompanionServer {
     // A replacement may be reserved while the previous listener still owns
     // the socket. Requests are scoped to the installed listener.
     private(set) var activeListenerGeneration: UInt64?
+    private var fileListenerAuthorization = NativeApprovalAuthorization()
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -2904,7 +2905,8 @@ public actor NativeCompanionServer {
                 }
                 let receipt = try await broker.submit(
                     destination, text: body.text, requestID: body.requestID, deviceID: deviceID,
-                    authorization: authorization, textFile: body.file
+                    authorization: authorization,
+                    textFile: .init(file: body.file, listener: fileListenerAuthorization)
                 )
                 guard authorization.isAuthorized, approvalAuthorizations[deviceID] === authorization,
                       authenticatedDevice(request)?.id == deviceID,
@@ -2968,6 +2970,8 @@ public actor NativeCompanionServer {
             return .error(400, "A valid message is required.")
         } catch NativeCompanionChat.Failure.invalidRequestID {
             return .error(400, "A valid idempotency key is required.")
+        } catch NativeCompanionChat.Failure.fileNotAccepted {
+            return .error(409, "The Mac could not save this file.\u{00A0} Your message was not sent.")
         } catch NativeCompanionChat.Failure.busy {
             return .error(409, "This conversation is already working.")
         } catch NativeCompanionChat.Failure.conflict {
@@ -3767,6 +3771,10 @@ public actor NativeCompanionServer {
     }
 
     private func retireListenerProfileAccess() {
+        // Retiring a socket also retires its outstanding file claims. A
+        // replacement must not revoke the device's existing approval turns.
+        fileListenerAuthorization.invalidate()
+        fileListenerAuthorization = NativeApprovalAuthorization()
         activeListenerGeneration = nil
         windowApprovalAccess.setLinkedDevices([])
         linkingApprovals.removeAll()

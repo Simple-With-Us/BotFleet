@@ -532,6 +532,13 @@ final class NativeApprovalAuthorization: @unchecked Sendable {
         }
     }
 
+    static func whileAuthorized(_ gates: [NativeApprovalAuthorization], _ action: () -> Void) -> Bool {
+        commitIfAuthorized(ordered(gates)) {
+            action()
+            return true
+        }
+    }
+
     func whileAuthorized(_ action: () -> Void) -> Bool {
         lock.withLock {
             guard authorized else { return false }

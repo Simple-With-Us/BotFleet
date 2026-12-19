@@ -2263,13 +2263,18 @@ final class Session: ObservableObject {
 
     private struct SendDestination: Hashable {
         let pairing: SendPairing
-        let owner: TranscriptTarget.Owner
-        let threadID: String
+        private let room: Bool
+        private let ownerID: Data
+        private let threadKey: Data
+        var threadID: String { String(decoding: threadKey, as: UTF8.self) }
 
         init(_ target: TranscriptTarget) {
             pairing = target.route.authority.pairing
-            owner = target.owner
-            threadID = target.threadID
+            switch target.owner {
+            case .bot(let id): room = false; ownerID = Data(id.utf8)
+            case .room(let id): room = true; ownerID = Data(id.utf8)
+            }
+            threadKey = Data(target.threadID.utf8)
         }
     }
 
@@ -2387,6 +2392,19 @@ final class Session: ObservableObject {
         let primaryTasks = (bot.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(target.threadID.utf8) }
         guard primaryTasks.count <= 1, primaryTasks.first?.archivedAt == nil else { return nil }
         return bot
+    }
+
+    func ownsFileDraft(_ origin: TranscriptTarget, for chat: Chat, threadID: String) -> Bool {
+        guard let route = transcriptRoute, route.authority == origin.route.authority else { return false }
+        let visible = TranscriptTarget(route: route, owner: .init(chat), threadID: threadID)
+        return SendDestination(origin) == SendDestination(visible)
+    }
+
+    func parkFileDraft(_ selection: PendingChatAttachment, text: String, from origin: TranscriptTarget) {
+        rememberRejectedDraft(
+            RejectedSendDraft(id: UUID().uuidString, text: text, attachments: [], recording: nil, nativeTextFile: selection),
+            in: SendDestination(origin)
+        )
     }
 
     func sendNativeTextFile(
