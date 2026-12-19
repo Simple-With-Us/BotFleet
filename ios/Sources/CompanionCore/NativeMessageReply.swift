@@ -1,6 +1,6 @@
 import Foundation
 
-/// A plain-text quote in a native main conversation.  The last persisted row
+/// A plain-text quote in a native main conversation or Room.  The last persisted row
 /// anchors the quote to the transcript the person saw when they opened it.
 public struct NativeMessageReply: Identifiable, Hashable, Sendable {
     public let botID: String
@@ -8,13 +8,41 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
     public let sourceID: String
     public let leafID: String
 
-    public var id: String { [botID, threadID, sourceID, leafID].joined(separator: ":") }
+    public var id: String { [roomID ?? botID, threadID, sourceID, leafID].joined(separator: ":") }
+    public let roomID: String?
+    let roomAudience: [Data]?
+    let sourceSender: Sender?
+    let sourceParent: String?
+
+    // Keep the audience immutable while the sheet is open.  The display
+    // name, section and pin can all change without changing recipients.
+    static func audience(of room: Room) -> [Data]? {
+        guard room.supportsScopedMessagePins == true, !room.isBotToBot, room.createdAt.isFinite,
+              ScopedConversationActions.isID(room.id), ScopedConversationActions.isID(room.threadId),
+              !room.memberIds.isEmpty, Set(room.memberIds).count == room.memberIds.count,
+              room.memberIds.allSatisfy(ScopedConversationActions.isID) else { return nil }
+        switch room.defaultResponder.kind {
+        case "everyone", "mentions": guard room.defaultResponder.botId == nil else { return nil }
+        case "agent", "member":
+            guard let lead = room.defaultResponder.botId, room.memberIds.contains(lead) else { return nil }
+        default: return nil
+        }
+        let fields = [room.id, room.threadId, String(room.createdAt.bitPattern), room.bulletin,
+                      room.defaultResponder.kind, room.defaultResponder.botId ?? "",
+                      room.cwd == nil ? "absent" : "present", room.cwd ?? ""]
+        return (fields + room.memberIds).map { Data($0.utf8) }
+    }
 
     let sourceBytes: Data
     let timestamp: Double
     let role: Message.Role
 
-    private init(botID: String, threadID: String, leafID: String, row: Message, text: String) {
+    private init(botID: String, threadID: String, leafID: String, row: Message, text: String,
+                 roomID: String?, roomAudience: [Data]?) {
+        self.roomID = roomID
+        self.roomAudience = roomAudience
+        sourceSender = row.from
+        sourceParent = row.parentId
         self.botID = botID
         self.threadID = threadID
         self.leafID = leafID
@@ -51,13 +79,28 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
 
     public func matchesSource(_ message: Message) -> Bool {
         message.id.utf8.elementsEqual(sourceID.utf8) && message.at == timestamp && message.role == role
-            && Self.isPlainQuote(message) && message.text?.utf8.elementsEqual(sourceBytes) == true
+            && Self.isPlainQuote(message, inRoom: roomID != nil) && message.text?.utf8.elementsEqual(sourceBytes) == true
+            && message.parentId.map { Data($0.utf8) } == sourceParent.map { Data($0.utf8) }
+            && Self.sameSender(message.from, sourceSender)
+    }
+
+    private static func sameSender(_ lhs: Sender?, _ rhs: Sender?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        return lhs.botId.utf8.elementsEqual(rhs.botId.utf8) && lhs.name.utf8.elementsEqual(rhs.name.utf8)
+            && lhs.color.utf8.elementsEqual(rhs.color.utf8)
+    }
+
+    public func isCurrent(room: Room, state: CompanionState) -> Bool {
+        let index = Index(room: room, state: state)
+        guard let roomAudience, index.roomAudience == roomAudience, index.leafID == leafID,
+              let source = index.rows[sourceID] else { return false }
+        return matchesSource(source)
     }
 
     /// A busy indication never grants permission to send. A retry must
     /// recheck the selected message and the database tip after the bot settles.
     public func isWaitingForIdle(in state: CompanionState) -> Bool {
-        guard let bot = state.bot(botID), bot.id.utf8.elementsEqual(botID.utf8),
+        guard roomID == nil, let bot = state.bot(botID), bot.id.utf8.elementsEqual(botID.utf8),
               bot.threadId.utf8.elementsEqual(threadID.utf8), !bot.isOff, bot.hidden != true,
               bot.activeLeafId == nil, !state.conversationBranchesSupported,
               bot.tasks?.contains(where: { $0.threadId == threadID && $0.archivedAt != nil }) != true
@@ -69,22 +112,31 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
 
     public func isCurrent(bot: Bot, state: CompanionState) -> Bool {
         let index = Index(bot: bot, state: state)
-        guard index.botID == botID, index.threadID == threadID, index.leafID == leafID,
+        guard roomID == nil, index.botID == botID, index.threadID == threadID, index.leafID == leafID,
               let source = index.rows[sourceID] else { return false }
         return matchesSource(source)
     }
 
-    static func isPlainQuote(_ row: Message) -> Bool {
+    static func isPlainQuote(_ row: Message, inRoom: Bool = false) -> Bool {
         guard row.at.isFinite, row.kind == .text, row.role == .bot || row.role == .user,
               row.queued != true, row.queueId == nil, row.steered != true,
               row.card == nil, row.command == nil, row.tool == nil, row.automationSource == nil,
-              row.comm == nil, row.from == nil, isChronological(row),
+              row.comm == nil, inRoom ? isRoomText(row) : (row.from == nil && isChronological(row)),
               let text = row.text, text.utf8.prefix(65_537).count <= 65_536,
               ScopedConversationActions.editedText(text) != nil,
               !ScopedConversationActions.hasAttachmentPayload(row),
               WebhookMessageView.parse(text) == nil, ImessageMessageView.parse(text) == nil,
               ImessageMessageView.stripToImessagePrefix(text) == nil else { return false }
         return true
+    }
+
+    private static func isRoomText(_ row: Message) -> Bool {
+        if row.role == .bot {
+            guard let sender = row.from, ScopedConversationActions.isID(sender.botId) else { return false }
+        } else if row.from != nil { return false }
+        var copy = row
+        copy.parentId = nil
+        return isChronological(copy)
     }
 
     /// Native replies carry a reference in the chronological row.  Imported
@@ -105,6 +157,53 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
         fileprivate let threadID: String
         fileprivate var leafID: String?
         fileprivate var rows: [String: Message] = [:]
+        private var roomMembers: Set<String>?
+        fileprivate var roomID: String?
+        fileprivate var roomAudience: [Data]?
+
+        public init(room: Room, state: CompanionState) {
+            botID = ""
+            threadID = room.threadId
+            roomID = room.id
+            let owners = state.rooms.filter { $0.id == room.id || $0.threadId == room.threadId }
+            guard !state.conversationBranchesSupported, owners.count == 1, let live = owners.first,
+                  let audience = NativeMessageReply.audience(of: room), NativeMessageReply.audience(of: live) == audience,
+                  !state.bots.contains(where: {
+                      $0.threadId == room.threadId || $0.tasks?.contains(where: { $0.threadId == room.threadId }) == true
+                  }),
+                  !room.isWorking, room.busyBotId == nil, !live.isWorking, live.busyBotId == nil,
+                  state.pendingQueued[threadID]?.isEmpty != false,
+                  state.streaming[threadID]?.isEmpty != false, state.reasoning[threadID]?.isEmpty != false
+            else { return }
+
+            var persisted: [String: Message] = [:]
+            var parents = Set<String>()
+            for row in state.transcript(forThread: threadID) {
+                guard row.card?.isPending != true else { return }
+                if Self.isWindowProjection(row) { continue }
+                guard ScopedConversationActions.isID(row.id), row.at.isFinite, row.queued != true,
+                      row.queueId == nil, persisted.updateValue(row, forKey: row.id) == nil else { return }
+                if let parent = row.parentId {
+                    guard ScopedConversationActions.isID(parent), parents.insert(parent).inserted else { return }
+                }
+            }
+            // Hydration can sort equal timestamps by ID.  Use the committed
+            // parent links to find the single tip and reject disjoint cycles.
+            let tips = persisted.keys.filter { !parents.contains($0) }
+            guard tips.count == 1, let last = tips.first else { return }
+            var next: String? = last
+            var count = 0
+            while let id = next, let row = persisted[id] {
+                count += 1
+                guard count <= persisted.count else { return }
+                next = row.parentId
+            }
+            guard count == persisted.count, next == nil || state.hasMore[threadID] == true else { return }
+            rows = persisted
+            roomAudience = audience
+            roomMembers = Set(live.memberIds)
+            leafID = last
+        }
 
         public init(bot: Bot, state: CompanionState) {
             botID = bot.id
@@ -139,10 +238,13 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
         }
 
         public func target(for message: Message) -> NativeMessageReply? {
+            if let roomMembers, let sender = message.from, !roomMembers.contains(sender.botId) { return nil }
             guard let leafID, let row = rows[message.id], row == message,
-                  NativeMessageReply.isPlainQuote(row), let text = row.text,
+                  NativeMessageReply.isPlainQuote(row, inRoom: roomID != nil), let text = row.text,
+                  NativeMessageReply.sameSender(row.from, message.from),
                   message.text?.utf8.elementsEqual(text.utf8) == true else { return nil }
-            return NativeMessageReply(botID: botID, threadID: threadID, leafID: leafID, row: row, text: text)
+            return NativeMessageReply(botID: botID, threadID: threadID, leafID: leafID, row: row, text: text,
+                                      roomID: roomID, roomAudience: roomAudience)
         }
 
         private static func isWritableMain(_ bot: Bot) -> Bool {
