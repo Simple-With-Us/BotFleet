@@ -680,6 +680,14 @@ final class MacConversationActionsTests: XCTestCase {
         XCTAssertEqual(base, MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(), state: state))
         XCTAssertNotEqual(base, MacLastPrompt(target: target, visit: UUID(), draft: lastPromptDraft(), state: state))
 
+        let beforeTyping = try XCTUnwrap(MacLastPrompt(
+            target: target, visit: visit, draft: lastPromptDraft(), state: state, draftRevision: UUID()
+        ))
+        let afterClearing = try XCTUnwrap(MacLastPrompt(
+            target: target, visit: visit, draft: lastPromptDraft(), state: state, draftRevision: UUID()
+        ))
+        XCTAssertNotEqual(beforeTyping, afterClearing)
+
         var changedText = state
         changedText.messages[bot.threadId] = [message(id: "u1", at: 1, text: "cafe\u{301}"), replyA]
         XCTAssertNotEqual(base, try XCTUnwrap(MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(), state: changedText)))
