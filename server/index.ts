@@ -6656,11 +6656,10 @@ bus.subscribe((event: RuntimeEvent) => {
           modelRejections.clear(fallbackBot.id, actualSelection.instanceId, actualSelection.model);
         } else if (
           actualSelection.instanceId &&
-          // A hard-ceiling timeout and an idle stall are both a forcibly
-          // cancelled, possibly wedged ACP session — its resume cursor is
-          // no more trustworthy than the one a failed resume already
-          // invalidates.
-          (event.stopReason === "prompt_timeout" || event.stopReason === "prompt_stall" || event.stopReason === "resume_failed")
+          // A forcibly cancelled session can still contain an unfinished
+          // prompt, including one the pipe failed to acknowledge.
+          (event.stopReason === "prompt_timeout" || event.stopReason === "prompt_stall" ||
+            event.stopReason === "acp_prompt_delivery_unknown" || event.stopReason === "resume_failed")
         ) {
           store.setResumeCursor(fallbackBot.id, actualSelection.instanceId, undefined, event.threadId);
         }
