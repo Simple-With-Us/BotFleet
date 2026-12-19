@@ -31,7 +31,7 @@ final class LiveActivityAvatarLoader {
 
         init?(bot: Bot, face: String, connection: Connection?) {
             switch bot.avatarCrop ?? .mascot {
-            case .mascot:
+            case .mascot, .animated:
                 return nil
             case .tvface:
                 let host = connection.flatMap { connection in

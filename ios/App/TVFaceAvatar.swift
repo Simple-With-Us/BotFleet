@@ -265,8 +265,13 @@ struct TVFaceAvatar: View {
     /// Host for one-file packs.  Defaults to GitHub raw of the shipped packs.
     var oneFileHost: TVFaceOneFilePacks.AssetHost = .githubRaw
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var player: TVFacePlayer
     @State private var failedOneFileURLs: Set<String> = []
+
+    private var effectiveAnimated: Bool {
+        animated && !reduceMotion
+    }
 
     init(
         color: String,
@@ -317,7 +322,7 @@ struct TVFaceAvatar: View {
                     url: packURL,
                     state: state.rawValue,
                     size: size,
-                    animated: animated,
+                    animated: effectiveAnimated,
                     onFailure: { failedURL in
                         // Associate failure with the exact URL that failed
                         // (passed by the loader, not this render's packURL)
@@ -330,13 +335,13 @@ struct TVFaceAvatar: View {
                                 && !failedOneFileURLs.contains($0.absoluteString)
                         }
                         if remaining.isEmpty {
-                            player.play(state: state, animated: animated)
+                            player.play(state: state, animated: effectiveAnimated)
                         }
                     }
                 )
                 .id(packURL.absoluteString)
             } else if player.failed {
-                BotMascot(color: color, size: size, state: state, animated: animated)
+                BotMascot(color: color, size: size, state: state, animated: effectiveAnimated)
             } else if let data = player.imageData {
                 AnimatedGIFView(data: data, maxPixelSize: max(1, Int(size * 3)))
                     .frame(width: size, height: size)
@@ -349,12 +354,12 @@ struct TVFaceAvatar: View {
         .accessibilityHidden(true)
         .onAppear {
             if oneFileURL == nil {
-                player.play(state: state, animated: animated)
+                player.play(state: state, animated: effectiveAnimated)
             }
         }
         .onChange(of: state) { _, new in
             if oneFileURL == nil {
-                player.play(state: new, animated: animated)
+                player.play(state: new, animated: effectiveAnimated)
             }
         }
         .onChange(of: color) { _, new in
@@ -364,9 +369,9 @@ struct TVFaceAvatar: View {
             // pack failure) plays GIFs for the stale color.  setColor
             // replays the current expression itself, so no extra play call
             // is needed when the GIF path is the visible one.
-            player.setColor(new, animated: animated)
+            player.setColor(new, animated: effectiveAnimated)
         }
-        .onChange(of: animated) { _, new in
+        .onChange(of: effectiveAnimated) { _, new in
             if oneFileURL == nil {
                 player.play(state: state, animated: new)
             }

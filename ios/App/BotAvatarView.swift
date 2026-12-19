@@ -34,9 +34,11 @@ struct BotAvatarView: View {
 
     @EnvironmentObject private var session: Session
     @State private var image: UIImage?
+    @State private var animatedData: Data?
     @State private var failed = false
 
     private var crop: AvatarCrop { bot.avatarCrop ?? .mascot }
+    private var usesAnimatedPack: Bool { crop == .animated && animatedData != nil && !failed }
     private var usesImage: Bool { crop != .mascot && crop != .tvface && bot.avatarUrl != nil && !failed }
     private var usesTVFace: Bool { crop == .tvface }
 
@@ -50,6 +52,16 @@ struct BotAvatarView: View {
                     animated: animated,
                     oneFileHost: Self.oneFileHost(for: session)
                 )
+            } else if usesAnimatedPack, let animatedData {
+                AnimatedWebPAvatar(
+                    data: animatedData,
+                    state: state.rawValue,
+                    size: size,
+                    animated: animated,
+                    recolorColor: bot.color,
+                    recolorable: bot.recolorable ?? .none
+                )
+                .clipShape(mask)
             } else if usesImage, let image {
                 Image(uiImage: image)
                     .resizable()
@@ -65,11 +77,20 @@ struct BotAvatarView: View {
         .accessibilityLabel("\(bot.name) avatar")
         .task(id: "\(bot.avatarUrl ?? "")|\(crop.rawValue)") {
             image = nil
+            animatedData = nil
             failed = false
             guard crop != .mascot, crop != .tvface, bot.avatarUrl != nil else { return }
             let data = await session.avatarData(forPath: bot.avatarUrl)
             guard !Task.isCancelled else { return }
-            guard let data, let decoded = await BotAvatarView.cachedImage(for: data) else {
+            guard let data else {
+                failed = true
+                return
+            }
+            if crop == .animated, AvatarWebP.extractManifest(from: data) != nil {
+                animatedData = data
+                return
+            }
+            guard let decoded = await BotAvatarView.cachedImage(for: data) else {
                 failed = true
                 return
             }
@@ -104,7 +125,7 @@ struct BotAvatarView: View {
         switch crop {
         case .circle: AnyShape(Circle())
         case .rounded: AnyShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
-        case .square, .mascot, .tvface: AnyShape(Rectangle())
+        case .square, .mascot, .tvface, .animated: AnyShape(Rectangle())
         }
     }
 }
@@ -134,7 +155,7 @@ struct RoomAvatarView: View {
         switch crop {
         case .circle: AnyShape(Circle())
         case .rounded: AnyShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
-        case .square, .mascot, .tvface: AnyShape(Rectangle())
+        case .square, .mascot, .tvface, .animated: AnyShape(Rectangle())
         }
     }
 

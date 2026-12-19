@@ -377,6 +377,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private var streamTask: Task<Void, Never>?
     private var viewedThreadLoads: [String: Task<Void, Never>] = [:]
     private var connectionGeneration = UUID()
+    private let avatarCache: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+    private var avatarCacheGeneration = UUID()
+    private var avatarFetches: [String: (id: UUID, task: Task<Data?, Never>)] = [:]
     private var reconnectAttempt = 0
     private let policyStore: MacPersistencePolicyStore
     /// Starts the installed harness LaunchAgent on request (BF-2700).  Its
@@ -3593,6 +3600,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        resetAvatarCache()
         state.hydrateJobs([])
         invalidateConversationSave()
         skillReview = nil
@@ -5766,6 +5774,73 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             state.apply(.bot(updated))
         }
         fleetActionErrorMessage = nil
+    }
+
+    private func resetAvatarCache() {
+        avatarCacheGeneration = UUID()
+        avatarCache.removeAllObjects()
+        for pending in avatarFetches.values {
+            pending.task.cancel()
+        }
+        avatarFetches.removeAll()
+    }
+
+    var canUploadAvatar: Bool {
+        harnessClient != nil && nativeChat == nil
+    }
+
+    func avatarData(forPath path: String?) async -> Data? {
+        guard let path, let client = harnessClient else { return nil }
+        let key = path as NSString
+        if let cached = avatarCache.object(forKey: key) { return cached as Data }
+        let generation = avatarCacheGeneration
+        let fetch: (id: UUID, task: Task<Data?, Never>)
+        if let pending = avatarFetches[path] {
+            fetch = pending
+        } else {
+            let pending = (
+                id: UUID(),
+                task: Task<Data?, Never> { try? await client.avatar(path: path) }
+            )
+            avatarFetches[path] = pending
+            fetch = pending
+        }
+        let data = await fetch.task.value
+        if avatarFetches[path]?.id == fetch.id { avatarFetches.removeValue(forKey: path) }
+        guard !Task.isCancelled, generation == avatarCacheGeneration, let data else { return nil }
+        avatarCache.setObject(data as NSData, forKey: key, cost: data.count)
+        return data
+    }
+
+    func uploadAvatarPack(
+        _ data: Data,
+        mime: String,
+        crop: AvatarCrop,
+        recolorable: AvatarRecolorable,
+        target: MacBotEditorTarget
+    ) async throws -> Bot {
+        try requireBotConnection(target.generation)
+        guard !target.isNative, let client = harnessClient else { throw MacBotActionError.connectionChanged }
+        guard let bot = target.bot, state.bots.contains(where: {
+            $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
+        }) else {
+            throw MacBotActionError.botUnavailable
+        }
+        let avatarUrl = try await client.uploadAvatar(data: data, mime: mime)
+        try requireBotConnection(target.generation)
+        let patch = BotProfilePatch(
+            avatarUrl: .set(avatarUrl),
+            avatarCrop: crop,
+            recolorable: recolorable
+        )
+        let updated = try await client.updateProfile(botId: bot.id, patch: patch)
+        try requireBotConnection(target.generation)
+        guard state.bots.contains(where: { $0.id.utf8.elementsEqual(bot.id.utf8) }),
+              updated.id.utf8.elementsEqual(bot.id.utf8) else { throw MacBotActionError.botUnavailable }
+        avatarCache.removeObject(forKey: avatarUrl as NSString)
+        state.apply(.bot(updated))
+        fleetActionErrorMessage = nil
+        return updated
     }
 
     private func nativeProfileIndex(for saved: Bot, savedFor target: Bot) throws -> Int {

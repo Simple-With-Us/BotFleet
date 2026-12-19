@@ -30,7 +30,12 @@ import {
   type CursorAvatarHandle,
   type CursorSilhouette,
 } from "./CursorAvatar";
-import { botAvatarProfile, type BotAvatarCrop } from "../../shared/bot-avatar";
+import {
+  botAvatarProfile,
+  normalizeAvatarRecolorable,
+  type BotAvatarCrop,
+  type BotAvatarRecolorableInput,
+} from "../../shared/bot-avatar";
 
 /**
  * The pack's baked-in silhouette was exported with the body fill hardcoded
@@ -241,6 +246,7 @@ export type BotAvatarProps = Omit<BotMascotProps, "color"> & {
     color: BotColor;
     avatarUrl?: string | null;
     avatarCrop?: BotAvatarCrop;
+    recolorable?: BotAvatarRecolorableInput;
   };
 };
 
@@ -302,6 +308,8 @@ export function BotAvatar({ bot, size = 44, label, ...mascotProps }: BotAvatarPr
         alt={label ?? (bot.name ? `${bot.name} avatar` : "Bot avatar")}
         radius={radius}
         animated={mascotProps.animated}
+        color={bot.color}
+        recolorable={normalizeAvatarRecolorable(bot.recolorable) ?? "none"}
         onError={() => setImageFailed(true)}
       />
     );

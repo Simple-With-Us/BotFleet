@@ -19,6 +19,7 @@ export const COMPANION_PROFILE_PATCH_FIELDS = [
   "notifications",
   "avatarUrl",
   "avatarCrop",
+  "recolorable",
   "voice",
   "voices",
   "speakReplies",

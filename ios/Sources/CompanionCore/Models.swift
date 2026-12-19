@@ -628,6 +628,8 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     public var avatarUrl: String?
     /// `mascot` ignores `avatarUrl`; the other values describe the image mask.
     public var avatarCrop: AvatarCrop?
+    /// How much of an uploaded animated/custom avatar follows `color`.
+    public var recolorable: AvatarRecolorable? = nil
     public var unread: Bool
     public var modelSelection: ModelSelection
     public var activeModelSelection: ModelSelection?
@@ -714,7 +716,7 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
 }
 
 public enum AvatarCrop: String, Codable, CaseIterable, Hashable, Sendable {
-    case mascot, tvface, circle, rounded, square
+    case mascot, tvface, animated, circle, rounded, square
 
     var isNativeProfileChoice: Bool { self == .mascot || self == .tvface }
 
@@ -724,6 +726,30 @@ public enum AvatarCrop: String, Codable, CaseIterable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = Self(rawValue: raw) ?? .mascot
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// How much of an uploaded or shipped avatar follows the bot's Color swatch.
+/// Mirrors `shared/bot-avatar.ts` (`none` | `shell` | `full`, plus legacy booleans).
+public enum AvatarRecolorable: String, Codable, CaseIterable, Hashable, Sendable {
+    case none, shell, full
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let flag = try? container.decode(Bool.self) {
+            self = flag ? .shell : .none
+            return
+        }
+        if let raw = try? container.decode(String.self), let parsed = Self(rawValue: raw) {
+            self = parsed
+            return
+        }
+        self = .none
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1482,6 +1508,7 @@ public struct BotProfilePatch: Encodable, Sendable {
     public var notifications: Bool?
     public var avatarUrl: AvatarURL?
     public var avatarCrop: AvatarCrop?
+    public var recolorable: AvatarRecolorable?
     public var voice: String?
     /// Per-device voice overrides.  Only the device keys it carries are sent;
     /// the type cannot express `voices: null`, which would clear both.
@@ -1583,6 +1610,7 @@ public struct BotProfilePatch: Encodable, Sendable {
         notifications: Bool? = nil,
         avatarUrl: AvatarURL? = nil,
         avatarCrop: AvatarCrop? = nil,
+        recolorable: AvatarRecolorable? = nil,
         voice: String? = nil,
         voices: VoicesPatch? = nil,
         speakReplies: Bool? = nil,
@@ -1605,6 +1633,7 @@ public struct BotProfilePatch: Encodable, Sendable {
         self.notifications = notifications
         self.avatarUrl = avatarUrl
         self.avatarCrop = avatarCrop
+        self.recolorable = recolorable
         self.voice = voice
         self.voices = voices
         self.speakReplies = speakReplies
@@ -1623,7 +1652,7 @@ public struct BotProfilePatch: Encodable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, title, description, notifications, avatarUrl, avatarCrop, voice, voices, speakReplies, speechDevices, modelSelection, section, maxToolRounds, autoApprove, autoReview, approvePeerComms, bypassPermissions, bypassLocalComputer, computers, cwd, off
+        case name, title, description, notifications, avatarUrl, avatarCrop, recolorable, voice, voices, speakReplies, speechDevices, modelSelection, section, maxToolRounds, autoApprove, autoReview, approvePeerComms, bypassPermissions, bypassLocalComputer, computers, cwd, off
     }
 
     private enum DeviceKeys: String, CodingKey { case mac, iphone }
@@ -1641,6 +1670,7 @@ public struct BotProfilePatch: Encodable, Sendable {
             }
         }
         try values.encodeIfPresent(avatarCrop, forKey: .avatarCrop)
+        try values.encodeIfPresent(recolorable, forKey: .recolorable)
         try values.encodeIfPresent(voice, forKey: .voice)
         if let voices, !voices.isEmpty {
             var devices = values.nestedContainer(keyedBy: DeviceKeys.self, forKey: .voices)

@@ -14,11 +14,15 @@ import {
 import {
   avatarCropAfterUpload,
   BOT_AVATAR_CROPS,
+  BOT_AVATAR_RECOLORABLE_MODES,
   botAvatarUrlFromStoredPath,
+  isAvatarRecolorable,
+  normalizeAvatarRecolorable,
   type BotAvatarCrop,
+  type BotAvatarRecolorable,
 } from "../../shared/bot-avatar";
-import { extractAvatarManifest } from "../../shared/avatar-manifest";
-import { toManifestBytes } from "./avatar-file/bytes";
+import { validateAvatarPackBytes, type AvatarValidationReport } from "../../shared/avatar-validator";
+import { avatarFamilyForCrop } from "../../shared/avatar-registry";
 import { BotAvatar } from "./Avatar";
 
 type AvatarPatch = Partial<
@@ -45,6 +49,12 @@ const CROP_LABEL = {
   square: "Square",
 } satisfies Record<BotAvatarCrop, string>;
 
+const RECOLOR_LABEL = {
+  none: "None",
+  shell: "Shell",
+  full: "Full",
+} satisfies Record<BotAvatarRecolorable, string>;
+
 export function BotProfileAvatarCard({
   bot,
   activeState,
@@ -60,7 +70,10 @@ export function BotProfileAvatarCard({
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [packReport, setPackReport] = useState<AvatarValidationReport | null>(null);
   const crop = bot.avatarCrop ?? "mascot";
+  const family = avatarFamilyForCrop(crop);
+  const recolorMode: BotAvatarRecolorable = normalizeAvatarRecolorable(bot.recolorable) ?? "none";
   const cropRef = useRef(crop);
   cropRef.current = crop;
 
@@ -75,7 +88,8 @@ export function BotProfileAvatarCard({
       // side of the wire can see them.  The file that goes up is the file
       // that came out of the picker, so the two always agree.
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const carriesManifest = extractAvatarManifest(toManifestBytes(bytes)) !== null;
+      const validation = validateAvatarPackBytes(bytes, file.name);
+      const carriesManifest = validation.manifest !== null;
       const saved = await imageAttachmentFromFile({
         name: file.name,
         size: file.size,
@@ -89,9 +103,9 @@ export function BotProfileAvatarCard({
       // A file that carries a manifest IS an animated avatar, so the crop
       // follows the file.  Anything else keeps the crop an upload would
       // have had, which is what stops a plain picture from being left in a
-      // crop that cannot draw it.
-      // Manifest packs are shell-recolourable (TV-Face bezel).  Nothing draws
-      // that recolor yet, so the Color row stays off for the animated crop.
+      // crop that cannot draw it.  Manifest packs default to shell recoloring
+      // so the Color row immediately tints bezel pixels while keeping glyphs crisp.
+      setPackReport(validation.isWebP ? validation : null);
       onPatch({
         avatarUrl,
         avatarCrop: carriesManifest ? "animated" : avatarCropAfterUpload(latestCrop),
@@ -107,6 +121,7 @@ export function BotProfileAvatarCard({
 
   const removeImage = () => {
     setError(null);
+    setPackReport(null);
     onPatch({ avatarUrl: null, avatarCrop: "mascot", recolorable: "none" });
   };
 
@@ -233,8 +248,43 @@ export function BotProfileAvatarCard({
             </button>
           ))}
         </div>
+        {family && (
+          <p className="mt-1.5 text-[11.5px] text-ink-secondary">
+            {family.displayName}: {family.summary}
+          </p>
+        )}
 
-        {(crop === "mascot" || crop === "tvface") && (
+        {crop === "animated" && (
+          <>
+            <div className="mb-2 mt-4 text-[12px] font-medium uppercase tracking-[0.08em] text-ink-secondary">
+              Color Recoloring
+            </div>
+            <div className="grid grid-cols-3 overflow-hidden rounded-lg border border-hairline/40">
+              {BOT_AVATAR_RECOLORABLE_MODES.map((candidate, index) => (
+                <button
+                  key={candidate}
+                  type="button"
+                  aria-pressed={recolorMode === candidate}
+                  onClick={() => onPatch({ recolorable: candidate })}
+                  className={cn(
+                    "py-1.5 text-[12.5px]",
+                    index > 0 && "border-l border-hairline/40",
+                    recolorMode === candidate
+                      ? "bg-control text-ink"
+                      : "text-ink-secondary hover:bg-control/60 hover:text-ink",
+                  )}
+                >
+                  {RECOLOR_LABEL[candidate]}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1.5 text-[11.5px] text-ink-secondary">
+              Shell tints the outer bezel while preserving bright visor glyphs.&#160; Full tints all opaque pixels.
+            </p>
+          </>
+        )}
+
+        {(crop === "mascot" || crop === "tvface" || (crop === "animated" && isAvatarRecolorable(bot.recolorable))) && (
           <>
             <div className="mb-2 mt-4 text-[12px] font-medium uppercase tracking-[0.08em] text-ink-secondary">
               Color
@@ -260,6 +310,29 @@ export function BotProfileAvatarCard({
               ))}
             </div>
           </>
+        )}
+
+        {packReport && (
+          <div className="mt-3 rounded-lg border border-hairline/40 bg-raised/60 px-2.5 py-2 text-[11.5px] text-ink-secondary">
+            <div className="flex items-center justify-between gap-2 font-medium text-ink">
+              <span>{packReport.manifest ? `${packReport.manifest.name} · ${packReport.manifest.frame.count} frames` : "WebP Avatar"}</span>
+              <span>{packReport.ok ? "Checklist Passed" : "Needs Attention"}</span>
+            </div>
+            <div className="mt-1">
+              {(packReport.byteCount / 1024).toFixed(0)} KiB / 2048 KiB budget
+              {packReport.manifest ? ` · ${packReport.coveredCoreStates.length}/7 core states` : ""}
+            </div>
+            {packReport.checks.some((row) => row.status !== "pass") && (
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                {packReport.checks
+                  .filter((row) => row.status !== "pass")
+                  .slice(0, 3)
+                  .map((row) => (
+                    <li key={row.id}>{row.label}: {row.detail}</li>
+                  ))}
+              </ul>
+            )}
+          </div>
         )}
 
         {error && (
