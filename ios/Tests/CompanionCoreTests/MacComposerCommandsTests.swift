@@ -40,7 +40,8 @@ struct MacComposerCommandsTests {
         let (original, target, ready) = submission()
         var drafts = original
         let visit = UUID()
-        let ticket = try #require(drafts.beginImport(to: target, whileCurrent: target))
+        let begunTicket = drafts.beginImport(to: target, whileCurrent: target)
+        let ticket = try #require(begunTicket)
         let importing = drafts.submission(to: target)
 
         #expect(importing.attachments.isEmpty)
@@ -54,7 +55,8 @@ struct MacComposerCommandsTests {
         #expect(MacNewConversationCommand.Check(submission: emptyDrop, navigation: visit) != nil)
         #expect(MacNewConversationCommand.evaluate(emptyDrop, isAvailable: true, isBusy: false, hasMessages: true) == .ready)
 
-        let fileDrop = try #require(drafts.beginImport(to: target, whileCurrent: target))
+        let begunFileDrop = drafts.beginImport(to: target, whileCurrent: target)
+        let fileDrop = try #require(begunFileDrop)
         drafts.update(target, whileCurrent: target) { $0.attachments = [file("notes.txt")] }
         drafts.finishImport(fileDrop)
         let attached = drafts.submission(to: target)
