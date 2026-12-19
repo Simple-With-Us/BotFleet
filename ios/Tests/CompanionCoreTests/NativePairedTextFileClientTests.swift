@@ -37,10 +37,62 @@ struct NativePairedTextFileClientTests {
             ("archive.zip", "application/octet-stream"),
             ("../Notes.txt", "text/plain"),
             ("folder/worker.ts", "text/plain"),
+            ("line\u{85}break.txt", "text/plain"),
+            ("line\u{2028}break.txt", "text/plain"),
+            ("line\u{2029}break.swift", "application/octet-stream"),
         ] {
             let selection = PendingChatAttachment(name: name, mime: mime, data: fileData)
             #expect(NativePairedTextFile(selection: selection) == nil)
         }
+    }
+
+    @Test func rejectsSymlinkedAncestorsEvenWhenTheLeafItselfIsRegular() throws {
+        let files = FileManager.default
+        let directory = try fixtureDirectory()
+        defer { try? files.removeItem(at: directory) }
+        let child = directory.appendingPathComponent("child", isDirectory: true)
+        let alias = directory.appendingPathComponent("redirect", isDirectory: true)
+        try files.createDirectory(at: child, withIntermediateDirectories: false)
+        try fileData.write(to: child.appendingPathComponent("notes.txt"))
+        try files.createSymbolicLink(at: alias, withDestinationURL: child)
+        #expect(throws: CocoaError.self) {
+            _ = try NativePairedTextFile.readSelectedFile(at: alias.appendingPathComponent("notes.txt"))
+        }
+        let selected = child.appendingPathComponent("notes.txt")
+        let moved = directory.appendingPathComponent("moved", isDirectory: true)
+        #expect(throws: CocoaError.self) {
+            _ = try NativePairedTextFile.readSelectedFile(at: selected) {
+                try files.moveItem(at: child, to: moved)
+                try files.createSymbolicLink(at: child, withDestinationURL: moved)
+            }
+        }
+        #expect(try Data(contentsOf: selected) == fileData)
+    }
+
+    @Test func leavesSpaceForTheHostMarkerBeforeMakingARequest() async throws {
+        let (client, session) = buildClient()
+        defer { session.invalidateAndCancel() }
+        PairedTextFileProtocol.reset(.response(receiptJSON))
+        let file = try #require(NativePairedTextFile(data: fileData))
+        let caption = String(repeating: "a", count: NativePairedTextFile.maxCaptionBytes - 2) + "é"
+        let marker = ChatAttachments.composeMessage(
+            text: caption, attachments: [.init(kind: .file, path: String(repeating: "\"", count: 1024))]
+        )
+        #expect(marker.utf8.count <= CompanionFieldLimits.messageContent)
+        let error = await #expect(throws: NativePairedTextFileInputError.self) {
+            _ = try await client.sendNativeTextFile(
+                file, text: caption + "a", toBot: "bot_1", threadId: "thread-1", idempotencyKey: "request-1"
+            )
+        }
+        guard case .promptTooLong? = error else {
+            Issue.record("Expected a local caption limit error.")
+            return
+        }
+        #expect(PairedTextFileProtocol.captured().isEmpty)
+        _ = try await client.sendNativeTextFile(
+            file, text: caption, toBot: "bot_1", threadId: "thread-1", idempotencyKey: "request-1"
+        )
+        #expect(PairedTextFileProtocol.captured().count == 1)
     }
 
     @Test func readsRegularFilesUpToTheLimit() throws {
