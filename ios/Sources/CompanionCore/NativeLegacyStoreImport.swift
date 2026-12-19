@@ -118,6 +118,22 @@ public struct NativeLegacyStoreImport: Sendable {
         )
     }
 
+    /// A retry replaces message metadata. Do not promise that an imported
+    /// correction will survive relaunch until import has stopped retrying.
+    var canRetainRecordingEdits: Bool {
+        let files = FileManager.default
+        if let attributes = try? files.attributesOfItem(atPath: markerURL.path),
+           attributes[.type] as? FileAttributeType == .typeRegular { return true }
+        do {
+            _ = try files.attributesOfItem(atPath: sourceDirectory.appendingPathComponent("bots.json").path)
+            return false
+        } catch let error as CocoaError {
+            return error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile
+        } catch {
+            return false
+        }
+    }
+
     /// Imports the legacy stores into `database` unless the harness is still
     /// installed, the import already finished, or there is nothing to import.
     public func runIfNeeded(into database: DatabaseService) async -> Outcome {

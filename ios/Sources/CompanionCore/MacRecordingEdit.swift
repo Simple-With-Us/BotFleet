@@ -6,6 +6,7 @@ public struct MacRecordingTranscript: Sendable {
     public let target: MacComposerTarget
     private let recordings: [String: Message]
     private let editable: Bool
+    private let editablePath: Set<Data>?
 
     public init?(target: MacComposerTarget, state: CompanionState) {
         let thread = target.threadId
@@ -33,7 +34,15 @@ public struct MacRecordingTranscript: Sendable {
         guard tasks.count <= 1 else { return nil }
         self.target = target
         let rows = state.transcript(forThread: thread)
-        var canWrite = tasks.first?.archivedAt == nil && target.address.host != .nativeThisMac
+        // Native playback is chronological. When a branch is known, only
+        // its visible recordings can enter the editor.
+        if target.address.host == .nativeThisMac, primary, let leaf {
+            let path = ConversationAttachment.TranscriptScope.activeRows(rows, leaf: leaf)
+            editablePath = Set(path.keys.map { Data($0.utf8) })
+        } else {
+            editablePath = nil
+        }
+        var canWrite = tasks.first?.archivedAt == nil
         if primary && state.conversationBranchesSupported && leaf != nil {
             recordings = ConversationAttachment.TranscriptScope.activeRows(rows, leaf: leaf)
                 .filter { $0.value.recording != nil }
@@ -63,13 +72,19 @@ public struct MacRecordingTranscript: Sendable {
 
     public func message(for reference: MacSavedRecording, editing: Bool) -> Message? {
         guard target == reference.target, !editing || editable,
+              !editing || editablePath?.contains(Data(reference.messageID.utf8)) != false,
               let row = recordings[reference.messageID],
               row.id.utf8.elementsEqual(reference.messageID.utf8) else { return nil }
         return row
     }
 }
 
-/// An annotation captured from an existing recording on a connected harness.
+public enum NativeRecordingReviewError: Error, Sendable {
+    case changed
+    case importPending
+}
+
+/// An annotation captured from an existing recording on a specific host.
 public struct MacRecordingEdit: Sendable {
     public let reference: MacSavedRecording
     public let correction: String
@@ -78,7 +93,9 @@ public struct MacRecordingEdit: Sendable {
 
     let expectedAt: Double
     let expectedReview: RecordingReview?
-    let origin: URL
+    let origin: URL?
+    private let expectedText: String?
+    private let expectedParent: String?
 
     private static let textLimit = 12_000
 
@@ -87,7 +104,7 @@ public struct MacRecordingEdit: Sendable {
         case .thisMac(let origin), .server(_, _, let origin):
             self.origin = origin
         case .nativeThisMac:
-            return nil
+            self.origin = nil
         }
         guard let reference = MacSavedRecording(message: message, target: target),
               target.threadId.utf8.count <= 128, message.id.utf8.count <= 128,
@@ -101,6 +118,8 @@ public struct MacRecordingEdit: Sendable {
         self.comment = message.recordingReview?.comment ?? ""
         self.transcript = reference.recording.transcript
         self.expectedAt = message.at
+        self.expectedText = message.text
+        self.expectedParent = message.parentId
         self.expectedReview = message.recordingReview
     }
 
@@ -122,6 +141,10 @@ public struct MacRecordingEdit: Sendable {
         guard let candidate = MacSavedRecording(message: message, target: reference.target),
               candidate.messageID.utf8.elementsEqual(reference.messageID.utf8), message.at == expectedAt
         else { return false }
+        if reference.target.address.host == .nativeThisMac {
+            guard Self.sameText(expectedText, message.text),
+                  Self.sameText(expectedParent, message.parentId) else { return false }
+        }
         let recording = reference.recording
         return candidate.recording.path.utf8.elementsEqual(recording.path.utf8) &&
             candidate.recording.mime.utf8.elementsEqual(recording.mime.utf8) &&
