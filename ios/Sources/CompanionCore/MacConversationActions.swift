@@ -231,6 +231,80 @@ public extension MacComposerDraft {
     var canAcceptReusedPrompt: Bool { text.isEmpty && attachments.isEmpty }
 }
 
+/// One empty-composer Up Arrow selection, bound to the displayed branch and visit.
+public struct MacLastPrompt: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let target: MacComposerTarget
+    public let visit: UUID
+    public let messageID: String
+    public let text: String
+    public let leafID: String?
+    public let edit: ScopedConversationActions.Action?
+    private let source: Message
+    private let draftRevision: UUID?
+
+    public init?(
+        target: MacComposerTarget, visit: UUID, draft: MacComposerDraft, state: CompanionState, draftRevision: UUID? = nil
+    ) {
+        guard draft.canAcceptReusedPrompt, draft.attachmentError == nil,
+              case let .bot(botID) = target.destination,
+              ScopedConversationActions.isID(botID), ScopedConversationActions.isID(target.threadId),
+              let bot = state.bot(botID), bot.id.utf8.elementsEqual(botID.utf8),
+              bot.threadId.utf8.elementsEqual(target.threadId.utf8),
+              !bot.isOff, bot.hidden != true, state.isConversationActionIdle(for: bot),
+              state.viewingThreadId(forBotId: botID) == nil,
+              !MacThreadArchive.isArchived(threadId: target.threadId, of: bot),
+              state.bots.filter({ $0.id == botID || $0.threadId == target.threadId }).count == 1,
+              !state.bots.contains(where: {
+                  $0.id != botID && ($0.tasks ?? []).contains(where: { $0.threadId == target.threadId })
+              }),
+              !state.rooms.contains(where: { $0.threadId == target.threadId }),
+              state.streaming[target.threadId]?.isEmpty != false, state.reasoning[target.threadId]?.isEmpty != false,
+              bot.activeLeafId == nil || state.conversationBranchesSupported,
+              let visible = state.confirmedVisibleTranscript(forThread: target.threadId, activeLeafId: bot.activeLeafId),
+              let row = visible.last(where: { ($0.role == .user || $0.role == .system) && $0.kind == .text }),
+              row.role == .user, row.replyToId == nil, row.from == nil, row.queueId == nil,
+              ScopedConversationActions.isID(row.id), !ScopedConversationActions.hasAttachmentPayload(row),
+              state.transcript(forThread: target.threadId).filter({ $0.id == row.id }).count == 1
+        else { return nil }
+
+        let context = MacConversationActionContext(
+            message: row, threadId: target.threadId, transcript: visible, bot: bot,
+            canWrite: target.address.host != .nativeThisMac, canReuseLocalPrompt: true
+        )
+        guard let original = context.reusablePrompt else { return nil }
+        if target.address.host == .nativeThisMac {
+            // Local reuse fills the draft and never forks or sends a turn.
+            edit = nil
+        } else {
+            guard context.canEdit, bot.supportsScopedConversationActions == true,
+                  state.conversationBranchesSupported, let leaf = bot.activeLeafId,
+                  let branch = ScopedConversationActions.Branch(visible: visible, expectedLeafID: leaf),
+                  let action = branch.edit(row.id) else { return nil }
+            edit = action
+        }
+        self.target = target
+        self.visit = visit
+        self.draftRevision = draftRevision
+        source = row
+        messageID = row.id
+        text = original
+        leafID = bot.activeLeafId
+    }
+
+    /// The request ID belongs to one presentation and is excluded from revalidation.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.target == rhs.target && lhs.visit == rhs.visit && lhs.draftRevision == rhs.draftRevision
+            && lhs.leafID.map({ Data($0.utf8) }) == rhs.leafID.map({ Data($0.utf8) })
+            && lhs.edit == rhs.edit && lhs.matchesSource(rhs.source)
+    }
+
+    public func matchesSource(_ row: Message) -> Bool {
+        row == source && row.id.utf8.elementsEqual(messageID.utf8)
+            && row.text?.utf8.elementsEqual(text.utf8) == true
+    }
+}
+
 /// Where a message sits among the sibling versions of its turn.
 public struct MacVersionPosition: Equatable, Sendable {
     public let index: Int
