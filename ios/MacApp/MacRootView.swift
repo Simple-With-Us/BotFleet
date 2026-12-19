@@ -1817,12 +1817,13 @@ struct MacQueuedSendRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            Text(entry.text)
+            let label = MacQueuedSendReview.rowLabel(for: entry)
+            Text(verbatim: label)
                 .font(.caption)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityLabel("Waiting in this conversation: \(entry.text)")
+                .accessibilityLabel(Text(verbatim: "Waiting in this conversation: \(label)"))
 
             if availableReview != nil {
                 Button("Review") {

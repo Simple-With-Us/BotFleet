@@ -63,6 +63,20 @@ public struct MacQueuedSendReview: Sendable {
     private let attachmentIDs: [UUID]
     private let attachmentNames: [String]
 
+    /// Mac retains the original composer text separately from uploaded files.
+    /// A file-only send has no caption to show or read to VoiceOver.
+    public static func rowLabel(for entry: QueuedSend) -> String {
+        let caption = entry.rawText ?? entry.text
+        if let first = caption.firstIndex(where: { !$0.isWhitespace }) {
+            return String(caption[first...])
+        }
+        switch entry.attachments.count {
+        case 0: return "Queued message"
+        case 1: return "1 attachment"
+        default: return "\(entry.attachments.count) attachments"
+        }
+    }
+
     public var text: String { rawText ?? wireText }
     public var attachmentDisplayNames: [String] { attachmentNames.map(ChatAttachments.attachmentBasename) }
 
