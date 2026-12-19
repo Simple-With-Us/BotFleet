@@ -97,7 +97,7 @@ public final class OneFileAvatarPlayer: ObservableObject {
 
     public func setState(_ state: String, animated: Bool) {
         task?.cancel()
-        guard let manifest, let source, frameCount > 0 else {
+        guard let manifest, source != nil, frameCount > 0 else {
             // Plain image: show first frame only.
             showFrame(0)
             previousState = state

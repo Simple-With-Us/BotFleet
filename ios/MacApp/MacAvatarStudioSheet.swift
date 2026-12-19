@@ -84,8 +84,8 @@ struct MacAvatarStudioSheet: View {
                         familySection
                         colorPreviewSection
                         packImportSection
-                        if let report {
-                            checklistSection(report)
+                        if let activeReport = report {
+                            checklistSection(activeReport)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -93,8 +93,8 @@ struct MacAvatarStudioSheet: View {
             }
             .frame(height: 430)
 
-            if let errorMessage {
-                Label(errorMessage, systemImage: "exclamationmark.circle")
+            if let message = errorMessage {
+                Label(message, systemImage: "exclamationmark.circle")
                     .font(.callout)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -142,9 +142,9 @@ struct MacAvatarStudioSheet: View {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
                     )
-                if let importedData, report?.manifest != nil {
+                if let packData = importedData, report?.manifest != nil {
                     AnimatedWebPAvatar(
-                        data: importedData,
+                        data: packData,
                         state: previewExpression.rawValue,
                         size: 128,
                         animated: true,
@@ -276,8 +276,8 @@ struct MacAvatarStudioSheet: View {
                     isImporterPresented = true
                 }
                 .disabled(isUploading)
-                if let importedFileName {
-                    Text(importedFileName)
+                if let fileName = importedFileName {
+                    Text(fileName)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
