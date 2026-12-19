@@ -30,6 +30,13 @@ const PORT = 18800 + Math.floor(Math.random() * 10_000);
 const BASE = `http://127.0.0.1:${PORT}`;
 const WEBHOOK_PORT = 39000 + Math.floor(Math.random() * 10_000);
 const WEBHOOK_BASE = `http://127.0.0.1:${WEBHOOK_PORT}`;
+const recordingFixture = {
+  path: "/api/attachments/review-fixture.wav", mime: "audio/wav",
+  transcript: "Original recognition", engine: "apple-on-device",
+};
+const recordingFixtureBytes = Buffer.from(
+  "524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000", "hex",
+);
 
 /** A webhook's signing secret lives in Infisical, so the route tests that
  *  create one need the fake vault; where no openssl runs, that pair skips. */
@@ -402,8 +409,43 @@ beforeAll(async () => {
         createdAt: 2,
         pinnedCwd: null,
       },
+      {
+        id: "test-recording-room",
+        threadId: "test-recording-thread",
+        name: "Recording review fixtures",
+        memberIds: [],
+        defaultResponder: { kind: "mentions" },
+        bulletin: "",
+        unread: false,
+        createdAt: 40,
+      },
+      {
+        id: "test-archive-recording-room",
+        threadId: "test-archived-recording-thread",
+        name: "Recording archive fixture",
+        memberIds: [],
+        defaultResponder: { kind: "mentions" },
+        bulletin: "",
+        unread: false,
+        createdAt: 41,
+      },
     ]),
   );
+  const activeRecording = {
+    id: "active-recording", at: 42, parentId: null, role: "user", kind: "text",
+    text: "Published wording", recording: recordingFixture,
+  };
+  writeFileSync(join(home, ".botfleet", "messages-test-recording-thread.json"), JSON.stringify({
+    activeLeafId: activeRecording.id,
+    messages: [activeRecording, { ...activeRecording, id: "inactive-recording", at: 43 }],
+  }));
+  writeFileSync(join(home, ".botfleet", "messages-test-archived-recording-thread.json"), JSON.stringify({
+    activeLeafId: "archived-recording",
+    messages: [{ ...activeRecording, id: "archived-recording", at: 43 }],
+  }));
+  const recordingFixtureDirectory = join(home, ".botfleet", "attachments");
+  mkdirSync(recordingFixtureDirectory, { recursive: true });
+  writeFileSync(join(recordingFixtureDirectory, "review-fixture.wav"), recordingFixtureBytes);
 
   // A room transcript carrying an approval that outlived its turn: the card
   // is durable, but busyBotId is in-memory only and never survives a restart.
@@ -1770,6 +1812,19 @@ describe("harness HTTP API", () => {
     expect(blocked.body.error).toMatch(/waiting on you/i);
   });
 
+  it("refuses scoped room edits for direct messages and rooms waiting on an approval", async () => {
+    const state = (await api("GET", "/api/bots?messages=0")).body;
+    for (const [id, status, supported] of [["test-dm", 400, false], ["test-stranded-room", 409, true]] as const) {
+      const room = state.groups.find((group: { id: string }) => group.id === id);
+      if (supported) expect(room).toMatchObject({ supportsScopedRoomEdits: true, roomEditsBlocked: true });
+      else expect(room).not.toHaveProperty("supportsScopedRoomEdits");
+      const result = await api("PATCH", `/api/groups/${id}`, {
+        roomEdit: { threadId: room.threadId, createdAt: room.createdAt, expectedName: room.name, name: "Blocked" },
+      });
+      expect(result.status).toBe(status);
+    }
+  });
+
   it("keeps direct-message channels folderless at the API boundary", async () => {
     const attempted = await api("PATCH", "/api/groups/test-dm", { cwd: home });
     expect(attempted.status).toBe(400);
@@ -1805,6 +1860,75 @@ describe("harness HTTP API", () => {
     } finally {
       await api("DELETE", `/api/groups/${room.id}`);
       await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  });
+
+  it("compares scoped room renames before persisting and broadcasting the update", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Before", memberIds: [bot.id] })).body.group;
+    const path = `/api/groups/${room.id}`;
+    const roomEdit = { threadId: room.threadId, createdAt: room.createdAt, expectedName: "Before", name: "After" };
+    const stream = await openSse(`${BASE}/api/events`);
+    try {
+      expect(room).toMatchObject({ supportsScopedRoomEdits: true, roomEditsBlocked: false });
+      expect((await api("PATCH", path, { roomEdit, bulletin: "Mixed patch" })).status).toBe(400);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, name: "Bad\0Name" } })).status).toBe(400);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, expectedName: "x".repeat(16_385) } })).status).toBe(400);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, createdAt: room.createdAt + 1 } })).status).toBe(409);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, threadId: "stale-thread" } })).status).toBe(409);
+      const accepted = await api("PATCH", path, { roomEdit });
+      expect(accepted.status).toBe(200);
+      expect(accepted.body.group).toMatchObject({ name: "After", defaultResponder: room.defaultResponder });
+      const frame = await stream.until((frame) => frame.kind === "group" && frame.group.id === room.id && frame.group.name === "After");
+      expect(frame.group).toMatchObject({ supportsScopedRoomEdits: true, roomEditsBlocked: false });
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, name: "Late write" } })).status).toBe(409);
+      const state = (await api("GET", "/api/bots?messages=0")).body;
+      expect(state.groups.find((group: { id: string }) => group.id === room.id)).toMatchObject({ name: "After", bulletin: "" });
+    } finally {
+      stream.close();
+      await api("DELETE", path);
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  });
+
+  it("compares scoped room responder edits against the live roster and rejects unavailable members", async () => {
+    const first = (await api("POST", "/api/bots")).body.bot;
+    const second = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Routing", memberIds: [first.id, second.id] })).body.group;
+    const path = `/api/groups/${room.id}`;
+    const roomEdit = {
+      threadId: room.threadId,
+      createdAt: room.createdAt,
+      expectedMemberIds: room.memberIds,
+      expectedDefaultResponder: room.defaultResponder,
+      defaultResponder: { kind: "member", botId: second.id },
+    };
+    try {
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, expectedMemberIds: [second.id, first.id] } })).status).toBe(409);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, defaultResponder: { kind: "member", botId: "missing-bot" } } })).status).toBe(400);
+      expect((await api("PATCH", `/api/bots/${second.id}`, { off: true })).body.bot.off).toBe(true);
+      expect((await api("PATCH", path, { roomEdit })).status).toBe(400);
+      expect((await api("PATCH", `/api/bots/${second.id}`, { off: false, hidden: true })).body.bot.hidden).toBe(true);
+      expect((await api("PATCH", path, { roomEdit })).status).toBe(400);
+      expect((await api("PATCH", `/api/bots/${second.id}`, { hidden: false })).status).toBe(200);
+      const changed = await api("PATCH", path, { roomEdit });
+      expect(changed.status).toBe(200);
+      expect(changed.body.group).toMatchObject({ memberIds: room.memberIds, defaultResponder: roomEdit.defaultResponder });
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, defaultResponder: { kind: "everyone" } } })).status).toBe(409);
+      const state = (await api("GET", "/api/bots?messages=0")).body;
+      expect(state.groups.find((group: { id: string }) => group.id === room.id).defaultResponder).toEqual(roomEdit.defaultResponder);
+      let expectedDefaultResponder = changed.body.group.defaultResponder;
+      for (const kind of ["everyone", "mentions"]) {
+        const updated = await api("PATCH", path, {
+          roomEdit: { ...roomEdit, expectedDefaultResponder, defaultResponder: { kind } },
+        });
+        expect(updated.status).toBe(200);
+        expect(updated.body.group.defaultResponder).toEqual({ kind });
+        expectedDefaultResponder = updated.body.group.defaultResponder;
+      }
+    } finally {
+      await api("DELETE", path);
+      for (const bot of [first, second]) await api("DELETE", `/api/bots/${bot.id}`);
     }
   });
 
@@ -2544,9 +2668,16 @@ describe("harness HTTP API", () => {
       await stream.until((frame) => frame.kind === "group" && frame.group?.id === created.body.group.id);
 
       // an explicit name wins over the team name, and the folder is optional
-      const named = await api("POST", "/api/teams/import?mode=project&room=Client%20XY%20-%20Ads", exported.body);
-      expect(named.body.group).toMatchObject({ name: "Client XY - Ads" });
+      const importedName = `Client XY - ${"Ads and creative ".repeat(7).trimEnd()}`;
+      const named = await api("POST", `/api/teams/import?mode=project&room=${encodeURIComponent(importedName)}`, exported.body);
+      expect(named.body.group).toMatchObject({ name: importedName });
       expect(named.body.group.cwd).toBeUndefined();
+      const { id, threadId, createdAt } = named.body.group;
+      const renamed = await api("PATCH", `/api/groups/${id}`, {
+        roomEdit: { threadId, createdAt, expectedName: importedName, name: "Client XY - Ads" },
+      });
+      expect(renamed.status).toBe(200);
+      expect(renamed.body.group.name).toBe("Client XY - Ads");
 
       for (const room of [created.body.group, named.body.group]) {
         expect((await api("DELETE", `/api/groups/${room.id}`)).status).toBe(200);
@@ -4593,16 +4724,24 @@ describe("harness HTTP API", () => {
     // busyBotId lives in memory only, so a card that outlives its turn (or the
     // process) has no speaker. The room must still be answerable: a pending
     // approval takes over the composer, so a dead end locks the room for good.
-    const answered = await api("POST", "/api/threads/test-stranded-room-thread/respond", {
-      requestId: "stranded-request",
-      behavior: "allow",
-    });
-    expect(answered.status).toBe(200);
-    expect(answered.body).toEqual({ ok: true, outcome: "unavailable" });
+    const stream = await openSse(`${BASE}/api/events`);
+    try {
+      const answered = await api("POST", "/api/threads/test-stranded-room-thread/respond", {
+        requestId: "stranded-request",
+        behavior: "allow",
+      });
+      expect(answered.status).toBe(200);
+      expect(answered.body).toEqual({ ok: true, outcome: "unavailable" });
+      const update = await stream.until((frame) => frame.kind === "group" && frame.group.id === "test-stranded-room");
+      expect(update.group.roomEditsBlocked).toBe(false);
+    } finally {
+      stream.close();
+    }
 
     const room = (await api("GET", "/api/bots")).body.groups.find(
       (group: { id: string }) => group.id === "test-stranded-room",
     );
+    expect(room.roomEditsBlocked).toBe(false);
     const card = room.messages.find((message: { id: string }) => message.id === "stranded-card").card;
     expect(card.dismissed).toBe(true);
     expect(card.answered).toBe("unavailable");
@@ -5799,9 +5938,17 @@ describe("harness HTTP API", () => {
       // and structural guards therefore cannot see a false idle window.
       const immediate = (await api("GET", "/api/bots?messages=0")).body;
       expect(immediate.groups.find((group: { id: string }) => group.id === room.id))
-        .toMatchObject({ working: true, workingThreadIds: [room.threadId] });
+        .toMatchObject({ working: true, workingThreadIds: [room.threadId], roomEditsBlocked: true });
       expect((await api("POST", `/api/groups/${room.id}/tasks`, { title: "Too soon" })).status).toBe(409);
       expect((await api("PATCH", `/api/groups/${room.id}`, { memberIds: [first.id] })).status).toBe(409);
+      expect((await api("PATCH", `/api/groups/${room.id}`, {
+        roomEdit: {
+          threadId: room.threadId,
+          createdAt: room.createdAt,
+          expectedName: room.name,
+          name: "Too soon",
+        },
+      })).status).toBe(409);
 
       const interrupted = await api("POST", `/api/groups/${room.id}/interrupt`, {
         threadId: room.threadId,
@@ -8866,6 +9013,119 @@ describe("GET /api/qdrant/status (Agent RAG connection)", () => {
   });
 });
 
+describe("scoped recording review over HTTP", () => {
+  const threadPath = "/api/threads/test-recording-thread";
+  const messagePath = `${threadPath}/messages/active-recording`;
+  const reviewPath = `${messagePath}/recording-review`;
+  const edit = {
+    expectedAt: 42, expectedPath: recordingFixture.path,
+    correction: "Updated wording", comment: "Review note",
+  };
+  const recordingConflict = { status: 409, body: { error: "this recording or its review changed" } };
+  const conversationConflict = { status: 409, body: { error: "this conversation changed or is archived" } };
+
+  it("rejects stale targets and mixed or escaped requests without changing the saved recording", async () => {
+    const audio = async () => {
+      const response = await fetch(`${BASE}${messagePath}/recording`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("audio/wav");
+      return Buffer.from(await response.arrayBuffer());
+    };
+    expect(await audio()).toEqual(recordingFixtureBytes);
+    expect((await api("PATCH", reviewPath, { comment: "Unexpected field", oldFlag: true })).status).toBe(400);
+    expect((await api("PATCH", reviewPath, { recordingEdit: edit, comment: "Mixed body" })).status).toBe(400);
+    expect((await api("PATCH", reviewPath, { recordingEdit: null, comment: "No fallback" })).status).toBe(400);
+    expect((await api("PATCH", `${threadPath}/messages/${"x".repeat(129)}/recording-review`, { recordingEdit: edit })).status).toBe(400);
+    expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedAt: 43 } })).toEqual(recordingConflict);
+    expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedPath: "/api/attachments/other.wav" } })).toEqual(recordingConflict);
+    expect(await api("PATCH", "/api/threads/unknown-thread/messages/active-recording/recording-review", { recordingEdit: edit })).toEqual(conversationConflict);
+    expect(await api("PATCH", `${threadPath}/messages/inactive-recording/recording-review`, {
+      recordingEdit: { ...edit, expectedAt: 43 },
+    })).toEqual(recordingConflict);
+
+    // Send the raw path so the client does not remove the escape before the server sees it.
+    const escaped = await new Promise<number | undefined>((resolve, reject) => {
+      const body = JSON.stringify({ recordingEdit: edit });
+      const req = request({
+        hostname: "127.0.0.1", port: PORT, method: "PATCH",
+        path: `${threadPath}/ignored/%2e%2e/messages/active-recording/recording-review`,
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+    expect(escaped).toBe(400);
+
+    const initial = await api("PATCH", reviewPath, { recordingEdit: edit });
+    expect(initial.status).toBe(200);
+    expect(initial.body.message).toMatchObject({
+      id: "active-recording", at: edit.expectedAt, text: "Published wording", recording: recordingFixture,
+      recordingReview: { correction: edit.correction, comment: edit.comment, updatedAt: expect.any(Number) },
+    });
+
+    // The phone's unscoped partial PATCH still preserves the omitted field.
+    const fromPhone = await api("PATCH", reviewPath, { correction: "caf\u00e9" });
+    expect(fromPhone.status).toBe(200);
+    expect(fromPhone.body.message.recordingReview).toMatchObject({ correction: "caf\u00e9", comment: edit.comment });
+    const expectedReview = fromPhone.body.message.recordingReview;
+    expect(await api("PATCH", reviewPath, { recordingEdit: edit })).toEqual(recordingConflict);
+    for (const mismatch of [{ correction: "cafe\u0301" }, { updatedAt: expectedReview.updatedAt + 1 }]) {
+      expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview: { ...expectedReview, ...mismatch } } })).toEqual(recordingConflict);
+    }
+
+    const replies = await Promise.all(["One note", "Another note"].map((comment) =>
+      api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview, comment } }),
+    ));
+    expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
+    expect(replies.find((reply) => reply.status === 409)).toEqual(recordingConflict);
+    const winner = replies.find((reply) => reply.status === 200)!.body.message;
+    const transcript = await api("GET", `${threadPath}/messages`);
+    expect(transcript.body.messages).toContainEqual(winner);
+    expect(winner.recording).toEqual(recordingFixture);
+    expect(winner.text).toBe("Published wording");
+    expect(await audio()).toEqual(recordingFixtureBytes);
+  });
+
+  it("refuses an archived recording review in both a bot task and a Room", async () => {
+    const groupId = "test-archive-recording-room";
+    const threadId = "test-archived-recording-thread";
+    const path = `/api/threads/${threadId}/messages/archived-recording/recording-review`;
+    const body = { recordingEdit: { ...edit, expectedAt: 43 } };
+
+    const created = await api("POST", "/api/bots", { name: "Recording review fixture bot" });
+    expect(created.status).toBe(201);
+    const botId = created.body.bot.id;
+    try {
+      // Start with just the recording thread so the earlier workspace-wide merge keeps it.
+      const extra = await api("POST", `/api/groups/${groupId}/tasks`, { title: "Spare conversation" });
+      expect(extra.status, JSON.stringify(extra.body)).toBe(201);
+      const moved = await api("PATCH", `/api/groups/${groupId}/tasks/${threadId}`, { botId });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+
+      const botTaskPath = `/api/bots/${botId}/tasks/${threadId}`;
+      const archived = await api("PATCH", botTaskPath, { archived: true });
+      expect(archived.status, JSON.stringify(archived.body)).toBe(200);
+      expect(archived.body.task).toMatchObject({ threadId, archivedAt: expect.any(Number) });
+      expect(await api("PATCH", path, body)).toEqual(conversationConflict);
+
+      const returned = await api("PATCH", botTaskPath, { groupId });
+      expect(returned.status, JSON.stringify(returned.body)).toBe(200);
+      const transcript = await api("GET", `/api/threads/${threadId}/messages`);
+      expect(transcript.status).toBe(200);
+      const recording = transcript.body.messages.find((message: { id: string }) => message.id === "archived-recording");
+      expect(recording).toMatchObject({ at: 43, recording: recordingFixture });
+      expect(recording.recordingReview).toBeUndefined();
+      expect(await api("PATCH", path, body)).toEqual(conversationConflict);
+    } finally {
+      await api("DELETE", `/api/bots/${botId}`);
+      await api("DELETE", `/api/groups/${groupId}`);
+    }
+  });
+});
+
 describe("GET /api/transcripts/export", () => {
   it("returns every conversation, with its owner and whether each message is live", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
@@ -11094,6 +11354,8 @@ describe("a step's full input and output, and injected context, over HTTP", () =
       const io = await api("GET", `/api/threads/${bot.threadId}/items/tu-1/io?turnId=${turnId}`);
       expect(io.status).toBe(200);
       expect(io.body.itemId).toBe("tu-1");
+      expect(io.body).not.toHaveProperty("scopedToTurn");
+      expect(io.body).not.toHaveProperty("threadId");
       expect(io.body.input.text).toBe('{\n  "command": "echo hi",\n  "stdin": "TAIL-INPUT-MARKER"\n}');
       expect(io.body.output.text).toContain("TAIL-OUTPUT-MARKER");
       expect(io.body.output.text).toContain("p".repeat(400));
@@ -11108,6 +11370,43 @@ describe("a step's full input and output, and injected context, over HTTP", () =
       // an id shared across turns narrows by turn; a different turn finds nothing
       expect((await api("GET", `/api/threads/${bot.threadId}/items/tu-1/io`)).status).toBe(200);
       expect((await api("GET", `/api/threads/${bot.threadId}/items/tu-1/io?turnId=some-other-turn`)).status).toBe(404);
+
+      // Explicit turn scope returns only the exact turn record, even when a
+      // legacy record for the same item sits immediately before it.
+      const storePath = join(home, ".botfleet", "item-io", `${bot.threadId}.ndjson`);
+      writeFileSync(storePath, [
+        JSON.stringify({ v: 1, at: "2026-01-01T00:00:00.000Z", itemId: "scope-fixture", input: { text: "legacy input", truncated: false, length: 12 } }),
+        JSON.stringify({ v: 1, at: "2026-01-02T00:00:00.000Z", itemId: "scope-fixture", turnId: "turn-scoped", output: { text: "scoped output", truncated: false, length: 13 } }),
+        "",
+      ].join("\n"), { flag: "a" });
+      const scoped = await api("GET", `/api/threads/${bot.threadId}/items/scope-fixture/io?scope=turn&turnId=turn-scoped`);
+      expect(scoped.status).toBe(200);
+      expect(scoped.body).toMatchObject({
+        itemId: "scope-fixture",
+        turnId: "turn-scoped",
+        at: "2026-01-02T00:00:00.000Z",
+        output: { text: "scoped output" },
+        threadId: bot.threadId,
+        scopedToTurn: true,
+      });
+      expect(scoped.body).not.toHaveProperty("input");
+      const invalidQueries = [
+        "scope=turn",
+        "scope=turn&turnId=",
+        "scope=turn&turnId=turn-scoped&turnId=other",
+        "scope=turn&scope=turn&turnId=turn-scoped",
+        "scope=other&turnId=turn-scoped",
+        "scope=&turnId=turn-scoped",
+        "turnId=turn-scoped&%74urnId=other",
+        "turnId=a%20b",
+        "turnId=%E0%A4%A",
+        "turnId=" + "a".repeat(201),
+        "scpoe=turn&turnId=turn-scoped",
+      ];
+      for (const query of invalidQueries) {
+        const response = await api("GET", `/api/threads/${bot.threadId}/items/scope-fixture/io?${query}`);
+        expect(response.status, query).toBe(400);
+      }
     } finally {
       await api("DELETE", `/api/bots/${bot.id}`);
       await api("PATCH", "/api/instances/toolIo", { enabled: false });

@@ -89,11 +89,36 @@ public struct CompanionState: Sendable {
     /// newer stream frame was folded.
     private let hydrationStateID = UUID()
     private var hydrationRevision: UInt64 = 0
+    // A message in another chat cannot supersede a Room setting.  Record
+    // only roster replacements and changes to this Room's editable fields.
+    private var rosterRevision: UInt64 = 0
+    private var roomEditRevisions: [String: UInt64] = [:]
 
     public init() {}
 
     public var hydrationToken: HydrationToken {
         HydrationToken(stateID: hydrationStateID, revision: hydrationRevision)
+    }
+
+    /// A delayed acknowledgement must not overwrite ordered Room events,
+    /// even if the latest event restored the value from before the request.
+    @discardableResult
+    public mutating func confirmRoomEdit(
+        _ change: HostedRoomChange, original: Room, ifUnchangedSince token: HydrationToken
+    ) -> Bool {
+        guard hydrationStateID == token.stateID,
+              let index = rooms.firstIndex(where: { $0.id.utf8.elementsEqual(original.id.utf8) }) else { return false }
+        if change.isConfirmed(by: rooms[index], original: original) { return true }
+        let lastEdit = roomEditRevisions[original.id] ?? rosterRevision
+        guard lastEdit <= token.revision,
+              change.isCurrent(in: rooms[index], original: original) else { return false }
+        switch change {
+        case .rename(let name): rooms[index].name = name
+        case .responder(let choice): rooms[index].defaultResponder = choice
+        }
+        hydrationRevision &+= 1
+        roomEditRevisions[original.id] = hydrationRevision
+        return true
     }
 
     // MARK: - Reading
@@ -102,6 +127,27 @@ public struct CompanionState: Sendable {
     /// stored property compiles but reads as if one shadows the other.
     public func transcript(forThread threadId: String) -> [Message] {
         messages[threadId] ?? []
+    }
+
+    /// An annotation receipt updates only the captured recording's review.
+    @discardableResult
+    public mutating func confirmRecordingEdit(
+        _ edit: MacRecordingEdit, review: RecordingReview, ifUnchangedSince token: HydrationToken
+    ) -> Bool {
+        let target = edit.reference.target
+        guard hydrationStateID == token.stateID,
+              edit.accepts(review),
+              let thread = messages.keys.first(where: { $0.utf8.elementsEqual(target.threadId.utf8) }),
+              var rows = messages[thread]
+        else { return false }
+        let matches = rows.indices.filter { rows[$0].id.utf8.elementsEqual(edit.reference.messageID.utf8) }
+        guard matches.count == 1, let index = matches.first, edit.matchesRecording(rows[index]) else { return false }
+        if MacRecordingEdit.sameReview(rows[index].recordingReview, review) { return true }
+        guard MacRecordingEdit.sameReview(rows[index].recordingReview, edit.expectedReview) else { return false }
+        rows[index].recordingReview = review
+        messages[thread] = rows
+        hydrationRevision &+= 1
+        return true
     }
 
     /// The earliest held message that can serve as a persisted page boundary.
@@ -454,6 +500,8 @@ public struct CompanionState: Sendable {
     /// newest 50 messages, was the bug (IO12).
     public mutating func hydrate(_ fleet: Fleet) {
         hydrationRevision &+= 1
+        rosterRevision = hydrationRevision
+        roomEditRevisions.removeAll()
         bots = fleet.bots
         rooms = fleet.groups
         supportsConversationBranches = !fleet.usesChronologicalTranscript
@@ -816,6 +864,10 @@ public struct CompanionState: Sendable {
             if let index = rooms.firstIndex(where: { $0.id == room.id }) {
                 var merged = room
                 let previous = rooms[index]
+                if !HostedRoomChange.rename(previous.name).isCurrent(in: room, original: previous) ||
+                    !HostedRoomChange.responder(previous.defaultResponder).isCurrent(in: room, original: previous) {
+                    roomEditRevisions[room.id] = hydrationRevision
+                }
                 if previous.threadId != room.threadId, let replacement = room.messages {
                     // A channel task was created, switched to, or deleted down
                     // to another one.  The room names a different thread now,
@@ -836,6 +888,7 @@ public struct CompanionState: Sendable {
                 // rather than naming the old thread's messages as the new one's.
                 rooms[index] = merged
             } else {
+                roomEditRevisions[room.id] = hydrationRevision
                 rooms.append(room)
                 if messages[room.threadId] == nil {
                     messages[room.threadId] = room.messages ?? []
@@ -844,6 +897,7 @@ public struct CompanionState: Sendable {
             }
 
         case let .roomDeleted(groupId):
+            roomEditRevisions.removeValue(forKey: groupId)
             if let index = rooms.firstIndex(where: { $0.id == groupId }) {
                 let threadId = rooms[index].threadId
                 messages.removeValue(forKey: threadId)

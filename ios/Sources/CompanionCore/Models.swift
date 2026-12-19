@@ -763,6 +763,8 @@ public struct Room: Codable, Hashable, Identifiable, Sendable {
     public var working: Bool?
     public var supportsFileComments: Bool? = nil
     public var supportsScopedMessagePins: Bool? = nil
+    public var supportsScopedRoomEdits: Bool? = nil
+    public var roomEditsBlocked: Bool? = nil
     public var messages: [Message]?
     public var hasMore: Bool?
     /// Nested conversations in this channel. Absent on DMs and older harnesses.
@@ -1808,6 +1810,17 @@ public struct RoutineRun: Codable, Hashable, Identifiable, Sendable {
     /// that has already settled never shows a button that answers 404.
     public var canCancel: Bool {
         status == "queued" || status == "running" || status == "waiting"
+    }
+
+    /// A receipt can contain newer report text.  Only its timestamp applies to this run.
+    func confirmedSeenAt(for original: RoutineRun) -> Double? {
+        guard id.utf8.elementsEqual(original.id.utf8),
+              botId.utf8.elementsEqual(original.botId.utf8),
+              routineId.utf8.elementsEqual(original.routineId.utf8),
+              createdAt == original.createdAt,
+              status.utf8.elementsEqual(original.status.utf8),
+              let seenAt, seenAt.isFinite, seenAt > 0 else { return nil }
+        return seenAt
     }
 
     /// Failures that raise the badge until someone acknowledges them

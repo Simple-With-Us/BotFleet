@@ -124,7 +124,7 @@ import {
 } from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
-import { incomingRecording, recordingReview } from "./recorded-message.ts";
+import { incomingRecording, recordingReview, recordingReviewRequestSchema, sameRecordingReview } from "./recorded-message.ts";
 import { openBotFleetDesktop } from "./desktop-open.ts";
 import { IdempotencyCache } from "./idempotency.ts";
 import { initializeHarnessOwnership, harnessOwnerProof } from "../electron/harness-ownership.mjs";
@@ -136,6 +136,7 @@ import { loadHostId } from "./host-id.ts";
 import { createHostResourcesResponder } from "./host-resources.ts";
 import { placementIdentityResponse } from "./placement-identity.ts";
 import { createWorkerRequestBoundary, privateWorkerAuthorizationSource } from "./placement-worker-auth.ts";
+import { HOST_ID_PATTERN } from "../shared/placement.ts";
 import { classifyWorkerRequest } from "../shared/placement-worker-http.mjs";
 import { openRollbackPlacementAuthority, PLACEMENT_ROLLBACK_REFUSAL } from "./placement-readonly.ts";
 import { PlacementLeaseService, placementLeaseRoute, PLACEMENT_LEASE_ACTIONS, type PlacementLeaseAction } from "./placement-leases.ts";
@@ -579,6 +580,7 @@ import {
   type Message,
   type TaskRecord,
 } from "./store.ts";
+import { compareScopedRoomEdit, scopedRoomEditSchema } from "./scoped-room-edit.ts";
 import * as tts from "./tts/index.ts";
 import { speechUsageTotals } from "./tts/usage.ts";
 import { handleXaiSttRoutes, voiceIsOff, VOICE_OFF_ERROR } from "./stt/routes.ts";
@@ -1236,6 +1238,19 @@ const TRANSCRIPT_LOG_DIRS = [EVENTS_DIR, NATIVE_DIR, ITEM_IO_DIR] as const;
 // a prompt.  Bounded and fetched lazily (server/item-io-store.ts); the bus
 // files each driver's `io` capture here instead of forwarding it.
 const itemIoStore = new ItemIoStore({ dir: ITEM_IO_DIR });
+
+const ItemIoQuerySchema = z.instanceof(URLSearchParams)
+  // Reject duplicates before converting to an object, which keeps only the last value.
+  .refine((params) => new Set(params.keys()).size === params.size, "item I/O query parameters must occur only once")
+  .transform((params) => Object.fromEntries(params))
+  .pipe(z.strictObject({
+    turnId: z.string().regex(/^[\w.:-]{1,200}$/, "turnId is not valid").optional(),
+    scope: z.literal("turn", { error: "turn scope requires one turnId" }).optional(),
+  }, { error: "invalid item I/O query" }).refine(
+    ({ scope, turnId }) => scope === undefined || turnId !== undefined,
+    "turn scope requires one turnId",
+  ));
+
 // MEMORY.md rides every turn; it is recorded as an injection when it first
 // appears and when it changes (server/context-injection.ts).
 const memoryChangeGate = new MemoryChangeGate();
@@ -3609,18 +3624,27 @@ function groupIsWorking(group: GroupRecord): boolean {
   return Boolean(group.busyBotId) || Boolean(groupTurnOperations.get(group.id)?.size);
 }
 
-function publicGroupState(group: GroupRecord) {
+function publicGroupMemberIds(group: GroupRecord): string[] {
   // Direct-message channels are a fixed pair, including in tests that seed
   // ids that are not live bots.  Only real rooms drop leftover ghosts.
-  const memberIds = group.dm
+  return group.dm
     ? group.memberIds
     : group.memberIds.filter((id) => store.bot(id));
+}
+
+function channelTaskBlocked(group: GroupRecord): boolean {
+  return groupIsWorking(group) || store.groupTasks(group.id).some((task) => store.hasPendingRoomRequest(task.threadId));
+}
+
+function publicGroupState(group: GroupRecord) {
   const tasks = group.dm ? undefined : store.groupTasks(group.id).map(wireGroupTask);
   return {
     ...group,
-    memberIds,
+    memberIds: publicGroupMemberIds(group),
     supportsFileComments: true,
     supportsScopedMessagePins: true,
+    supportsScopedRoomEdits: group.dm ? undefined : true,
+    roomEditsBlocked: group.dm ? undefined : channelTaskBlocked(group),
     working: groupIsWorking(group),
     workingThreadIds: [...new Set(Array.from(groupTurnOperations.get(group.id) ?? [], (operation) => operation.threadId))],
     ...(tasks ? { tasks } : {}),
@@ -3661,6 +3685,12 @@ const groupWithThread = (group: GroupRecord) => {
   };
 };
 
+// The relevant request can be in a different task or outside the visible page.
+function publishRoomRequestState(threadId: string): void {
+  const group = store.groupByThread(threadId);
+  if (group && !group.dm) broadcast({ kind: "group", group: publicGroupState(group) });
+}
+
 // The store tells us what it wrote; this is the ONE place that turns those
 // into SSE frames. No mutation path can persist without emitting — the
 // property holds by construction, not by every call site remembering to
@@ -3671,14 +3701,17 @@ store.onChange((change) => {
   switch (change.type) {
     case "message":
       broadcast({ kind: "message", threadId: change.threadId, message: change.message });
+      if (change.message.kind === "options") publishRoomRequestState(change.threadId);
       break;
     case "messages":
       // A bulk copy (a merge) writes a whole transcript at once, so it
       // arrives as one frame instead of thousands of single-message ones.
       broadcast({ kind: "messages", threadId: change.threadId, messages: change.messages });
+      if (change.messages.some((message) => message.kind === "options")) publishRoomRequestState(change.threadId);
       break;
     case "message.patch":
       broadcast({ kind: "message.patch", threadId: change.threadId, message: change.message });
+      if (change.message.kind === "options" || change.roomRequestChanged) publishRoomRequestState(change.threadId);
       break;
     case "thread":
       activeTurnOwners.fenceSettledDispatch(change.threadId);
@@ -12956,6 +12989,20 @@ function ttsProviderClaim(body: Record<string, unknown>): TtsProviderClaim {
   return known ? {} : { error: `tts.provider must be one of: ${TTS_PROVIDERS.join(", ")}` };
 }
 
+const jobStopBody = z.object({
+  expectedJob: z.object({
+    id: z.string().regex(JOB_ID_PATTERN),
+    botId: z.string().min(1).max(128),
+    threadId: z.string().min(1).max(128),
+    label: z.string(),
+    startedAt: z.number().finite().positive(),
+    controllerHostId: z.string().regex(HOST_ID_PATTERN).optional(),
+    host: z.string().regex(HOST_ID_PATTERN).optional(),
+    leaseId: z.string().min(1).max(512).optional(),
+    epoch: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  }).strict().optional(),
+}).strict();
+
 function readBody(req: IncomingMessage, maxBytes = 1_000_000): Promise<any> {
   return new Promise((resolve, reject) => {
     // Buffer chunks and decode once: concatenating per-chunk strings
@@ -15266,10 +15313,39 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // fork the thread, rerun the bot, or rewrite the recognizer's original.
     m = path.match(/^\/api\/threads\/([\w-]+)\/messages\/([\w-]+)\/recording-review$/);
     if (m && method === "PATCH") {
+      const parsed = recordingReviewRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) return json(res, 400, { error: "invalid recording review" });
+      const body = parsed.data;
+      if ("recordingEdit" in body) {
+        const [, threadId, messageId] = m;
+        // URL parsing can remove raw or percent-escaped dot segments.
+        if (req.url?.split("?", 1)[0] !== path || threadId.length > 128 || messageId.length > 128) {
+          return json(res, 400, { error: "invalid scoped recording edit" });
+        }
+        const bot = store.botByThread(threadId);
+        const group = store.groupByThread(threadId);
+        const owner = bot ?? group;
+        if (!owner || (bot && group) || bot?.hidden ||
+            owner.tasks?.some((task) => task.threadId === threadId && task.archivedAt !== undefined)) {
+          return json(res, 409, { error: "this conversation changed or is archived" });
+        }
+        const message = store.messageById(threadId, messageId);
+        const edit = body.recordingEdit;
+        if (message?.id !== messageId || message.role !== "user" || message.kind !== "text" ||
+            message.queued || message.queueId === messageId || message.at !== edit.expectedAt ||
+            message.recording?.mime !== "audio/wav" || message.recording.path !== edit.expectedPath ||
+            !store.activePathIds(threadId).has(messageId) || !sameRecordingReview(message.recordingReview, edit.expectedReview)) {
+          return json(res, 409, { error: "this recording or its review changed" });
+        }
+        const updated = store.patchMessage(threadId, messageId, {
+          recordingReview: { correction: edit.correction, comment: edit.comment, updatedAt: Date.now() },
+        });
+        if (!updated) return json(res, 409, { error: "this recording changed" });
+        return json(res, 200, { message: updated });
+      }
       if (!store.botByThread(m[1]) && !store.groupByThread(m[1])) return json(res, 404, { error: "no such conversation" });
       const message = store.messageById(m[1], m[2]);
       if (message?.role !== "user" || !message.recording) return json(res, 404, { error: "no such recording" });
-      const body = await readBody(req);
       const review = recordingReview(message.recordingReview, body);
       if (!review) return json(res, 400, { error: "correction or comment must be text up to 12000 characters" });
       return json(res, 200, { message: store.patchMessage(m[1], m[2], { recordingReview: review }) });
@@ -15973,17 +16049,6 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
 
     // ── channel tasks: separate conversations for the same team ────────
-    const channelTaskBlocked = (group: GroupRecord) =>
-      groupIsWorking(group) ||
-      store.groupTasks(group.id).some((task) =>
-        store.messagesFor(task.threadId).some(
-          (message) =>
-            message.kind === "options" &&
-            message.card?.requestId &&
-            !message.card.answered &&
-            !message.card.dismissed,
-        ),
-      );
 
     m = path.match(/^\/api\/groups\/([\w-]+)\/tasks$/);
     if (m && method === "POST") {
@@ -16129,6 +16194,28 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       const existing = store.group(m[1]);
       if (!existing) return json(res, 404, { error: "no such room" });
+      if (Object.hasOwn(body, "roomEdit")) {
+        const parsed = scopedRoomEditSchema.safeParse(body);
+        if (!parsed.success) return json(res, 400, { error: "invalid scoped room edit" });
+        if (existing.dm) return json(res, 400, { error: "direct-message channels cannot use scoped room edits" });
+        if (channelTaskBlocked(existing)) {
+          return json(res, 409, { error: "this channel is working or waiting on you — finish that turn first" });
+        }
+        const checked = compareScopedRoomEdit(
+          parsed.data.roomEdit,
+          { ...existing, memberIds: publicGroupMemberIds(existing) },
+          (id) => {
+            const bot = store.bot(id);
+            return Boolean(bot && !bot.hidden && !botIsOff(bot));
+          },
+        );
+        if (!checked.ok) return json(res, checked.status, { error: checked.error });
+        // This synchronous write keeps the non-DM room and its roster
+        // unchanged, so normalization preserves the validated responder.
+        const group = store.patchGroup(existing.id, checked.patch);
+        if (!group) return json(res, 404, { error: "no such room" });
+        return json(res, 200, { group: publicGroupState(group) });
+      }
       if (
         channelTaskBlocked(existing) &&
         (body.memberIds !== undefined || body.defaultResponder !== undefined || body.bulletin !== undefined)
@@ -19539,7 +19626,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const threadId = url.searchParams.get("threadId");
       if (threadId !== null && !/^[\w-]+$/.test(threadId)) return json(res, 400, { error: "threadId must be an id" });
       const jobs = jobRegistry.list(threadId === null ? {} : { threadId }).filter((job) => threadIsKnown(job.threadId));
-      return json(res, 200, { jobs });
+      return json(res, 200, { jobs, supportsConfirmedStop: true });
     }
     if (method === "POST" && path === "/api/jobs/stop") {
       const body = await readBody(req);
@@ -19555,9 +19642,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && (method === "GET" || method === "POST")) {
       const jobId = m[1]!;
       if (!JOB_ID_PATTERN.test(jobId)) return json(res, 400, { error: "job id is not valid" });
+      const action = m[2];
+      // Empty bodies and {} are the legacy single-stop request.
+      const stop = method === "POST" && action === "/stop"
+        ? jobStopBody.safeParse(await readBody(req, 16 * 1024))
+        : undefined;
+      if (stop && !stop.success) return json(res, 400, { error: "invalid job stop request" });
       const job = jobRegistry.get(jobId);
       if (!job || !threadIsKnown(job.threadId)) return json(res, 404, { error: "no such job" });
-      const action = m[2];
       if (method === "GET" && action === undefined) return json(res, 200, { job });
       if (method === "GET" && action === "/output") {
         const rawSince = url.searchParams.get("since");
@@ -19572,12 +19664,23 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         }
         return json(res, 200, { job, output: jobRegistry.readForOwner(jobId, { since, limit }) });
       }
-      if (method === "POST" && action === "/stop") {
+      if (stop?.success) {
+        const expected = stop.data.expectedJob;
+        if (expected && (
+          !isJobActive(job) || job.status === "stopping" || job.endedAt !== null ||
+          expected.id !== job.id || expected.botId !== job.botId || expected.threadId !== job.threadId ||
+          expected.label !== job.label || expected.startedAt !== job.startedAt ||
+          expected.controllerHostId !== job.controllerHostId || expected.host !== job.host ||
+          expected.leaseId !== job.leaseId || expected.epoch !== job.epoch
+        )) return json(res, 409, { error: "the job no longer matches the confirmation" });
         if (!isJobActive(job)) return json(res, 409, { error: "the job already ended", job });
-        // The owner's Stop: SIGTERM, then SIGKILL after 5 s.  Answered at
-        // once; the frame shows `stopping`, then `killed`.
-        void jobRegistry.kill(jobId, "owner");
-        return json(res, 202, { job: jobRegistry.get(jobId) });
+        // Older clients treat a 409 as a completed job, so keep a refused stop distinct.
+        const decision = await jobRegistry.requestOwnerStop(jobId);
+        if (!decision.ok || !decision.job) {
+          const error = decision.error ? redactSecretsInText(decision.error) : "The computer could not confirm this stop request.";
+          return json(res, 422, { accepted: false, error, job: decision.job });
+        }
+        return json(res, 202, { accepted: true, job: decision.job });
       }
       return json(res, 405, { error: "method not allowed" });
     }
@@ -19625,11 +19728,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 400, { error: "item id is not valid" });
       }
       if (!itemId || itemId.length > ITEM_ID_MAX_LENGTH) return json(res, 400, { error: "item id is not valid" });
-      const turnId = url.searchParams.get("turnId");
-      if (turnId !== null && !/^[\w.:-]{1,200}$/.test(turnId)) return json(res, 400, { error: "turnId is not valid" });
-      const io = await itemIoStore.read(threadId, itemId, turnId ?? undefined);
+      const query = ItemIoQuerySchema.safeParse(url.searchParams);
+      if (!query.success) return json(res, 400, { error: query.error.issues[0]?.message ?? "invalid item I/O query" });
+      const { turnId, scope } = query.data;
+      const io = await itemIoStore.read(threadId, itemId, turnId);
       if (!io) return json(res, 404, { error: "no input or output was recorded for this step" });
-      return json(res, 200, io);
+      return json(res, 200, scope === "turn" ? { ...io, threadId, scopedToTurn: true } : io);
     }
 
     // ── the fleet-wide authorization decision log ──

@@ -1233,6 +1233,16 @@ export class JobRegistry {
 
   // ── stop ──────────────────────────────────────────────────────────────
 
+  /** A local stop is accepted when kill has registered its in-flight process
+   *  shutdown.
+   *  Queued and controller stops must return their actual decision even if the job stays active. */
+  async requestOwnerStop(id: string): Promise<{ ok: boolean; job: JobSnapshot | null; error?: string }> {
+    const decision = this.kill(id, "owner");
+    if (!this.stopping.has(id)) return decision;
+    this.stopInBackground(decision, "owner stop");
+    return { ok: true, job: this.get(id) };
+  }
+
   /** Stop a local job or request a stop from its controller.
    *  Local stops resolve once settled, while leased stops await a worker report.
    *  For local jobs `model` suppresses the notice; `owner`

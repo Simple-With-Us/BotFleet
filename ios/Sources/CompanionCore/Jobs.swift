@@ -249,6 +249,146 @@ public struct JobOutputResponse: Decodable, Sendable {
     }
 }
 
+/// Bind both the final stop request and its receipt to the placement that
+/// was displayed when the person confirmed.  Status can advance independently.
+struct MacJobStopIdentity: Codable, Equatable, Sendable {
+    let id: String
+    let botId: String
+    let threadId: String
+    let label: String
+    let startedAt: Double
+    let controllerHostId: String?
+    let host: String?
+    let leaseId: String?
+    let epoch: Int?
+
+    init(_ job: JobSnapshot) {
+        id = job.id
+        botId = job.botId
+        threadId = job.threadId
+        label = job.label
+        startedAt = job.startedAt
+        controllerHostId = job.controllerHostId
+        host = job.host
+        leaseId = job.leaseId
+        epoch = job.epoch
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        // Swift String equality folds canonically equivalent spellings.
+        lhs.id.utf8.elementsEqual(rhs.id.utf8)
+            && lhs.startedAt == rhs.startedAt && lhs.epoch == rhs.epoch
+            && lhs.botId.utf8.elementsEqual(rhs.botId.utf8)
+            && lhs.threadId.utf8.elementsEqual(rhs.threadId.utf8)
+            && lhs.label.utf8.elementsEqual(rhs.label.utf8)
+            && lhs.leaseId.map { Data($0.utf8) } == rhs.leaseId.map { Data($0.utf8) }
+            && lhs.controllerHostId.map { Data($0.utf8) } == rhs.controllerHostId.map { Data($0.utf8) }
+            && lhs.host.map { Data($0.utf8) } == rhs.host.map { Data($0.utf8) }
+    }
+}
+
+/// A stop can be declined after earlier jobs in the same confirmation
+/// were accepted.  Keep both facts without retrying an ambiguous request.
+public struct MacJobStopReport: Sendable {
+    public enum Failure: Equatable, Sendable {
+        case changed
+        case refused(String)
+        case unconfirmed
+    }
+
+    public let accepted: Int
+    public let failure: Failure?
+    public static let stale = MacJobStopReport(accepted: 0, failure: .changed)
+
+    public func feedback(total: Int) -> String {
+        guard let failure else {
+            return accepted == 1 ? "Stop requested." : "Stop requested for \(accepted) jobs."
+        }
+        let count = "Confirmed \(accepted) of \(total) stop requests.\u{00A0} "
+        switch failure {
+        case .changed:
+            return count + "The selection changed.\u{00A0} Check the current jobs."
+        case .refused(let reason):
+            return count + reason
+        case .unconfirmed:
+            return count + "The host didn’t confirm the last request.\u{00A0} Check the current jobs before trying again."
+        }
+    }
+
+    fileprivate static func failure(for error: Error) -> Failure {
+        guard let apiError = error as? APIError, case let .status(code, message) = apiError else { return .unconfirmed }
+        if code == 409 || code == 404 { return .changed }
+        guard code == 422 else { return .unconfirmed }
+        let cleaned = Redact.redactSecretsInText(message ?? "")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return .refused(cleaned.isEmpty ? "The host declined the stop." : String(cleaned.prefix(300)))
+    }
+}
+
+/// The jobs approved in one visit to a conversation.  New arrivals never
+/// enter this list, even if they start while earlier requests are in flight.
+public struct MacJobStopSelection: Identifiable, Sendable {
+    public let id = UUID()
+    public let conversation: MacComposerTarget
+    public let visit: UUID
+    public let jobs: [JobSnapshot]
+
+    public init?(conversation: MacComposerTarget, visit: UUID, jobs: [JobSnapshot]) {
+        guard !jobs.isEmpty, Set(jobs.map(\.id)).count == jobs.count,
+              jobs.allSatisfy({ job in
+                  job.isActive && job.status != .stopping && job.endedAt == nil
+                      && job.startedAt.isFinite && job.startedAt > 0 && !job.botId.isEmpty
+                      && !job.threadId.isEmpty && MacJobOutputTarget(conversation: conversation, job: job) != nil
+              }) else { return nil }
+        self.conversation = conversation
+        self.visit = visit
+        self.jobs = jobs
+    }
+
+    public func isCurrent(conversation: MacComposerTarget?, visit: UUID, jobs live: [JobSnapshot]) -> Bool {
+        guard conversation == self.conversation, visit == self.visit else { return false }
+        let byID = Dictionary(grouping: live, by: \.id)
+        return jobs.allSatisfy { expected in
+            guard let found = byID[expected.id], found.count == 1, let actual = found.first else { return false }
+            return Self.sameJob(expected, actual)
+        }
+    }
+
+    public func stillMatches(_ expected: JobSnapshot, in live: [JobSnapshot]) -> Bool {
+        let matches = live.filter { $0.id == expected.id }
+        return matches.count == 1 && Self.sameJob(expected, matches[0])
+    }
+
+    public func stillMatches(_ expected: JobSnapshot, preflight: [JobSnapshot], live: [JobSnapshot]) -> Bool {
+        stillMatches(expected, in: preflight) && stillMatches(expected, in: live)
+    }
+
+    private static func sameJob(_ expected: JobSnapshot, _ actual: JobSnapshot) -> Bool {
+        actual.isActive && actual.status != .stopping && actual.endedAt == nil
+            && MacJobStopIdentity(expected) == MacJobStopIdentity(actual)
+    }
+
+    /// Count acknowledged requests only.  The job stream reports actual exits.
+    @MainActor public func submit(
+        current: () -> Bool, stillRunning: (JobSnapshot) -> Bool,
+        send: (JobSnapshot) async throws -> Void
+    ) async -> MacJobStopReport {
+        var accepted = 0
+        for job in jobs {
+            guard !Task.isCancelled, current(), stillRunning(job) else {
+                return MacJobStopReport(accepted: accepted, failure: .changed)
+            }
+            do {
+                try await send(job)
+            } catch {
+                return MacJobStopReport(accepted: accepted, failure: MacJobStopReport.failure(for: error))
+            }
+            accepted += 1
+        }
+        return MacJobStopReport(accepted: accepted, failure: nil)
+    }
+}
+
 /// One job selected in a Mac window on a particular hosted connection.
 public struct MacJobOutputTarget: Identifiable, Sendable {
     public let id = UUID()
@@ -257,15 +397,18 @@ public struct MacJobOutputTarget: Identifiable, Sendable {
     public let label: String
     private let botID: String
 
+    public static func validJobID(_ id: String) -> Bool {
+        id.utf8.starts(with: "job_".utf8) && (14...44).contains(id.utf8.count)
+            && id.utf8.dropFirst(4).allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+            }
+    }
+
     public init?(conversation: MacComposerTarget, job: JobSnapshot) {
         if case .bot(let id) = conversation.destination, !id.utf8.elementsEqual(job.botId.utf8) { return nil }
         guard conversation.address.host != .nativeThisMac,
               job.threadId.utf8.elementsEqual(conversation.threadId.utf8),
-              job.id.utf8.starts(with: "job_".utf8),
-              (14...44).contains(job.id.utf8.count),
-              job.id.utf8.dropFirst(4).allSatisfy({
-                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
-              })
+              Self.validJobID(job.id)
         else { return nil }
         self.conversation = conversation
         jobID = job.id
@@ -302,17 +445,19 @@ public struct MacJobOutputTarget: Identifiable, Sendable {
 /// left out rather than failing the list.
 public struct JobListResponse: Decodable, Sendable {
     public var jobs: [JobSnapshot]
+    public var supportsConfirmedStop: Bool
 
     private struct Lossy: Decodable {
         let value: JobSnapshot?
         init(from decoder: Decoder) throws { value = try? JobSnapshot(from: decoder) }
     }
 
-    private enum CodingKeys: String, CodingKey { case jobs }
+    private enum CodingKeys: String, CodingKey { case jobs, supportsConfirmedStop }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         jobs = try container.decodeIfPresent([Lossy].self, forKey: .jobs)?.compactMap(\.value) ?? []
+        supportsConfirmedStop = (try? container.decode(Bool.self, forKey: .supportsConfirmedStop)) ?? false
     }
 }
 

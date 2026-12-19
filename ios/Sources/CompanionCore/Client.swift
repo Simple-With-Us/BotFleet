@@ -1382,7 +1382,22 @@ public struct CompanionClient: Sendable {
     /// approval route. Bound the received bytes even without Content-Length.
     public func approvalAvatar(path: String) async throws -> Data {
         guard requiresDirectResponse, Self.validAvatarPath(path) else { throw APIError.badURL }
+        return try await boundedImage(path: path, original: false)
+    }
+
+    /// Download the original attachment directly, without using the preview cache.
+    public func originalImage(for image: ConversationImage) async throws -> Data {
+        guard case .attachment(let position, let file) = image.id.origin, position >= 0,
+              ConversationImage.isRouteID(image.id.messageID),
+              let path = ConversationImage.attachmentFetchPath(file), Self.validAvatarPath(path) else {
+            throw APIError.badURL
+        }
+        return try await boundedImage(path: path, original: true)
+    }
+
+    private func boundedImage(path: String, original: Bool) async throws -> Data {
         var request = try makeRequest("GET", path)
+        if original { request.setValue("identity", forHTTPHeaderField: "Accept-Encoding") }
         guard let url = request.url, hostOrigin?.contains(url) != false else { throw APIError.badURL }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
@@ -1401,6 +1416,10 @@ public struct CompanionClient: Sendable {
             data.append(byte)
         }
         try Task.checkCancellation()
+        if original {
+            guard !data.isEmpty, Int64(data.count) == http.expectedContentLength,
+                  ChatAttachments.sniffImageMIME(data) == mime.lowercased() else { throw APIError.badURL }
+        }
         return data
     }
 
@@ -1517,6 +1536,21 @@ public struct CompanionClient: Sendable {
         return (response.routines, response.runs)
     }
 
+    /// Fetch current routine history directly from the selected host.
+    public func hostedRoutines() async throws -> (routines: [Routine], runs: [RoutineRun]) {
+        var request = try makeRequest("GET", "/api/routines")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        let (data, response) = try await perform(request, followsRedirects: hostOrigin != nil)
+        try Self.check(response, data)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, let url = response.url,
+              hostOrigin?.contains(url) ?? (url == request.url),
+              let result = try? JSONDecoder().decode(RoutinesResponse.self, from: data) else {
+            throw APIError.transport("The computer sent an unreadable routine history.")
+        }
+        return (result.routines, result.runs)
+    }
+
     // MARK: - Doing
 
     /// A blank or omitted name lets the harness choose the bot's default name.
@@ -1551,6 +1585,20 @@ public struct CompanionClient: Sendable {
             try makeRequest("PATCH", "/api/groups/\(id)", encodedBody: patch),
             as: RoomResponse.self
         ).group
+    }
+
+    public func editHostedRoom(_ room: Room, change: HostedRoomChange, bots: [Bot] = []) async throws -> Room {
+        struct Edit: Encodable { let roomEdit: HostedRoomChange.Payload }
+        struct Response: Decodable { let group: Room }
+        let edit = Edit(roomEdit: try change.payload(for: room, bots: bots))
+        let result = try await send(
+            try makeRequest("PATCH", "/api/groups/\(room.id)", encodedBody: edit),
+            as: Response.self, followsRedirects: false
+        )
+        guard change.isConfirmed(by: result.group, original: room) else {
+            throw APIError.transport("The server didn’t confirm the Room change.")
+        }
+        return result.group
     }
 
     public func setRoomMessagePin(id: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
@@ -1847,6 +1895,24 @@ public struct CompanionClient: Sendable {
         try await send(try makeRequest("POST", "/api/routine-runs/\(id)/seen"), as: RoutineRunResponse.self).run
     }
 
+    /// Mark the displayed failed or missed run seen and verify the host's receipt.
+    public func acknowledgeHostedRoutineRun(_ run: RoutineRun) async throws -> RoutineRun {
+        guard BotOrganize.isMessageId(run.id) else { throw APIError.badURL }
+        guard run.needsAcknowledgement else {
+            throw APIError.transport("This routine run doesn’t need acknowledgement.")
+        }
+        let request = try makeRequest("POST", "/api/routine-runs/\(run.id)/seen", body: [:])
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              response.url == request.url,
+              let updated = (try? JSONDecoder().decode(RoutineRunResponse.self, from: data))?.run,
+              updated.confirmedSeenAt(for: run) != nil else {
+            throw APIError.transport("The computer couldn’t confirm that you saw this routine run.")
+        }
+        return updated
+    }
+
     /// Acknowledge every unseen failure at once.  Returns the runs it marked.
     public func markAllRoutineRunsSeen() async throws -> [RoutineRun] {
         try await send(try makeRequest("POST", "/api/routine-runs/seen"), as: MarkedRoutineRunsResponse.self).runs
@@ -2111,6 +2177,42 @@ public struct CompanionClient: Sendable {
         try await send(try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
             "correction": correction, "comment": comment,
         ]), as: MessageResponse.self).message
+    }
+
+    public func reviewRecording(_ edit: MacRecordingEdit, correction: String, comment: String) async throws -> RecordingReview {
+        struct Payload: Encodable {
+            let expectedAt: Double
+            let expectedPath: String
+            let expectedReview: RecordingReview?
+            let correction: String
+            let comment: String
+        }
+        struct Body: Encodable {
+            let recordingEdit: Payload
+        }
+        guard edit.canSave(correction: correction, comment: comment) else {
+            throw APIError.transport("Change the correction or comment and keep each within 12,000 characters.")
+        }
+        let reference = edit.reference
+        let path = "/api/threads/\(reference.target.threadId)/messages/\(reference.messageID)/recording-review"
+        let body = Body(recordingEdit: Payload(expectedAt: edit.expectedAt, expectedPath: reference.recording.path,
+                                               expectedReview: edit.expectedReview, correction: correction, comment: comment))
+        var request = try makeRequest("PATCH", path, encodedBody: body)
+        guard let url = request.url, try HostOrigin(edit.origin.absoluteString).contains(url) else {
+            throw SavedHostError.differentOrigin
+        }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Task.checkCancellation()
+        try Self.check(response, data)
+        guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 200,
+              let reply = try? JSONDecoder().decode(MessageResponse.self, from: data).message,
+              edit.matchesRecording(reply), let review = reply.recordingReview, edit.accepts(review),
+              review.correction?.utf8.elementsEqual(correction.utf8) == true,
+              review.comment?.utf8.elementsEqual(comment.utf8) == true
+        else { throw APIError.transport("The computer didn’t confirm the recording annotation.") }
+        return review
     }
 
     public func cancelQueued(botId: String, queueId: String) async throws {
@@ -2765,8 +2867,18 @@ public struct CompanionClient: Sendable {
 
     /// Every job the harness knows; the screen sorts for display.  A job the
     /// phone cannot read is left out rather than failing the list.
-    public func jobs(followsRedirects: Bool = true) async throws -> [JobSnapshot] {
-        try await send(try makeRequest("GET", "/api/jobs"), as: JobListResponse.self, followsRedirects: followsRedirects).jobs
+    public func jobs(
+        followsRedirects: Bool = true, requiringStopAcknowledgement: Bool = false
+    ) async throws -> [JobSnapshot] {
+        var request = try makeRequest("GET", "/api/jobs")
+        let allowsRedirects = followsRedirects && !requiringStopAcknowledgement
+        if !allowsRedirects { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        if requiringStopAcknowledgement { request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control") }
+        let result = try await send(request, as: JobListResponse.self, followsRedirects: allowsRedirects)
+        guard !requiringStopAcknowledgement || result.supportsConfirmedStop else {
+            throw APIError.transport("This computer doesn’t support confirmed job stops.")
+        }
+        return result.jobs
     }
 
     /// The newest bytes of one job's log (the harness's default 64 KB).
@@ -2775,6 +2887,27 @@ public struct CompanionClient: Sendable {
         try await send(
             try makeRequest("GET", "/api/jobs/\(id)/output"), as: JobOutputResponse.self, followsRedirects: followsRedirects
         )
+    }
+
+    /// Ask the host once to stop the job shown in the Mac confirmation.
+    /// The receipt acknowledges the request.  The jobs stream reports when the job ends.
+    public func requestHostedJobStop(_ job: JobSnapshot) async throws {
+        struct Receipt: Decodable {
+            let accepted: Bool
+            let job: MacJobStopIdentity
+        }
+
+        guard MacJobOutputTarget.validJobID(job.id) else { throw APIError.badURL }
+        let expected = MacJobStopIdentity(job)
+        let request = try makeRequest("POST", "/api/jobs/\(job.id)/stop", encodedBody: ["expectedJob": expected])
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard (response as? HTTPURLResponse)?.statusCode == 202,
+              let receipt = try? JSONDecoder().decode(Receipt.self, from: data), receipt.accepted,
+              receipt.job == expected else {
+            throw APIError.transport("The computer couldn’t confirm the request to stop this job.")
+        }
     }
 
     /// The owner's Stop: the job gets SIGTERM, then SIGKILL after five
