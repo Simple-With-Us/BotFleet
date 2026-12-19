@@ -2967,10 +2967,18 @@ struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @AppStorage(ComposerReturnKey.defaultsKey) private var returnKeyRaw: String = ComposerReturnKey.defaultValue.rawValue
     @State private var showsCommands = false
+    @State private var lastPromptEdit: MacLastPrompt?
     let target: MacSession.ComposerTarget
     @Binding var inputText: String
     let inputFocus: FocusState<MacConversationInput?>.Binding
     let onFind: () -> Void
+
+    /// A local lookup can outlast this focus or the start of marked text.
+    private func canRecallPrompt(in editor: NSTextView) -> Bool {
+        inputFocus.wrappedValue == .composer && !showsCommands && inputText.isEmpty
+            && lastPromptEdit == nil && NSApp.keyWindow?.firstResponder === editor
+            && !editor.hasMarkedText() && editor.string.isEmpty
+    }
 
     private var canSend: Bool {
         guard !showsCommands, session.composerTarget == target else { return false }
@@ -3256,6 +3264,23 @@ struct MacComposerBar: View {
                         .font(.body)
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Message")
+                        .onKeyPress(.upArrow, phases: .down) { press in
+                            guard press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+                                  let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                                  canRecallPrompt(in: editor),
+                                  let prompt = session.lastPrompt(for: target) else { return .ignored }
+                            if prompt.edit == nil {
+                                Task { @MainActor [weak editor] in
+                                    await session.recallLastPrompt(prompt) {
+                                        guard let editor else { return false }
+                                        return canRecallPrompt(in: editor)
+                                    }
+                                }
+                            } else {
+                                lastPromptEdit = prompt
+                            }
+                            return .handled
+                        }
                         .focused(inputFocus, equals: .composer)
                         .onKeyPress(phases: .down) { press in
                             guard press.key == .return else { return .ignored }
@@ -3279,6 +3304,9 @@ struct MacComposerBar: View {
                             .accessibilityHidden(true)
                     }
                 }
+            }
+            .sheet(item: $lastPromptEdit) { prompt in
+                MacLastPromptEditor(prompt: prompt)
             }
             .padding(6)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
