@@ -217,7 +217,7 @@ public struct NativeMacChatAttachmentStore: Sendable {
     /// Only this store's own file entries can satisfy the stored reference.
     @concurrent func messageFile(
         named name: String, threadId: String, referencedBy message: Message,
-        progress: ConversationAttachmentProgressHandler? = nil
+        documentPreview: Bool = false, progress: ConversationAttachmentProgressHandler? = nil
     ) async throws -> (data: Data, mime: String)? {
         guard let mime = ConversationAttachment.mime(for: name) else { return nil }
         let paths = [directory.appendingPathComponent(name).path, "/api/attachments/\(name)"]
@@ -234,6 +234,7 @@ public struct NativeMacChatAttachmentStore: Sendable {
         guard let original = messageFileMetadata(descriptor, name: name, in: parent),
               original.st_size > 0, original.st_size <= off_t(ChatAttachments.fileMaxBytes) else { return nil }
         let size = Int(original.st_size)
+        if documentPreview, size > DocumentFeedbackAttachment.maxBytes { throw DocumentFeedbackError.tooLarge }
         var data = Data()
         data.reserveCapacity(size)
         await progress?(0, size)

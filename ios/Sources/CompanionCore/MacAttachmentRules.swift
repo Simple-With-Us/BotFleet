@@ -57,9 +57,6 @@ public enum MacAttachmentRules {
         return .accepted(kind: ChatAttachments.isImageMIME(mime) ? .image : .file)
     }
 
-    /// The content type of a file, read from its bytes first and its name
-    /// second,  so a renamed picture is still a picture and a file with no
-    /// name extension still travels as the ordinary kind of file.
     /// The largest file of this name the chat can carry, judged from the
     /// name alone.
     ///
@@ -74,8 +71,6 @@ public enum MacAttachmentRules {
     }
 
     public static func mime(forName name: String, bytes: Data) -> String {
-        if let sniffed = ChatAttachments.sniffImageMIME(bytes) { return sniffed }
-        let ext = (name as NSString).pathExtension
-        return ChatAttachments.mime(forExtension: ext)
+        ChatAttachments.selectedFileMIME(name: name, data: bytes)
     }
 }
