@@ -122,6 +122,53 @@ describe("install → review → enable lifecycle", () => {
     expect(existsSync(join(dir, "SKILL.md"))).toBe(false);
   });
 
+  it("recovers a partial stage only for the original source and exact intended files", () => {
+    const files = [{ path: "SKILL.md", content: SKILL("resume") }, { path: "notes.md", content: "exact reference" }];
+    const root = skillsDir(bot);
+    const dir = join(root, "resume");
+    const stage = join(root, ".skill-import-resume");
+    const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
+      throw new Error("simulate interruption");
+    });
+    try {
+      expect(() => installSkill(bot, "src", files)).toThrow("simulate interruption");
+    } finally {
+      write.mockRestore();
+    }
+    // Restore the on-disk state just before the last exclusive open.
+    renameSync(dir, stage);
+    renameSync(join(stage, "notes.md"), join(root, "held-note"));
+    const directory = lstatSync(stage).ino;
+    const saved = lstatSync(join(stage, "SKILL.md")).ino;
+    const changed = [files[0]!, { path: "notes.md", content: "different reference" }];
+    expect(installSkill(bot, "src", changed)).toHaveProperty("error");
+    expect(installSkill(bot, "other", files)).toHaveProperty("error");
+    expect(listSkills(bot)).toEqual([]);
+    expect(readdirSync(stage).sort()).toEqual([".pending-import", "SKILL.md"]);
+    expect(installSkill(bot, "src", files)).toMatchObject({ name: "resume", enabled: false });
+    expect(lstatSync(dir).ino).toBe(directory);
+    expect(lstatSync(join(dir, "SKILL.md")).ino).toBe(saved);
+    expect(readFileSync(join(dir, "notes.md"), "utf8")).toBe("exact reference");
+    expect(existsSync(stage)).toBe(false);
+  });
+
+  it("bounds abandoned stages without adopting or deleting unverified files", () => {
+    const root = skillsDir(bot);
+    mkdirSync(root, { recursive: true });
+    for (let n = 0; n < 8; n++) {
+      const stage = join(root, `.skill-import-stranded-${n}`);
+      mkdirSync(stage);
+      writeFileSync(join(stage, ".pending-import"), "partial");
+    }
+    const before = readdirSync(root).sort();
+    for (const name of ["stranded-0", "stranded-0", "additional"]) {
+      expect(installSkill(bot, "src", [{ path: "SKILL.md", content: SKILL(name) }])).toHaveProperty("error");
+    }
+    expect(readdirSync(root).sort()).toEqual(before);
+    expect(readFileSync(join(root, ".skill-import-stranded-0", ".pending-import"), "utf8")).toBe("partial");
+    expect(listSkills(bot)).toEqual([]);
+  });
+
   it("keeps a failed manifest write unlisted and permits an exact retry", () => {
     expect(installSkill(bot, "src", [{ path: "SKILL.md", content: SKILL("existing") }]))
       .toMatchObject({ name: "existing", enabled: false });

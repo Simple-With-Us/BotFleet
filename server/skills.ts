@@ -22,7 +22,7 @@
 // them on demand.
 import { createHash } from "node:crypto";
 import {
-  type BigIntStats, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  type BigIntStats, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readdirSync, readFileSync, readSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -378,10 +378,19 @@ export function installSkill(
   if (!base.isDirectory()) return { error: "the skills folder is unavailable" };
   const existing = lstatSync(published, { bigint: true, throwIfNoEntry: false });
   if (existing && !existing.isDirectory()) return { error: "that skill folder already exists" };
-  // An interruption before publication leaves only an unlisted staging
-  // directory. A later import can still use the requested name.
-  let dir = existing ? published : mkdtempSync(join(root, ".skill-import-"));
-  const folder = existing ?? lstatSync(dir, { bigint: true });
+  // One private staging slot per name. A retry never allocates a second
+  // copy or removes files by pathname. Bound failures across different names.
+  const stagePrefix = ".skill-import-";
+  let dir = existing ? published : join(root, stagePrefix + parsed.name);
+  const staged = existing ? undefined : lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (staged && !staged.isDirectory()) return { error: "the interrupted skill import needs inspection" };
+  if (!existing && !staged) {
+    if (readdirSync(root).filter((name) => name.startsWith(stagePrefix)).length >= 8) {
+      return { error: "inspect unfinished skill imports before starting another" };
+    }
+    mkdirSync(dir, { mode: 0o700 });
+  }
+  const folder = existing ?? staged ?? lstatSync(dir, { bigint: true });
   const stillOurs = () => {
     const parent = lstatSync(root, { bigint: true, throwIfNoEntry: false });
     if (!parent?.isDirectory() || parent.dev !== base.dev || parent.ino !== base.ino) return false;
@@ -391,12 +400,15 @@ export function installSkill(
   const marker = ".pending-import";
   const intended = [{ name: "SKILL.md", content: skillMd.content }, ...markdown];
   const stamp = createHash("sha256").update(JSON.stringify([
-    "skill-import-v1", botId, parsed.name, source, String(folder.dev), String(folder.ino),
-    intended.map((file) => file.name).sort(),
+    "skill-import-v2", botId, parsed.name, source, String(folder.dev), String(folder.ino),
+    intended.map((file) => file.name + ":" + createHash("sha256").update(file.content).digest("hex")).sort(),
   ])).digest("hex");
-  intended.push({ name: marker, content: stamp });
-  const created = existing ? matchingSkillFiles(dir, intended, stillOurs) : new Map<string, BigIntStats>();
-  if (!created) return { error: "that skill folder already exists" };
+  intended.unshift({ name: marker, content: stamp });
+  const present = staged && stillOurs() ? new Set(readdirSync(dir)) : undefined;
+  if (staged && !present?.has(marker)) return { error: "the interrupted skill import needs inspection" };
+  const expected = present ? intended.filter((file) => present.has(file.name)) : intended;
+  const created = existing || staged ? matchingSkillFiles(dir, expected, stillOurs) : new Map<string, BigIntStats>();
+  if (!created) return { error: existing ? "that skill folder already exists" : "the interrupted skill import needs inspection" };
   const unchanged = () => stillOurs() && readdirSync(dir).length === intended.length &&
     [...created].every(([name, saved]) => sameSkillFile(lstatSync(join(dir, name), { bigint: true, throwIfNoEntry: false }), saved));
   // Keep the receipt for an exact retry because a pathname can be replaced
@@ -404,6 +416,7 @@ export function installSkill(
   // Only an entry in the manifest makes a completed import visible.
   if (!existing) {
     for (const file of intended) {
+      if (created.has(file.name)) continue;
       if (!stillOurs()) throw new Error("the skill folder changed during import");
       const path = join(dir, file.name);
       const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
