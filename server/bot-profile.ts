@@ -1,6 +1,11 @@
 import { z } from "zod";
 
-import { BOT_AVATAR_CROPS, botAvatarCropSchema, botAvatarUrlSchema } from "../shared/bot-avatar.ts";
+import {
+  BOT_AVATAR_CROPS,
+  botAvatarCropSchema,
+  botAvatarRecolorableSchema,
+  botAvatarUrlSchema,
+} from "../shared/bot-avatar.ts";
 import { BOT_PROFILE_LIMITS, MAX_TOOL_ROUNDS, maxHistoryTurnsSchema } from "../shared/bot-profile.ts";
 import { mergeBotVoices, type BotVoices } from "../shared/bot-voice.ts";
 import {
@@ -20,6 +25,7 @@ export const BOT_PROFILE_PATCH_FIELDS = [
   "notifications",
   "avatarUrl",
   "avatarCrop",
+  "recolorable",
   "voice",
   "voices",
   "speakReplies",
@@ -183,6 +189,7 @@ const profilePatchSchema = z.object({
     })
     .optional(),
   avatarCrop: botAvatarCropSchema.optional(),
+  recolorable: botAvatarRecolorableSchema,
   voice: z
     .string({ error: "voice must be a string" })
     .max(BOT_PROFILE_LIMITS.voice, { error: "voice must be at most 200 characters" })
@@ -294,6 +301,7 @@ export type BotProfilePatch = Partial<
     | "notifications"
     | "avatarUrl"
     | "avatarCrop"
+    | "recolorable"
     | "voice"
     | "voices"
     | "speakReplies"

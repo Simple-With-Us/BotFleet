@@ -91,6 +91,12 @@ struct MacTVFaceAvatar: View {
         let onFailure: () -> Void
         @State private var image: NSImage?
 
+        private static let stillCache: NSCache<NSURL, NSImage> = {
+            let cache = NSCache<NSURL, NSImage>()
+            cache.totalCostLimit = 16 * 1024 * 1024
+            return cache
+        }()
+
         var body: some View {
             Group {
                 if let image {
@@ -108,12 +114,16 @@ struct MacTVFaceAvatar: View {
         }
 
         private func load() async {
+            if let cached = Self.stillCache.object(forKey: url as NSURL) {
+                image = cached
+                return
+            }
             image = nil
             var request = URLRequest(url: url)
             request.timeoutInterval = 12
             request.setValue("BotFleetMac-TVFace/1.0", forHTTPHeaderField: "User-Agent")
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await OneFileAvatarPlayer.packSession.data(for: request)
                 if Task.isCancelled { return }
                 guard let http = response as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode),
@@ -122,6 +132,8 @@ struct MacTVFaceAvatar: View {
                     onFailure()
                     return
                 }
+                let cost = max(1, Int(thumb.size.width * thumb.size.height * 4))
+                Self.stillCache.setObject(thumb, forKey: url as NSURL, cost: cost)
                 image = thumb
             } catch {
                 if Task.isCancelled { return }

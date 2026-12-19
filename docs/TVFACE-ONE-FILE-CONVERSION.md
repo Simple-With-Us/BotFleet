@@ -138,3 +138,10 @@ states (`multiGifOnly` / `MULTI_GIF_ONLY_STATES`).
 | **Web** | multi-GIF / situation path per `tvFaceOneFilePackUrl` null |
 
 BF-2818 draws that still on the Mac for those five names.  The one-file candidate chain is unchanged, so a missing still still draws the idle pack.  The sidebar does not download the GIF tree.  Do not claim the Mac animates those five the way the iPhone does.
+
+## Cross-Platform Parity Additions (BF-2911)
+
+- `OneFileAvatarPlayer.packSession` backs one-file pack fetches with a dedicated 32 MiB memory / 128 MiB disk `URLCache` (`BotFleetAvatarPacks`).  `MacTVFaceAvatar.SituationStillView` caches decoded situation PNGs in a 16 MiB `NSCache`.
+- `MacBotAvatar` renders every `AvatarCrop`: `.tvface`, `.animated` (one-file `AVAT` playback with live `AvatarRecolor`), `.circle`/`.rounded`/`.square` (authenticated fetch with bounded cache), and palette-tinted `.mascot` fallback.
+- `MacAvatarStudioSheet` lets Mac users browse `AvatarFamilyRegistry`, preview all 12 skins across live situations, import `.webp` packs, and inspect the 10-point `AvatarPackValidator` report before uploading to a paired server.
+- Reduced-motion support is wired in `TVFaceGifAvatar` (web multi-GIF fallback), `ios/App/TVFaceAvatar.swift`, and `AnimatedWebPAvatar`.

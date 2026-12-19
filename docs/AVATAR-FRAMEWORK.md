@@ -69,7 +69,7 @@ building a face picker UI.
 |---------|--------|------------------|-----------------|-------|
 | Web chat / sidebar | yes | yes | yes | `BotAvatar` routes by crop |
 | iPhone chat / profile | yes | yes | yes | `BotAvatarView` / `TVFaceAvatar` |
-| BotFleetMac sidebar / header / settings | yes | yes | image crops | Mac: stills for multiGifOnly, no multi-GIF tree |
+| BotFleetMac sidebar / header / settings | yes | yes | yes (with fallback) | Mac: `.animated` plays AVAT packs, image crops fetch with auth, stills for multiGifOnly |
 | Live Activity / Island / widgets | stills | stills / cache | — | Codex presentation lane; smaller art + readable text |
 
 ## TV-Face as the worked example (what a second avatar must copy)
@@ -133,6 +133,9 @@ documented in `docs/TVFACE-ONE-FILE-CONVERSION.md`.
 | Crop / recolorable / upload rules | `shared/bot-avatar.ts` |
 | Web routing | `src/components/Avatar.tsx` |
 | One-file web player | `src/components/avatar-file/AnimatedFileAvatar.tsx` |
+| Live pixel recolor (web + native) | `src/components/avatar-file/recolor.ts`, `ios/Sources/CompanionCore/AvatarRecolor.swift` |
+| Pack validator (web + native) | `shared/avatar-validator.ts`, `ios/Sources/CompanionCore/AvatarPackValidator.swift` |
+| Family registry (web + native) | `shared/avatar-registry.ts`, `ios/Sources/CompanionCore/AvatarFamilyRegistry.swift` |
 | TV-Face web | `src/components/tv-face/*` |
 | TV-Face packs registry | `src/components/tv-face/packs.ts` |
 | Manifest schema | `shared/avatar-manifest.ts` |
@@ -140,12 +143,19 @@ documented in `docs/TVFACE-ONE-FILE-CONVERSION.md`.
 | Native one-file player | `ios/Shared/AnimatedWebPAvatar.swift` |
 | Native pack registry | `ios/Sources/CompanionCore/TVFaceOneFilePacks.swift` |
 | Native manifest | `ios/Sources/CompanionCore/AvatarManifest.swift` |
-| Mac face | `ios/MacApp/MacTVFaceAvatar.swift`, `MacBotAvatar.swift` |
+| Mac face & studio | `ios/MacApp/MacTVFaceAvatar.swift`, `MacBotAvatar.swift`, `MacAvatarStudioSheet.swift` |
 | iOS face | `ios/App/TVFaceAvatar.swift`, `BotAvatarView.swift` |
 | Activity / tool face names | `ios/Sources/CompanionCore/ActivityFace.swift`, `ios/App/MascotState.swift` |
 | Situation states | `src/lib/mascot.ts` |
 | Profile UI | `src/components/BotProfileAvatarCard.tsx` |
 | iOS preview capture | `scripts/ios-tvface-screenshot.sh`, `ios/App/TVFacePreviewHarness.swift` |
+
+## Studio Parity, Validation, And Live Recolor (BF-2911)
+
+- **Pack validator**: `shared/avatar-validator.ts` and `ios/Sources/CompanionCore/AvatarPackValidator.swift` check a candidate WebP against the 10-point contract (extended `VP8X` container, 2 MiB budget, embedded `AVAT` manifest, 256×256 dimensions, delay bounds, resting frame, `"*"` wildcard, valid frame ranges, enter/hold/return choreography, and `BotState` vocabulary coverage).  The web profile card (`BotProfileAvatarCard.tsx`) and native Mac Avatar Studio (`MacAvatarStudioSheet.swift`) show the live checklist before or upon upload.
+- **Family registry**: `shared/avatar-registry.ts` and `ios/Sources/CompanionCore/AvatarFamilyRegistry.swift` declare shipped families (`mascot` and `tvface`) so adding Avatar #2 is one descriptor entry plus its assets.
+- **Live pixel recolor**: `src/components/avatar-file/recolor.ts` and `ios/Sources/CompanionCore/AvatarRecolor.swift` mirror `scripts/tv-face-build-color-skins.py` for `shell` mode (tinting the orange bezel while preserving bright cyan visor glyphs, remapped to red on `green`) and `full` mode (luminance-mapped tint across opaque pixels).  `AnimatedFileAvatar` and `OneFileAvatarPlayer` repaint the active frame immediately when `color` or `recolorable` changes, and `recolorable` is accepted on `PATCH /api/bots/:id/profile` across server, companion sidecar, bridge, and Swift `BotProfilePatch`.
+- **Reduced motion & caching**: `TVFaceGifAvatar`, `ios/App/TVFaceAvatar.swift`, and `AnimatedWebPAvatar` respect reduced-motion preferences by freezing on static stills or hold frames.  `OneFileAvatarPlayer.packSession` adds a 32 MiB memory / 128 MiB disk `URLCache` (`BotFleetAvatarPacks`), while `MacTVFaceAvatar.SituationStillView`, `MacBotAvatar`, and `MacSession` use bounded `NSCache` stores cleared on host disconnect.
 
 ## Related docs
 

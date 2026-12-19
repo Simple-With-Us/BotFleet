@@ -87,7 +87,7 @@ final class ParityLogicTests: XCTestCase {
     /// companion test proves the TypeScript list still accepts these keys.
     private let allowedProfileFields: Set<String> = [
         "name", "title", "description", "notifications", "avatarUrl", "avatarCrop",
-        "voice", "voices", "speakReplies", "speechDevices", "modelSelection",
+        "recolorable", "voice", "voices", "speakReplies", "speechDevices", "modelSelection",
     ]
 
     private func encodedKeys(_ patch: BotProfilePatch) throws -> [String: Any] {

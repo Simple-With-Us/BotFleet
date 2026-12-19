@@ -10,6 +10,7 @@ struct MacBotEditorSheet: View {
     @State private var description: String
     @State private var notifications: Bool
     @State private var avatarCrop: AvatarCrop
+    @State private var recolorable: AvatarRecolorable
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
     @State private var nativeBackupModels: [BackupModelDraft]
@@ -23,6 +24,7 @@ struct MacBotEditorSheet: View {
     @State private var isSaving = false
     @State private var isShowingSkills = false
     @State private var isShowingMemory = false
+    @State private var isShowingAvatarStudio = false
     @State private var canEditNativeModel = false
     @State private var failure: String?
 
@@ -40,6 +42,7 @@ struct MacBotEditorSheet: View {
         _description = State(initialValue: target.bot?.description ?? "")
         _notifications = State(initialValue: target.bot?.notifications ?? false)
         _avatarCrop = State(initialValue: target.bot?.avatarCrop ?? .mascot)
+        _recolorable = State(initialValue: target.bot?.recolorable ?? .none)
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
@@ -80,29 +83,57 @@ struct MacBotEditorSheet: View {
                     Section("Avatar") {
                         if let bot = target.bot {
                             HStack(spacing: 12) {
-                                MacTVFaceAvatar(
-                                    color: bot.color,
-                                    state: "idle",
-                                    size: 48,
-                                    animated: avatarCrop == .tvface,
-                                    companionBase: TVFaceOneFilePacks.companionBase(
-                                        host: session.host,
-                                        port: session.port
+                                if avatarCrop == .tvface {
+                                    MacTVFaceAvatar(
+                                        color: bot.color,
+                                        state: "idle",
+                                        size: 48,
+                                        animated: true,
+                                        companionBase: TVFaceOneFilePacks.companionBase(
+                                            host: session.host,
+                                            port: session.port
+                                        )
                                     )
-                                )
-                                .opacity(avatarCrop == .tvface ? 1 : 0.35)
-                                VStack(alignment: .leading, spacing: 4) {
+                                } else {
+                                    MacBotAvatar(
+                                        bot: bot,
+                                        expression: .idle,
+                                        size: 48,
+                                        animated: avatarCrop == .animated
+                                    )
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
                                     Picker("Face", selection: $avatarCrop) {
                                         Text("Mascot").tag(AvatarCrop.mascot)
                                         Text("TV-Face").tag(AvatarCrop.tvface)
+                                        if !target.isNative && (bot.avatarCrop == .animated || avatarCrop == .animated) {
+                                            Text("Animated").tag(AvatarCrop.animated)
+                                        }
                                     }
                                     .pickerStyle(.segmented)
-                                    .help("TV-Face plays the one-file WebP pack; Mascot keeps the SF Symbol")
-                                    Text(avatarCrop == .tvface
-                                          ? "Uses the same one-file packs as the web and iOS apps."
-                                          : "Uses the lightweight symbol in the sidebar.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    .help("TV-Face plays the one-file WebP pack; Mascot keeps the tinted SF Symbol")
+                                    if !target.isNative && avatarCrop == .animated {
+                                        Picker("Recoloring", selection: $recolorable) {
+                                            Text("None").tag(AvatarRecolorable.none)
+                                            Text("Shell").tag(AvatarRecolorable.shell)
+                                            Text("Full").tag(AvatarRecolorable.full)
+                                        }
+                                        .pickerStyle(.segmented)
+                                    }
+                                    HStack(spacing: 8) {
+                                        Text(avatarCrop == .tvface
+                                              ? "Uses the same one-file packs as the web and iOS apps."
+                                              : avatarCrop == .animated
+                                                ? "Plays your uploaded one-file animated WebP pack."
+                                                : "Uses the lightweight symbol in the sidebar.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button("Avatar Studio…") {
+                                            isShowingAvatarStudio = true
+                                        }
+                                        .controlSize(.small)
+                                    }
                                 }
                             }
                         }
@@ -246,6 +277,13 @@ struct MacBotEditorSheet: View {
         .sheet(isPresented: $isShowingSkills) {
             MacBotSkillsSheet(target: target)
         }
+        .sheet(isPresented: $isShowingAvatarStudio) {
+            MacAvatarStudioSheet(
+                target: target,
+                selectedCrop: $avatarCrop,
+                selectedRecolorable: $recolorable
+            )
+        }
         .onAppear { nameIsFocused = true }
         .task(id: target.id) {
             if target.isNative {
@@ -386,6 +424,7 @@ struct MacBotEditorSheet: View {
                         model = modelSelection
                     }
                     let cropChanged = avatarCrop != (bot.avatarCrop ?? .mascot)
+                    let recolorChanged = !target.isNative && recolorable != (bot.recolorable ?? .none)
                     let baseComputers = Set(bot.computers ?? [])
                     let baseCwd = bot.cwd ?? ""
                     let baseAutoReview = AutoReviewMode(stored: bot.autoReview)
@@ -396,6 +435,7 @@ struct MacBotEditorSheet: View {
                         description: description == bot.description ? nil : description,
                         notifications: notifications == bot.notifications ? nil : notifications,
                         avatarCrop: cropChanged ? avatarCrop : nil,
+                        recolorable: recolorChanged ? recolorable : nil,
                         speakReplies: target.isNative || speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
                         modelSelection: backupEdit == nil && model == bot.modelSelection ? nil : model,
                         autoApprove: target.isNative || autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
@@ -407,6 +447,7 @@ struct MacBotEditorSheet: View {
                     )
                     if patch.name != nil || patch.title != nil || patch.description != nil
                         || patch.notifications != nil || patch.avatarCrop != nil
+                        || patch.recolorable != nil
                         || patch.speakReplies != nil
                         || patch.modelSelection != nil || patch.autoApprove != nil
                         || patch.autoReview != nil || patch.approvePeerComms != nil

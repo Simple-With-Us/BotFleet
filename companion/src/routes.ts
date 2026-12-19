@@ -97,6 +97,7 @@ export const COMPANION_PROFILE_PATCH_FIELDS = [
   "notifications",
   "avatarUrl",
   "avatarCrop",
+  "recolorable",
   "voice",
   // Per-device overrides of voice ({ mac?, iphone? }).  The phone sets its
   // own Personal Voice here and may pick a hosted voice for the Mac; the
