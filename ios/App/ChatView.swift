@@ -1852,6 +1852,7 @@ struct ChatView: View {
         let nativeFileTarget: Session.TranscriptTarget?
         if let nativeFile {
             guard explicitText == nil, busyDelivery == nil, !text.isEmpty,
+                  outgoing.isEmpty, recording == nil,
                   let target = sendTarget(for: nativeFile) else { return nil }
             nativeFileTarget = target
         } else {
@@ -2596,7 +2597,7 @@ struct ChatView: View {
         guard allowsHostedAttachment(on: generation) else { return }
         let board = UIPasteboard.general
         if board.hasImages, let image = board.image {
-            addUIImage(image, name: "pasted-image.jpg")
+            addUIImage(image, name: "pasted-image.jpg", on: generation)
             return
         }
         if let urls = board.urls, !urls.isEmpty {
@@ -2605,7 +2606,7 @@ struct ChatView: View {
         }
         if let data = board.data(forPasteboardType: UTType.pdf.identifier)
             ?? board.data(forPasteboardType: "com.adobe.pdf") {
-            enqueue(name: "pasted.pdf", mime: "application/pdf", data: data)
+            enqueue(name: "pasted.pdf", mime: "application/pdf", data: data, on: generation)
             return
         }
         for item in board.items {
@@ -2618,7 +2619,7 @@ struct ChatView: View {
                 let mime = ChatAttachments.sniffImageMIME(data)
                     ?? ChatAttachments.mime(forExtension: ut?.preferredFilenameExtension ?? "")
                 let ext = ut?.preferredFilenameExtension.map { ".\($0)" } ?? ""
-                enqueue(name: "pasted-file\(ext)", mime: mime, data: data)
+                enqueue(name: "pasted-file\(ext)", mime: mime, data: data, on: generation)
                 return
             }
         }
@@ -2634,11 +2635,11 @@ struct ChatView: View {
             return
         }
         if let mime = ChatAttachments.sniffImageMIME(data) {
-            enqueue(name: suggestedPhotoName(mime: mime), mime: mime, data: data)
+            enqueue(name: suggestedPhotoName(mime: mime), mime: mime, data: data, on: generation)
             return
         }
         if let image = UIImage(data: data) {
-            addUIImage(image, name: "photo.jpg")
+            addUIImage(image, name: "photo.jpg", on: generation)
             return
         }
         session.actionError = "Choose a PNG, JPEG, GIF, or WebP image."
@@ -2653,12 +2654,12 @@ struct ChatView: View {
         }
     }
 
-    private func addUIImage(_ image: UIImage, name: String) {
+    private func addUIImage(_ image: UIImage, name: String, on generation: Int) {
         guard let data = image.jpegData(compressionQuality: 0.9) else {
             session.actionError = "That image could not be attached."
             return
         }
-        enqueue(name: name, mime: "image/jpeg", data: data)
+        enqueue(name: name, mime: "image/jpeg", data: data, on: generation)
     }
 
     private func handleFilePicker(_ result: Result<[URL], Error>) {
@@ -2688,13 +2689,14 @@ struct ChatView: View {
             }.value
             guard nativeTextFileTarget == target, nativeFileDraft == nil else { return }
             let selection = PendingChatAttachment(name: url.lastPathComponent, mime: "text/plain", data: data)
-            if data.count > NativePairedTextFile.maxBytes {
-                session.actionError = "Choose a text file no larger than 128 KB."
-            } else if NativePairedTextFile(selection: selection) == nil {
+            if NativePairedTextFile(selection: selection) == nil {
                 session.actionError = "Choose a supported, nonempty UTF-8 text file."
             } else {
                 nativeFileDraft = NativeFileDraft(selection: selection, origin: target)
             }
+        } catch let error as CocoaError where error.code == .fileReadTooLarge {
+            guard nativeTextFileTarget == target else { return }
+            session.actionError = "Choose a text file no larger than 128 KB."
         } catch {
             guard nativeTextFileTarget == target else { return }
             session.actionError = "Could not read \(url.lastPathComponent)."
@@ -2704,17 +2706,7 @@ struct ChatView: View {
     nonisolated private static func readNativeTextFile(_ url: URL) throws -> Data {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard url.isFileURL, try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-            throw CocoaError(.fileReadUnsupportedScheme)
-        }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        let limit = NativePairedTextFile.maxBytes + 1
-        var data = Data()
-        while data.count < limit, let chunk = try file.read(upToCount: limit - data.count), !chunk.isEmpty {
-            data.append(chunk)
-        }
-        return data
+        return try NativePairedTextFile.readSelectedFile(at: url)
     }
 
     private func allowsHostedAttachment(on generation: Int) -> Bool {
@@ -2729,7 +2721,7 @@ struct ChatView: View {
             do {
                 let data = try Data(contentsOf: url)
                 let mime = ChatAttachments.selectedFileMIME(name: url.lastPathComponent, data: data)
-                enqueue(name: url.lastPathComponent, mime: mime, data: data)
+                enqueue(name: url.lastPathComponent, mime: mime, data: data, on: generation)
             } catch {
                 session.actionError = "Could not read \(url.lastPathComponent)."
             }
@@ -2749,16 +2741,16 @@ struct ChatView: View {
                 if let data = try? await loadData(from: provider, type: UTType.image) {
                     guard allowsHostedAttachment(on: generation) else { return }
                     if let mime = ChatAttachments.sniffImageMIME(data) {
-                        enqueue(name: "dropped-image", mime: mime, data: data)
+                        enqueue(name: "dropped-image", mime: mime, data: data, on: generation)
                     } else if let image = UIImage(data: data) {
-                        addUIImage(image, name: "dropped-image.jpg")
+                        addUIImage(image, name: "dropped-image.jpg", on: generation)
                     }
                 }
                 continue
             }
             if let data = try? await loadData(from: provider, type: UTType.data) {
                 guard allowsHostedAttachment(on: generation) else { return }
-                enqueue(name: "dropped-file", mime: "application/octet-stream", data: data)
+                enqueue(name: "dropped-file", mime: "application/octet-stream", data: data, on: generation)
             }
         }
     }
@@ -2790,8 +2782,8 @@ struct ChatView: View {
         }
     }
 
-    private func enqueue(name: String, mime: String, data: Data) {
-        let generation = session.chatDraftRecoveryGeneration
+    private func enqueue(name: String, mime: String, data: Data, on generation: Int) {
+        guard allowsHostedAttachment(on: generation), !readingNativeFile else { return }
         if !pendingAttachments.isEmpty, pendingAttachmentsGeneration != generation { clearPendingAttachments() }
         let normalized = ChatAttachments.normalizeMIME(mime)
         let resolved = ChatAttachments.isAllowedMIME(normalized) ? normalized : "application/octet-stream"

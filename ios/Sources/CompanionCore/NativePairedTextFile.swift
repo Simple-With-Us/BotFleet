@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// A paired send carries only validated UTF-8 bytes from one selected text file.
 public struct NativePairedTextFile: Sendable {
@@ -18,6 +23,70 @@ public struct NativePairedTextFile: Sendable {
             && (name as NSString).pathExtension.lowercased() == "txt"
         guard isPlainText || ChatAttachments.isSourceFile(named: name) else { return nil }
         self.init(data: selection.data)
+    }
+
+    /// Reads the selected file while the caller holds its security scope.
+    public static func readSelectedFile(at fileURL: URL) throws -> Data {
+        try readSelectedFile(at: fileURL, afterRead: {})
+    }
+
+    // The test seam lets a fixture replace the named file before revalidation.
+    static func readSelectedFile(at fileURL: URL, afterRead: () throws -> Void) throws -> Data {
+        guard fileURL.isFileURL, !fileURL.path.utf8.contains(0),
+              fileURL.host == nil || fileURL.host == "" || fileURL.host == "localhost" else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        return try fileURL.withUnsafeFileSystemRepresentation { path in
+            var listed = stat()
+            guard let path, lstat(path, &listed) == 0, isSingleRegularFile(listed) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            guard listed.st_size <= off_t(maxBytes) else { throw CocoaError(.fileReadTooLarge) }
+
+            let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard descriptor >= 0 else { throw CocoaError(.fileReadUnknown) }
+            defer { _ = close(descriptor) }
+            var opened = stat()
+            guard fstat(descriptor, &opened) == 0, isSameFile(opened, as: listed) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+            let limit = maxBytes + 1
+            var data = Data()
+            while data.count < limit, let chunk = try handle.read(upToCount: limit - data.count), !chunk.isEmpty {
+                data.append(chunk)
+            }
+            guard data.count <= maxBytes else { throw CocoaError(.fileReadTooLarge) }
+
+            try afterRead()
+            var current = stat()
+            var named = stat()
+            guard data.count == Int(opened.st_size),
+                  fstat(descriptor, &current) == 0, isSameFile(current, as: opened),
+                  lstat(path, &named) == 0, isSameFile(named, as: opened) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return data
+        }
+    }
+
+    private static func isSingleRegularFile(_ info: stat) -> Bool {
+        info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) && info.st_nlink == 1 && info.st_size >= 0
+    }
+
+    private static func isSameFile(_ current: stat, as original: stat) -> Bool {
+        guard isSingleRegularFile(current), current.st_dev == original.st_dev, current.st_ino == original.st_ino,
+              current.st_size == original.st_size else { return false }
+        #if canImport(Darwin)
+        return current.st_mtimespec.tv_sec == original.st_mtimespec.tv_sec
+            && current.st_mtimespec.tv_nsec == original.st_mtimespec.tv_nsec
+            && current.st_ctimespec.tv_sec == original.st_ctimespec.tv_sec
+            && current.st_ctimespec.tv_nsec == original.st_ctimespec.tv_nsec
+        #else
+        return current.st_mtim.tv_sec == original.st_mtim.tv_sec && current.st_mtim.tv_nsec == original.st_mtim.tv_nsec
+            && current.st_ctim.tv_sec == original.st_ctim.tv_sec && current.st_ctim.tv_nsec == original.st_ctim.tv_nsec
+        #endif
     }
 }
 
