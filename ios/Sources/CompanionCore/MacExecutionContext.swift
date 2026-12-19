@@ -46,6 +46,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
     private var profiles: [String: MacBotExecutionProfile] = [:]
     private var modelEdits: Set<String> = []
     private var generation: UInt64 = 0
+    private var windowRegistrations: [String: UUID] = [:]
     private var stopped = false
 
     public init(
@@ -66,6 +67,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
             throw MacExecutionContextError.invalidProfile("botId, threadId, and engineId must be valid.")
         }
         profiles[profile.id] = profile
+        windowRegistrations[profile.id] = UUID()
         generation &+= 1
         if let cliCredentials = credentials as? DatabaseCliLoginCredentials {
             await cliCredentials.invalidateCache()
@@ -76,12 +78,14 @@ public actor MacExecutionContext: NativeExecutionContextSource {
     /// and invalidates cached CLI credentials for deleted or rolled-back bots.
     public func unregister(botId: String) async {
         profiles.removeValue(forKey: botId)
+        windowRegistrations.removeValue(forKey: botId)
         generation &+= 1
         await invalidateCredentialsCache()
     }
 
     /// Invalidates cached CLI credentials (for example right after persistence).
     public func invalidateCredentialsCache() async {
+        windowRegistrations = profiles.mapValues { _ in UUID() }
         if let cliCredentials = credentials as? DatabaseCliLoginCredentials {
             await cliCredentials.invalidateCache()
         }
@@ -112,6 +116,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
         defer { modelEdits.remove(botId) }
         try await persist()
         guard !stopped, profiles[botId] == previous else { throw NativeRuntimeServicesError.stopped }
+        windowRegistrations[botId] = UUID()
         profiles[botId] = MacBotExecutionProfile(
             id: previous.id, threadId: previous.threadId, engineId: previous.engineId, modelId: model
         )
@@ -155,7 +160,14 @@ public actor MacExecutionContext: NativeExecutionContextSource {
               !prompt.isEmpty else {
             return .held(.credentialsUnavailable)
         }
-        return try await prepareTurn(profile: profile, threadId: thread.id, prompt: prompt)
+        let registration = windowRegistrations[botId]
+        let admission = try await prepareTurn(profile: profile, threadId: thread.id, prompt: prompt)
+        guard case .ready(var input) = admission, credentials is DatabaseCliLoginCredentials,
+              profile.engineId == "codex", thread.botId?.utf8.elementsEqual(botId.utf8) == true,
+              profile.threadId.utf8.elementsEqual(thread.id.utf8),
+              let registration, windowRegistrations[botId] == registration else { return admission }
+        input.macCodexRegistration = registration
+        return .ready(input)
     }
 
     #if os(macOS)
