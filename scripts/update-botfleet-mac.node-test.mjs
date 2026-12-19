@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import { readdirSync, rmSync } from "node:fs";
 import { chmod, copyFile, mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -96,6 +97,27 @@ import {
 import { readShellSource } from "./shell-source.mjs";
 
 const scripts = dirname(fileURLToPath(import.meta.url));
+
+// The checkout-drift fixture builds a throwaway git repository under the system
+// temp directory, and nothing removed it: the server held 172 of them, about
+// 50 MB, after three days of runs, and the lane guard ignores them because they
+// are not fleet checkouts.  Every root this run creates is registered here,
+// removed when its test ends whether it passed or failed, and the last test in
+// this file proves that none of them survived.
+const CHECKOUT_DRIFT_TEMP_PREFIX = "omb-checkout-drift-";
+const checkoutDriftRoots = new Set();
+
+async function removeCheckoutDriftRoot(root) {
+  // A git child that outlives a failed assertion can still be writing into the
+  // repository, so the removal is forced and retried once before it is allowed
+  // to fail.
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } catch {
+    await delay(100);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
 
 async function waitUntil(predicate, { timeoutMs = 10_000, stepMs = 10 } = {}) {
   const deadline = Date.now() + timeoutMs;
@@ -349,14 +371,16 @@ test("dependency fingerprints cover package contents and symlink targets", async
 // the updater leaves it there on apply.  When a seat switched it to a working
 // branch instead, the harness served that branch for days with nothing on
 // screen saying so.  Advisory only: it must never fail an update.
-test("checkout drift is reported, and only when it is real", async () => {
+test("checkout drift is reported, and only when it is real", async (t) => {
   const { mkdtemp, writeFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const run = promisify(execFile);
-  const root = await mkdtemp(join(tmpdir(), "omb-checkout-drift-"));
+  const root = await mkdtemp(join(tmpdir(), CHECKOUT_DRIFT_TEMP_PREFIX));
+  checkoutDriftRoots.add(root);
+  t.after(() => removeCheckoutDriftRoot(root));
   const repo = join(root, "repo");
   await run("git", ["init", "-q", repo]);
   await run("git", ["-C", repo, "config", "user.email", "t@example.invalid"]);
@@ -4220,4 +4244,16 @@ test("ubf status prints the fixture and does not require a target", async () => 
   assert.match(result.stdout, /Pending recovery: none/);
   assert.match(result.stdout, /Last result: none/);
   await rm(root, { recursive: true, force: true });
+});
+
+// A run that leaves a fixture repository behind litters the system temp
+// directory for every later run, and nothing else cleans it up.  Only this run's
+// own roots are judged: a directory another run created is not ours to remove,
+// and a concurrent run must not fail this one.
+test("the checkout-drift fixture leaves no temporary repositories behind", () => {
+  const surviving = readdirSync(tmpdir())
+    .filter((name) => name.startsWith(CHECKOUT_DRIFT_TEMP_PREFIX))
+    .map((name) => join(tmpdir(), name))
+    .filter((entry) => checkoutDriftRoots.has(entry));
+  assert.deepEqual(surviving, [], `this run left ${surviving.length} temporary repositories behind`);
 });
