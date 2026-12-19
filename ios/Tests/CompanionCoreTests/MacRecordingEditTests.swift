@@ -120,7 +120,7 @@ struct MacRecordingEditTests {
         row.recording?.path = "/api/attachments/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.wav"
         let edit = try #require(MacRecordingEdit(message: row, target: target))
         #expect(edit.origin == nil)
-        let raw = #"{"id":"bot","threadId":"conversation","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}"#
+        let raw = ##"{"id":"bot","threadId":"conversation","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}"##
         var bot = try JSONDecoder().decode(Bot.self, from: Data(raw.utf8))
         var state = CompanionState()
         state.hydrate(Fleet(bots: [bot], groups: [], usesChronologicalTranscript: true))

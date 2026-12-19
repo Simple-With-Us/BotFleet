@@ -4609,6 +4609,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return edit.matches(target: composerTarget, message: row)
     }
 
+    func checkRecordingEdit(_ edit: MacRecordingEdit, visit: UUID) async throws {
+        guard !Task.isCancelled, canEditRecording(edit, visit: visit) else { throw MacRecordingEditChanged() }
+        if edit.reference.target.address.host == .nativeThisMac {
+            guard let nativeChat else { throw MacRecordingEditChanged() }
+            try await nativeChat.checkNativeRecordingEdit(edit, legacyImport: recordingImport)
+            guard !Task.isCancelled, canEditRecording(edit, visit: visit) else { throw MacRecordingEditChanged() }
+        }
+    }
+
     func saveRecordingEdit(_ edit: MacRecordingEdit, visit: UUID, correction: String, comment: String) async throws {
         let target = edit.reference.target
         let changed = MacRecordingEditChanged()

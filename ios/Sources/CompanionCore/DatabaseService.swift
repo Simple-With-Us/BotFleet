@@ -2464,6 +2464,41 @@ public actor DatabaseService {
         }
     }
 
+    /// Resolve the imported branch from the store before the editor opens.
+    /// A native chronological page need not include its selected leaf.
+    func checkNativeRecordingEdit(_ edit: MacRecordingEdit, legacyImport: NativeLegacyStoreImport) throws {
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN DEFERRED TRANSACTION;")
+        defer { try? execute(sql: "ROLLBACK;") }
+        _ = try verifiedRecording(edit, legacyImport: legacyImport)
+    }
+
+    private func verifiedRecording(
+        _ edit: MacRecordingEdit, legacyImport: NativeLegacyStoreImport?
+    ) throws -> StoredTranscriptMessage {
+        let changed = NativeRecordingReviewError.changed
+        let target = edit.reference.target
+        let id = edit.reference.messageID
+        guard target.address.host == .nativeThisMac, edit.origin == nil else { throw changed }
+        guard legacyImport?.canRetainRecordingEdits != false else {
+            throw NativeRecordingReviewError.importPending
+        }
+        guard try ownsRecording(edit.reference),
+              let record = try loadMessage(id: id), record.id.utf8.elementsEqual(id.utf8),
+              record.threadId.utf8.elementsEqual(target.threadId.utf8),
+              record.role == "user", record.kind == "text",
+              let current = NativeDesktopFleetSource.message(from: record),
+              edit.matches(target: target, message: current) else { throw changed }
+        // Display tolerates old malformed fields. Editing must never
+        // mistake an unreadable review for a missing one.
+        let payload = StoredTranscriptMessage(record)
+        guard let raw = payload.isLegacyEnvelope ? record.content : record.metadataJSON,
+              let fields = try? JSONDecoder().decode(RecordingFields.self, from: Data(raw.utf8)),
+              fields.hidden != true, fields.queued != true, fields.queueId != id,
+              MacRecordingEdit.sameReview(fields.recordingReview, edit.expectedReview) else { throw changed }
+        return payload
+    }
+
     /// Save a correction on the same recorded turn the person reviewed.
     /// Import, branch selection and owner metadata can all change on a
     /// second connection while an editor is open.
@@ -2479,22 +2514,7 @@ public actor DatabaseService {
         try Task.checkCancellation()
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            guard legacyImport?.canRetainRecordingEdits != false else {
-                throw NativeRecordingReviewError.importPending
-            }
-            guard try ownsRecording(edit.reference),
-                  let record = try loadMessage(id: id), record.id.utf8.elementsEqual(id.utf8),
-                  record.threadId.utf8.elementsEqual(target.threadId.utf8),
-                  record.role == "user", record.kind == "text",
-                  let current = NativeDesktopFleetSource.message(from: record),
-                  edit.matches(target: target, message: current) else { throw changed }
-            // Display tolerates old malformed fields. Editing must never
-            // mistake an unreadable review for a missing one.
-            let payload = StoredTranscriptMessage(record)
-            guard let raw = payload.isLegacyEnvelope ? record.content : record.metadataJSON,
-                  let fields = try? JSONDecoder().decode(RecordingFields.self, from: Data(raw.utf8)),
-                  fields.hidden != true, fields.queued != true, fields.queueId != id,
-                  MacRecordingEdit.sameReview(fields.recordingReview, edit.expectedReview) else { throw changed }
+            let payload = try verifiedRecording(edit, legacyImport: legacyImport)
             let stamp = max((Date().timeIntervalSince1970 * 1000).rounded(.down), (edit.expectedReview?.updatedAt ?? 0) + 1)
             let saved = RecordingReview(correction: correction, comment: comment, updatedAt: stamp)
             guard edit.accepts(saved) else { throw changed }
