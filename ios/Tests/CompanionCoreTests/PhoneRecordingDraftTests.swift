@@ -9,12 +9,22 @@ private func savedVoice() -> Message {
     return row
 }
 
+private func unreviewedVoice() -> Message {
+    var row = savedVoice()
+    row.recordingReview = nil
+    return row
+}
+
 private final class RecordingReceiptProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
-        let url = request.url!
+        guard let url = request.url else {
+            XCTFail("Request URL is missing")
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
         XCTAssertEqual(request.httpMethod, "PATCH")
         XCTAssertEqual(url.path, "/api/threads/phone/messages/original/recording-review")
         XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
@@ -29,14 +39,83 @@ private final class RecordingReceiptProtocol: URLProtocol, @unchecked Sendable {
         case "message.example": row.id = "other"
         case "missing.example": row.recordingReview = nil
         case "changed.example": row.recordingReview?.comment = "Old"
+        case "scoped-present.example":
+            assertScopedBody(previous: true)
+        case "scoped-absent.example":
+            row = unreviewedVoice()
+            row.recordingReview = RecordingReview(correction: "After", comment: "", updatedAt: 102)
+            assertScopedBody(previous: false)
+        case "scoped-conflict.example":
+            assertScopedBody(previous: true)
+            status = 409
+        case "scoped-uncertain.example":
+            assertScopedBody(previous: true)
+            status = 200
+            row.recordingReview = nil
+        case "legacy.example":
+            assertLegacyBody()
         default: XCTFail("Unexpected request")
         }
-        let http = HTTPURLResponse(url: destination, statusCode: status, httpVersion: nil,
-                                   headerFields: ["Content-Type": "application/json"])!
-        let body = try! JSONEncoder().encode(["message": row])
+        guard let http = HTTPURLResponse(url: destination, statusCode: status, httpVersion: nil,
+                                         headerFields: ["Content-Type": "application/json"]),
+              let body = try? JSONEncoder().encode(["message": row]) else {
+            XCTFail("Could not build fixture response")
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
         client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: body)
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private func requestJSON() -> [String: Any]? {
+        var data = Data()
+        if let body = request.httpBody {
+            data = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1_024)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                guard count >= 0 else { return nil }
+                if count == 0 { break }
+                data.append(buffer, count: count)
+            }
+        }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private func assertScopedBody(previous: Bool) {
+        guard let body = requestJSON(), let edit = body["recordingEdit"] as? [String: Any] else {
+            XCTFail("Missing scoped recordingEdit body")
+            return
+        }
+        XCTAssertEqual(Set(body.keys), ["recordingEdit"])
+        var keys: Set<String> = ["expectedAt", "expectedPath", "correction", "comment"]
+        if previous { keys.insert("expectedReview") }
+        XCTAssertEqual(Set(edit.keys), keys)
+        XCTAssertEqual(edit["expectedAt"] as? Double, 100)
+        XCTAssertEqual(edit["expectedPath"] as? String, "/api/attachments/original.wav")
+        XCTAssertEqual(edit["correction"] as? String, "After")
+        XCTAssertEqual(edit["comment"] as? String, "")
+        if previous {
+            let actualReview = edit["expectedReview"] as? [String: Any]
+            XCTAssertEqual(actualReview?.count, 3)
+            XCTAssertEqual(actualReview?["correction"] as? String, "Before")
+            XCTAssertEqual(actualReview?["comment"] as? String, "Note")
+            XCTAssertEqual(actualReview?["updatedAt"] as? Double, 101)
+        }
+    }
+
+    private func assertLegacyBody() {
+        guard let body = requestJSON() else {
+            XCTFail("Missing legacy body")
+            return
+        }
+        XCTAssertEqual(Set(body.keys), ["correction", "comment"])
+        XCTAssertEqual(body["correction"] as? String, "After")
+        XCTAssertEqual(body["comment"] as? String, "")
     }
 }
 
@@ -118,5 +197,65 @@ final class PhoneRecordingDraftTests: XCTestCase {
                 XCTAssertNotEqual(host, "success")
             }
         }
+    }
+
+    func testConditionalReviewSendsScopedPatchAndOmitsAbsentReview() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RecordingReceiptProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        for (host, message) in [("scoped-present", savedVoice()), ("scoped-absent", unreviewedVoice())] {
+            let origin = try XCTUnwrap(Connection.parse("https://\(host).example"))
+            let client = CompanionClient(connection: origin, token: "fixture", session: session)
+            var draft = try XCTUnwrap(PhoneRecordingDraft(threadID: "phone", message: message))
+            draft.correction = "After"
+            draft.comment = ""
+            let receipt = try await client.reviewRecording(draft, conditional: true)
+            XCTAssertEqual(receipt.recordingReview?.correction, "After")
+            XCTAssertEqual(receipt.recordingReview?.comment, "")
+        }
+    }
+
+    func testConditionalReviewDoesNotDowngradeAfterConflictOrUncertainReceipt() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RecordingReceiptProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        for host in ["scoped-conflict", "scoped-uncertain"] {
+            let origin = try XCTUnwrap(Connection.parse("https://\(host).example"))
+            let client = CompanionClient(connection: origin, token: "fixture", session: session)
+            var draft = try XCTUnwrap(PhoneRecordingDraft(threadID: "phone", message: savedVoice()))
+            draft.correction = "After"
+            draft.comment = ""
+            do {
+                _ = try await client.reviewRecording(draft, conditional: true)
+                XCTFail("An unconfirmed conditional review must fail")
+            } catch {
+                XCTAssertNotNil(error)
+            }
+        }
+    }
+
+    func testLegacyReviewUsesExactBodyWhenConditionalReviewIsDisabled() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RecordingReceiptProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let origin = try XCTUnwrap(Connection.parse("https://legacy.example"))
+        let client = CompanionClient(connection: origin, token: "fixture", session: session)
+        var draft = try XCTUnwrap(PhoneRecordingDraft(threadID: "phone", message: savedVoice()))
+        draft.correction = "After"
+        draft.comment = ""
+        let receipt = try await client.reviewRecording(draft, conditional: false)
+        XCTAssertEqual(receipt.recordingReview?.correction, "After")
+    }
+
+    func testFleetDecodesScopedRecordingReviewAdvertisementAsOptIn() throws {
+        let advertised = try JSONDecoder().decode(Fleet.self, from: Data(#"{"supportsScopedRecordingReview":true}"#.utf8))
+        let legacy = try JSONDecoder().decode(Fleet.self, from: Data(#"{"bots":[],"groups":[]}"#.utf8))
+        XCTAssertTrue(advertised.supportsScopedRecordingReview)
+        XCTAssertFalse(legacy.supportsScopedRecordingReview)
     }
 }

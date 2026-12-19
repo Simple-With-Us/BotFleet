@@ -175,16 +175,16 @@ public struct MacRecordingEdit: Sendable {
         }
     }
 
-    private static func validTimestamp(_ value: Double) -> Bool {
+    static func validTimestamp(_ value: Double) -> Bool {
         (0...9_007_199_254_740_991).contains(value)
     }
 
-    private static func validExpectedReview(_ review: RecordingReview) -> Bool {
+    static func validExpectedReview(_ review: RecordingReview) -> Bool {
         validTimestamp(review.updatedAt) && (review.correction?.utf16.count ?? 0) <= textLimit &&
             (review.comment?.utf16.count ?? 0) <= textLimit
     }
 
-    private static func isSafePath(_ path: String) -> Bool {
+    static func isSafePath(_ path: String) -> Bool {
         let prefix = "/api/attachments/"
         let suffix = ".wav"
         guard path.utf8.count <= 256, path.hasPrefix(prefix), path.hasSuffix(suffix) else { return false }

@@ -461,6 +461,7 @@ final class Session: ObservableObject {
     private var notificationRetry: (request: ChatOpenRequest, context: NotificationOpenContext)?
     private var linkedTranscriptTarget: TranscriptTarget?
     private var transcriptExportRosterAuthority: TranscriptAuthority?
+    private var scopedRecordingAuthority: TranscriptAuthority?
 
     private static let homeChatKey = "companion.widget.homeChat.v1"
     @Published private(set) var homeChat = WidgetChatDestination(
@@ -1767,6 +1768,10 @@ final class Session: ObservableObject {
         supportsNativeBotProfile = fleet.supportsNativeBotProfile
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
         transcriptExportRosterAuthority = route.authority
+        // A later partial roster cannot downgrade the same pairing to an unconditional write.
+        if fleet.supportsScopedRecordingReview || scopedRecordingAuthority != route.authority {
+            scopedRecordingAuthority = fleet.supportsScopedRecordingReview ? route.authority : nil
+        }
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
         return .applied(changed:
@@ -5299,8 +5304,9 @@ final class Session: ObservableObject {
         guard let client, draft.hasChanges, draft.withinLimit,
               let row = recordingReviewRow(target), draft.matches(row) else { return false }
         do {
-            let receipt = try await client.reviewRecording(threadId: draft.threadID, messageId: draft.messageID,
-                                                            correction: correction, comment: comment)
+            let receipt = try await client.reviewRecording(
+                draft, conditional: scopedRecordingAuthority == target.source.route.authority
+            )
             guard let current = recordingReviewRow(target),
                   let confirmed = draft.verifiedMessage(from: receipt, current: current) else { return false }
             state.apply(.messagePatch(threadId: draft.threadID, message: confirmed))

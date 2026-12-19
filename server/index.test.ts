@@ -1522,12 +1522,13 @@ describe("harness HTTP API", () => {
     expect(after.body.groups).toHaveLength(before.body.groups.length);
   });
 
-  it("advertises file comment support on bot and room lists with or without transcripts", async () => {
+  it("advertises file comments and conditional recording reviews with or without transcripts", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
     const room = (await api("POST", "/api/groups", { name: "Documents", memberIds: [bot.id] })).body.group;
     try {
-      for (const path of ["/api/bots?messages=0", "/api/bots"]) {
+      for (const path of ["/api/bots?messages=0", "/api/bots?messages=1", "/api/bots"]) {
         const { body } = await api("GET", path);
+        expect(body.supportsScopedRecordingReview).toBe(true);
         expect(body.bots).toContainEqual(expect.objectContaining({ id: bot.id, supportsFileComments: true }));
         expect(body.groups).toContainEqual(expect.objectContaining({ id: room.id, supportsFileComments: true }));
       }
@@ -9199,19 +9200,37 @@ describe("scoped recording review over HTTP", () => {
     expect(fromPhone.status).toBe(200);
     expect(fromPhone.body.message.recordingReview).toMatchObject({ correction: "caf\u00e9", comment: edit.comment });
     const expectedReview = fromPhone.body.message.recordingReview;
+
     expect(await api("PATCH", reviewPath, { recordingEdit: edit })).toEqual(recordingConflict);
     for (const mismatch of [{ correction: "cafe\u0301" }, { updatedAt: expectedReview.updatedAt + 1 }]) {
       expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview: { ...expectedReview, ...mismatch } } })).toEqual(recordingConflict);
     }
 
+    // A second client saves a newer note after this client reads its review.
+    // The conditional edit must reject the stale snapshot without rolling back
+    // the newer correction or note.
+    const secondClientSave = await api("PATCH", reviewPath, { comment: "Newer client note" });
+    expect(secondClientSave.status).toBe(200);
+    expect(await api("PATCH", reviewPath, {
+      recordingEdit: { ...edit, expectedReview, comment: "Stale client note" },
+    })).toEqual(recordingConflict);
+    const afterConflict = await api("GET", `${threadPath}/messages`);
+    expect(afterConflict.body.messages).toContainEqual(expect.objectContaining({
+      id: "active-recording",
+      recordingReview: expect.objectContaining({ correction: "caf\u00e9", comment: "Newer client note" }),
+    }));
+
+    const refreshedReview = secondClientSave.body.message.recordingReview;
+    expect(refreshedReview.updatedAt).toBeGreaterThan(expectedReview.updatedAt);
     const replies = await Promise.all(["One note", "Another note"].map((comment) =>
-      api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview, comment } }),
+      api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview: refreshedReview, comment } }),
     ));
     expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
     expect(replies.find((reply) => reply.status === 409)).toEqual(recordingConflict);
     const winner = replies.find((reply) => reply.status === 200)!.body.message;
     const transcript = await api("GET", `${threadPath}/messages`);
     expect(transcript.body.messages).toContainEqual(winner);
+    expect(winner.recordingReview.updatedAt).toBeGreaterThan(refreshedReview.updatedAt);
     expect(winner.recording).toEqual(recordingFixture);
     expect(winner.text).toBe("Published wording");
     expect(await audio()).toEqual(recordingFixtureBytes);
