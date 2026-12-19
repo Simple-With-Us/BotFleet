@@ -18,6 +18,7 @@ public actor CodexAppServerRunner: EngineDriver {
 
     public nonisolated let engineId: String
     public nonisolated let executable: String
+    nonisolated let windowDriverID = UUID()
     private let launcher: any EngineProcessLauncher
     private let approvalHandler: ApprovalHandler?
     private let ownFileReadPolicy: NativeOwnFileReadPolicy?
@@ -138,6 +139,7 @@ public actor CodexAppServerRunner: EngineDriver {
         let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
         let threadId = input.threadId
         let fullAuto = input.configOptions["fullAuto"] == "true"
+        let windowAttempt = NativeCodexWindowAttempt.current
         let coordinator = CodexRpcCoordinator(
             session: session,
             continuation: continuation,
@@ -147,11 +149,12 @@ public actor CodexAppServerRunner: EngineDriver {
             botId: input.botId,
             workingDirectory: input.workingDirectory ?? "/",
             questionScope: questionScope,
-            approvalTurn: approvalTurn
+            approvalTurn: approvalTurn,
+            windowAttempt: windowAttempt
         )
         activeSessions[threadId] = ActiveSession(
             token: sessionToken, session: session,
-            questionCoordinator: questionScope != nil || approvalTurn != nil || input.resumeSessionId != nil ? coordinator : nil
+            questionCoordinator: questionScope != nil || approvalTurn != nil || input.resumeSessionId != nil || windowAttempt != nil ? coordinator : nil
         )
 
         Task { [weak self] in
@@ -172,6 +175,22 @@ public actor CodexAppServerRunner: EngineDriver {
                 _ = try await coordinator.sendRequest(method: "initialize", params: initialization)
                 try await coordinator.sendNotification(method: "initialized", params: [:])
 
+                // A fresh start may proceed without an account proof, but cannot supply a cursor.
+                let account: Data?
+                if windowAttempt != nil {
+                    account = try await coordinator.windowAccount()
+                } else {
+                    account = nil
+                }
+                if let previous = windowAttempt?.previous {
+                    guard previous.account == account, windowAttempt?.isValid == true,
+                          input.resumeSessionId?.utf8.elementsEqual(previous.providerID.utf8) == true else {
+                        throw EngineDriverError.protocolError(
+                            code: "codex_resume_unconfirmed", message: "The active account could not confirm this conversation."
+                        )
+                    }
+                }
+
                 // 2. Resume or start thread.
                 let cwd = input.workingDirectory ?? "/tmp"
                 let codexThreadId: String
@@ -181,10 +200,27 @@ public actor CodexAppServerRunner: EngineDriver {
                             code: "codex_resume_unconfirmed", message: "The saved conversation ID is empty."
                         )
                     }
-                    _ = try await coordinator.sendRequest(
-                        method: "thread/resume",
-                        params: ["threadId": resumeId]
-                    )
+                    var resumeParams: [String: Any] = ["threadId": resumeId]
+                    if windowAttempt != nil {
+                        resumeParams["cwd"] = cwd
+                        resumeParams["approvalPolicy"] = "on-request"
+                        resumeParams["sandbox"] = "workspace-write"
+                        resumeParams["excludeTurns"] = true
+                        if let model = input.modelId, !model.isEmpty { resumeParams["model"] = model }
+                    }
+                    let resumed = try await coordinator.sendRequest(method: "thread/resume", params: resumeParams)
+                    if windowAttempt?.previous != nil {
+                        guard Self.windowContextMatches(resumed, cwd: cwd, model: input.modelId) else {
+                            throw EngineDriverError.protocolError(
+                                code: "codex_resume_unconfirmed", message: "The active workspace or model changed."
+                            )
+                        }
+                        // A saved provider thread can also be opened outside this window.
+                        // Confirm the current tail without reading prompts or tool results.
+                        _ = try await coordinator.sendRequest(method: "thread/turns/list", params: [
+                            "threadId": resumeId, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
+                        ])
+                    }
                     codexThreadId = resumeId
                 } else {
                     var startParams: [String: Any] = [
@@ -208,6 +244,9 @@ public actor CodexAppServerRunner: EngineDriver {
                     let threadObj = started["thread"] as? [String: Any]
                     guard let id = (threadObj?["id"] as? String) ?? (started["threadId"] as? String), !id.isEmpty else {
                         throw EngineDriverError.protocolError(code: "missing_thread_id", message: "thread/start returned no thread id")
+                    }
+                    if windowAttempt != nil, !Self.windowContextMatches(started, cwd: cwd, model: input.modelId) {
+                        windowAttempt?.invalidate()
                     }
                     codexThreadId = id
                 }
@@ -281,6 +320,18 @@ public actor CodexAppServerRunner: EngineDriver {
         }
     }
 
+    private static func windowContextMatches(_ response: [String: Any], cwd: String, model: String?) -> Bool {
+        let thread = response["thread"] as? [String: Any]
+        // A missing workspace cannot prove that the provider opened this window’s folder.
+        guard response["cwd"] != nil || thread?["cwd"] != nil else { return false }
+        for value in [response["cwd"], thread?["cwd"]] {
+            if let value, (value as? String)?.utf8.elementsEqual(cwd.utf8) != true { return false }
+        }
+        if let model, !model.isEmpty,
+           (response["model"] as? String)?.utf8.elementsEqual(model.utf8) != true { return false }
+        return true
+    }
+
     private func clearSession(threadId: String, token: UUID) {
         // A winding-down attempt cannot clear a replacement or a Stop that is still draining.
         guard let active = activeSessions[threadId], active.token == token, active.cancellation == nil else { return }
@@ -326,6 +377,14 @@ private actor CodexRpcCoordinator {
     private var pendingQuestion: PendingQuestion?
     private var offeredPresetDuringTurn = false
     private var pendingResume: (requestID: Int, threadID: String)?
+    private let windowAttempt: NativeCodexWindowAttempt?
+    private var pendingAccount: Int?
+    private var pendingHistory: Int?
+    private var windowAccountProof: Data?
+    private var scopedWindowTurn: Bool { windowAccountProof != nil && windowAttempt != nil }
+    private var earlyWindowItems: [(String, [String: Any])] = []
+    private var earlyWindowBytes = 0
+    private var checkedAccount = false
     private var resumedThread = false
     private static let unconfirmedMessage = "The provider did not confirm the requested conversation."
     private var turnStartRequestId: Int?
@@ -353,8 +412,10 @@ private actor CodexRpcCoordinator {
         botId: String = "",
         workingDirectory: String = "/",
         questionScope: NativeCodexPresetScope?,
-        approvalTurn: NativeInteractiveApprovalBroker.Turn?
+        approvalTurn: NativeInteractiveApprovalBroker.Turn?,
+        windowAttempt: NativeCodexWindowAttempt? = nil
     ) {
+        self.windowAttempt = windowAttempt
         self.session = session
         self.continuation = continuation
         self.approvalHandler = approvalHandler
@@ -374,7 +435,31 @@ private actor CodexRpcCoordinator {
         continuation.yield(.sessionStarted(sessionId: id))
     }
 
+    func windowAccount() async throws -> Data? {
+        let response = try await sendRequest(method: "account/read", params: ["refreshToken": false])
+        windowAccountProof = NativeCodexWindowAttempt.personalAccount(response)
+        return windowAccountProof
+    }
+
+    private func expireAccountRequest(_ requestID: Int) {
+        guard pendingAccount == requestID else { return }
+        pendingAccount = nil
+        pendingRequests.removeValue(forKey: requestID)?.resume(returning: [:])
+    }
+
+    private func expireHistoryRequest(_ requestID: Int) {
+        guard pendingHistory == requestID, pendingRequests[requestID] != nil else { return }
+        pendingHistory = nil
+        rejectUnconfirmedResume()
+    }
+
     func sendRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
+        let needsProof = windowAttempt?.previous != nil && ["thread/resume", "thread/turns/list", "turn/start"].contains(method)
+        if needsProof {
+            guard windowAttempt?.isValid == true else {
+                throw EngineDriverError.protocolError(code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage)
+            }
+        }
         guard !settled else { throw EngineDriverError.protocolError(code: "turn_ended", message: "Codex turn ended") }
         let requestId = nextId
         nextId += 1
@@ -398,7 +483,27 @@ private actor CodexRpcCoordinator {
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String: Any], Error>) in
             pendingRequests[requestId] = cont
+            if method == "thread/turns/list" {
+                pendingHistory = requestId
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    await self?.expireHistoryRequest(requestId)
+                }
+            }
+            if method == "account/read" {
+                pendingAccount = requestId
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    await self?.expireAccountRequest(requestId)
+                }
+            }
             Task {
+                // Invalidation or Stop may have run since the request was queued.
+                guard !settled, pendingRequests[requestId] != nil else { return }
+                if needsProof, windowAttempt?.isValid != true {
+                    rejectUnconfirmedResume()
+                    return
+                }
                 do {
                     try await session.writeStdinLine(line)
                 } catch {
@@ -488,6 +593,38 @@ private actor CodexRpcCoordinator {
 
         if let id = idValue, (hasResult || hasError) {
             guard let cont = pendingRequests.removeValue(forKey: id) else { return }
+            if pendingAccount == id {
+                pendingAccount = nil
+                checkedAccount = true
+                // Older providers cannot establish continuity, but can still start a fresh turn.
+                guard !hasError, msg["method"] == nil, !settled,
+                      CodexPresetWireID(msg["id"]) == .integer(id),
+                      let account = msg["result"] as? [String: Any] else {
+                    cont.resume(returning: [:])
+                    return
+                }
+                cont.resume(returning: account)
+                return
+            }
+            if pendingHistory == id {
+                pendingHistory = nil
+                guard !settled, !hasError, msg["method"] == nil,
+                      CodexPresetWireID(msg["id"]) == .integer(id),
+                      let previous = windowAttempt?.previous, windowAttempt?.isValid == true,
+                      let result = msg["result"] as? [String: Any],
+                      let turns = result["data"] as? [[String: Any]], turns.count == 1,
+                      let tail = turns.first, tail["status"] as? String == "completed",
+                      let turnID = tail["id"] as? String, turnID.utf8.elementsEqual(previous.turnID.utf8)
+                else {
+                    rejectUnconfirmedResume()
+                    cont.resume(throwing: EngineDriverError.protocolError(
+                        code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage
+                    ))
+                    return
+                }
+                cont.resume(returning: [:])
+                return
+            }
             // A well-formed provider refusal uses the ordinary error path below.
             let explicitFailure = msg["error"] is [String: Any] && !hasResult && msg["method"] == nil
                 && CodexPresetWireID(msg["id"]) == .integer(id)
@@ -522,10 +659,32 @@ private actor CodexRpcCoordinator {
                 cont.resume(throwing: EngineDriverError.protocolError(code: codeStr, message: message))
             } else {
                 let result = msg["result"] as? [String: Any]
+                if scopedWindowTurn, id == turnStartRequestId,
+                   msg["method"] != nil || hasError || CodexPresetWireID(msg["id"]) != .integer(id) || result == nil {
+                    rejectUnconfirmedResume()
+                    cont.resume(throwing: EngineDriverError.protocolError(
+                        code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage
+                    ))
+                    return
+                }
                 if msg["method"] == nil, msg["error"] == nil, id == turnStartRequestId,
                    CodexPresetWireID(msg["id"]) == .integer(id), let result {
                     turnStartResponseReceived = true
                     recordTurnStartAcknowledgement(result)
+                    if scopedWindowTurn {
+                        guard let providerTurnId, turnStartAcknowledged,
+                              windowAttempt?.previous?.turnID.utf8.elementsEqual(providerTurnId.utf8) != true else {
+                            rejectUnconfirmedResume()
+                            cont.resume(throwing: EngineDriverError.protocolError(
+                                code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage
+                            ))
+                            return
+                        }
+                        for (method, item) in earlyWindowItems {
+                            handleNotification(msg: ["params": item], method: method)
+                        }
+                        earlyWindowItems.removeAll()
+                    }
                     reconcileEarlyCompletion()
                 }
                 cont.resume(returning: result ?? [:])
@@ -533,7 +692,7 @@ private actor CodexRpcCoordinator {
         } else if msg["id"] != nil, let method {
             await handleServerRequest(msg: msg, method: method)
         } else if let method {
-            handleNotification(msg: msg, method: method)
+            handleNotification(msg: msg, method: method, byteCount: data.count)
         }
     }
 
@@ -548,7 +707,7 @@ private actor CodexRpcCoordinator {
         guard !settled else { return }
         let rawId = msg["id"] ?? 0
         // An unconfirmed conversation has no authority to ask for a decision.
-        if pendingResume != nil || (resumedThread && turnStartRequestId == nil) {
+        if pendingResume != nil || ((resumedThread || windowAttempt != nil) && turnStartRequestId == nil) {
             await sendServerReply(id: rawId, key: "error", payload: [
                 "code": -32602, "message": "The resumed turn has not started."
             ])
@@ -567,6 +726,15 @@ private actor CodexRpcCoordinator {
             interactiveRequestIDs.insert(wireId)
         }
         let params = (msg["params"] as? [String: Any]) ?? [:]
+        if scopedWindowTurn, windowAttempt?.previous != nil {
+            guard windowAttempt?.isValid == true, matchesProviderThread(params),
+                  matchesProviderTurn(params["turnId"]) else {
+                await sendServerReply(id: rawId, key: "error", payload: [
+                    "code": -32602, "message": "The request does not match the current turn."
+                ])
+                return
+            }
+        }
         if method == "item/tool/requestUserInput" {
             if let approvalTurn {
                 await handlePairedQuestion(rawId: rawId, params: params, turn: approvalTurn)
@@ -932,10 +1100,11 @@ private actor CodexRpcCoordinator {
         }
     }
 
-    private func handleNotification(msg: [String: Any], method: String) {
+    private func handleNotification(msg: [String: Any], method: String, byteCount: Int = 0) {
+        if method == "account/updated", checkedAccount { windowAttempt?.invalidate() }
         guard !settled else { return }
         // A previous turn can still send notifications during the resume handshake.
-        if (pendingResume != nil || (resumedThread && turnStartRequestId == nil)) && method != "error" { return }
+        if (pendingResume != nil || ((resumedThread || windowAttempt != nil) && turnStartRequestId == nil)) && method != "error" { return }
         let params = (msg["params"] as? [String: Any]) ?? [:]
         if method == "serverRequest/resolved" {
             if let wireId = CodexPresetWireID(params["requestId"]),
@@ -955,7 +1124,26 @@ private actor CodexRpcCoordinator {
             invalidateQuestion()
             return
         }
-        if resumedThread && method == "turn/completed" {
+        if scopedWindowTurn, method.hasPrefix("item/") {
+            guard params["threadId"] == nil || matchesProviderThread(params),
+                  Self.validProviderId(params["turnId"]) != nil else { return }
+            if !turnStartResponseReceived {
+                guard earlyWindowItems.count < 64, byteCount > 0, byteCount <= 262_144 - earlyWindowBytes else {
+                    rejectUnconfirmedResume()
+                    return
+                }
+                earlyWindowBytes += byteCount
+                earlyWindowItems.append((method, params))
+                return
+            }
+            guard matchesProviderTurn(params["turnId"]) else { return }
+        }
+        if (resumedThread || windowAttempt != nil) && method == "turn/completed" {
+            if scopedWindowTurn {
+                guard let turn = params["turn"] as? [String: Any], Self.validProviderId(turn["id"]) != nil,
+                      let status = turn["status"] as? String, ["completed", "failed", "interrupted"].contains(status)
+                else { return }
+            }
             guard params["threadId"] == nil || matchesProviderThread(params) else { return }
             if !turnStartResponseReceived {
                 holdEarlyCompletion(params)
@@ -963,7 +1151,7 @@ private actor CodexRpcCoordinator {
             }
             if params["turnId"] != nil, !matchesProviderTurn(params["turnId"]) { return }
         }
-        let validateTurn = offeredPresetDuringTurn || ((resumedThread || approvalTurn != nil) && providerTurnId != nil)
+        let validateTurn = offeredPresetDuringTurn || ((resumedThread || approvalTurn != nil || windowAttempt != nil) && providerTurnId != nil)
         if validateTurn, method == "turn/completed" {
             // A missing identifier is not a mismatch: an older app-server omits
             // threadId, and the turn id exists only when turn/start reported
@@ -1066,6 +1254,11 @@ private actor CodexRpcCoordinator {
                 }
             }
             if status == "completed" {
+                if turnObj["status"] as? String != "completed" || !turnStartAcknowledged || !matchesProviderTurn(turnObj["id"]) {
+                    windowAttempt?.invalidate()
+                } else if let codexThreadId, let providerTurnId {
+                    windowAttempt?.confirm(account: windowAccountProof, providerID: codexThreadId, turnID: providerTurnId)
+                }
                 invalidateQuestion()
                 cancelInteractiveRequests()
                 settled = true
