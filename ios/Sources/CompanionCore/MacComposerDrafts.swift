@@ -120,7 +120,8 @@ public struct MacComposerDraft: Sendable {
     public var attachments: [PendingChatAttachment] = []
     public var attachmentError: String?
     fileprivate var draftID: UUID?
-    fileprivate var attachmentImportID: UUID?
+    // Each drop or picker finishes independently, even on the same draft.
+    fileprivate var pendingImports: [UUID: UUID] = [:]
     fileprivate var textRevision: UUID?
 }
 
@@ -133,6 +134,8 @@ public struct MacComposerSubmission: Sendable {
     public let target: MacComposerTarget
     public let text: String
     public let attachments: [PendingChatAttachment]
+    fileprivate let pendingImportIDs: Set<UUID>
+    public var hasPendingAttachmentImport: Bool { !pendingImportIDs.isEmpty }
     fileprivate let draftID: UUID?
     fileprivate let textRevision: UUID?
     fileprivate let attachmentError: String?
@@ -141,6 +144,7 @@ public struct MacComposerSubmission: Sendable {
     public func matchesDraft(of other: Self) -> Bool {
         capturesDraft && other.capturesDraft && target.address == other.target.address
             && draftID == other.draftID && textRevision == other.textRevision
+            && pendingImportIDs == other.pendingImportIDs
             && text.utf8.elementsEqual(other.text.utf8) && attachments == other.attachments
     }
 }
@@ -168,28 +172,38 @@ public struct MacComposerDrafts: Sendable {
     ) -> MacComposerAttachmentImport? {
         guard target == current else { return nil }
         var draft = self[target]
-        let importID = draft.attachmentImportID ?? UUID()
+        let importID = UUID()
         draft.draftID = draft.draftID ?? UUID()
-        draft.attachmentImportID = importID
+        draft.pendingImports[importID] = target.generation
         drafts[target.address] = draft
         return MacComposerAttachmentImport(target: target, attachmentImportID: importID)
     }
 
     public func canAcceptImport(_ ticket: MacComposerAttachmentImport, whileCurrent current: MacComposerTarget?) -> Bool {
-        ticket.target == current && self[ticket.target].attachmentImportID == ticket.attachmentImportID
+        ticket.target == current && self[ticket.target].pendingImports[ticket.attachmentImportID] == ticket.target.generation
+    }
+
+    /// Retire the captured ticket even if the person left its conversation.
+    public mutating func finishImport(_ ticket: MacComposerAttachmentImport) {
+        guard canAcceptImport(ticket, whileCurrent: ticket.target) else { return }
+        mutate(ticket.target) { $0.pendingImports[ticket.attachmentImportID] = nil }
     }
 
     public func submission(to target: MacComposerTarget) -> MacComposerSubmission {
         let draft = self[target]
         return MacComposerSubmission(
-            target: target, text: draft.text, attachments: draft.attachments, draftID: draft.draftID,
+            target: target, text: draft.text, attachments: draft.attachments,
+            pendingImportIDs: Set(draft.pendingImports.compactMap { id, generation in
+                generation == target.generation ? id : nil
+            }), draftID: draft.draftID,
             textRevision: draft.textRevision, attachmentError: draft.attachmentError, capturesDraft: true
         )
     }
 
     public func textOnlySubmission(_ text: String, to target: MacComposerTarget) -> MacComposerSubmission {
         MacComposerSubmission(
-            target: target, text: text, attachments: [], draftID: nil, textRevision: nil,
+            target: target, text: text, attachments: [], pendingImportIDs: [],
+            draftID: nil, textRevision: nil,
             attachmentError: nil, capturesDraft: false
         )
     }
@@ -225,7 +239,10 @@ public struct MacComposerDrafts: Sendable {
                 draft.attachments.removeAll { sentIDs.contains($0.id) }
                 if draft.attachmentError == submission.attachmentError { draft.attachmentError = nil }
                 draft.draftID = UUID()
-                draft.attachmentImportID = nil
+                // Later reads, including those started after reconnecting, belong to the next draft.
+                for id in submission.pendingImportIDs where draft.pendingImports[id] == submission.target.generation {
+                    draft.pendingImports.removeValue(forKey: id)
+                }
             }
         }
     }
@@ -245,7 +262,7 @@ public struct MacComposerDrafts: Sendable {
         var draft = self[target]
         if draft.draftID == nil { draft.draftID = UUID() }
         edit(&draft)
-        if draft.text.isEmpty, draft.attachments.isEmpty, draft.attachmentError == nil {
+        if draft.text.isEmpty, draft.attachments.isEmpty, draft.attachmentError == nil, draft.pendingImports.isEmpty {
             drafts.removeValue(forKey: target.address)
         } else {
             drafts[target.address] = draft

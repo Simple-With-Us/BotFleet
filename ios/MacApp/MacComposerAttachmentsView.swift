@@ -88,7 +88,10 @@ struct MacAttachButton: View {
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.prompt = "Attach"
-        guard panel.runModal() == .OK else { return }
+        guard panel.runModal() == .OK else {
+            session.finishAttachmentImport(ticket)
+            return
+        }
         let urls = panel.urls
         Task { await session.addPendingAttachments(urls, for: ticket) }
     }

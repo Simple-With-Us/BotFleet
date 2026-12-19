@@ -97,6 +97,8 @@ public actor BotNativeEngineSwitchActor {
     private var owners: [String: BotRuntimeOwner] = [:]
     private var transitioningBots: Set<String> = []
     private var activeTurnsByBot: [String: Set<String>] = [:]
+    private let conversationAdmissionTimeout: Duration
+    private var conversationAdmissions: [String: [UUID: CheckedContinuation<Bool, Never>]] = [:]
     private var pendingNativeWritesByBot: [String: [PendingNativeTurnWrite]] = [:]
 
     /// Row ceiling used by the parity verification window.  `DatabaseService`
@@ -106,6 +108,12 @@ public actor BotNativeEngineSwitchActor {
 
     public init(database: DatabaseService) {
         self.database = database
+        conversationAdmissionTimeout = .seconds(5)
+    }
+
+    init(database: DatabaseService, conversationAdmissionTimeout: Duration) {
+        self.database = database
+        self.conversationAdmissionTimeout = conversationAdmissionTimeout
     }
 
     /// Returns the current authoritative runtime owner for `botId` (defaults to `.nodeHarness`).
@@ -120,7 +128,30 @@ public actor BotNativeEngineSwitchActor {
 
     /// Admits a turn only when `callerRuntime` is the current owner for `botId` and no
     /// ownership transition is in progress.  Throws `BotEngineSwitchError.runtimeFenced` otherwise.
-    public func beginTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) throws {
+    public func beginTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) async throws {
+        // A queued send may already hold a durable claim.  Let this short
+        // insert finish before deciding whether it can dispatch.
+        if conversationAdmissions[botId] != nil {
+            let deadline = ContinuousClock.now.advanced(by: conversationAdmissionTimeout)
+            while conversationAdmissions[botId] != nil {
+                let released = await waitForConversation(botId: botId, until: deadline)
+                try Task.checkCancellation()
+                guard released else { throw BotEngineSwitchError.transitionInProgress(botId: botId) }
+            }
+        }
+        try admitTurn(botId: botId, callerRuntime: callerRuntime, turnId: turnId)
+    }
+
+    /// A scheduled wait can return to pending before its durable claim.
+    /// A desktop insert or restore can briefly fence the whole bot.  Recheck
+    /// ownership on the next tick once any transition has finished.
+    func reserveScheduledTurn(botId: String, turnId: String) throws -> Bool {
+        guard !transitioningBots.contains(botId) else { return false }
+        try admitTurn(botId: botId, callerRuntime: .nativeSwift, turnId: turnId)
+        return true
+    }
+
+    private func admitTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) throws {
         if transitioningBots.contains(botId) {
             throw BotEngineSwitchError.transitionInProgress(botId: botId)
         }
@@ -135,12 +166,68 @@ public actor BotNativeEngineSwitchActor {
         activeTurnsByBot[botId, default: []].insert(turnId)
     }
 
+    private func waitForConversation(botId: String, until deadline: ContinuousClock.Instant) async -> Bool {
+        guard ContinuousClock.now < deadline else { return false }
+        let id = UUID()
+        let timeout = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            interruptConversationAdmission(botId: botId, id: id)
+        }
+        defer { timeout.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, ContinuousClock.now < deadline else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                guard conversationAdmissions[botId] != nil else {
+                    continuation.resume(returning: true)
+                    return
+                }
+                conversationAdmissions[botId]?[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.interruptConversationAdmission(botId: botId, id: id) }
+        }
+    }
+
+    private func interruptConversationAdmission(botId: String, id: UUID) {
+        conversationAdmissions[botId]?.removeValue(forKey: id)?.resume(returning: false)
+    }
+
     /// Marks an in-flight turn as finished for `botId`.
     public func endTurn(botId: String, turnId: String) {
         activeTurnsByBot[botId]?.remove(turnId)
         if activeTurnsByBot[botId]?.isEmpty == true {
             activeTurnsByBot.removeValue(forKey: botId)
         }
+    }
+
+    /// Only a new conversation defers arrivals.  A delete or handback still
+    /// refuses them immediately, since the current owner can disappear.
+    func createIdleDesktopConversation(
+        botId: String, insert: @Sendable () async throws -> Void
+    ) async throws {
+        guard !transitioningBots.contains(botId) else {
+            throw NativeDesktopChatError.runtimeSwitchInProgress(botId: botId)
+        }
+        guard owner(for: botId) == .nativeSwift else { throw NativeDesktopChatError.runtimeNotNative(botId: botId) }
+        guard activeTurnsByBot[botId]?.isEmpty != false else { throw NativeDesktopBotManagementError.botBusy }
+        transitioningBots.insert(botId)
+        conversationAdmissions[botId] = [:]
+        defer {
+            transitioningBots.remove(botId)
+            if let waiters = conversationAdmissions.removeValue(forKey: botId) {
+                for waiter in waiters.values { waiter.resume(returning: true) }
+            }
+        }
+        try Task.checkCancellation()
+        try await insert()
+    }
+
+    func waitingForDesktopConversation(botId: String) -> Int {
+        conversationAdmissions[botId]?.count ?? 0
     }
 
     /// Hold admission across the archive check and SQLite update.  A restore
