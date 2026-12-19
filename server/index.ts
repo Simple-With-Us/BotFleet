@@ -16233,8 +16233,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!switched) return json(res, 404, { error: "no such channel task" });
       const fresh = groupWithThread(switched);
       broadcast({ kind: "group", group: fresh });
+      // A compact switch acknowledges the task only. The full SSE frame
+      // above carries the matching transcript and leaf together.
       const responseGroup = url.searchParams.get("messages") === "0"
-        ? { ...publicGroupState(switched), tasks: store.groupTasks(switched.id).map(wireGroupTask) }
+        ? { ...fresh, messages: undefined, activeLeafId: undefined }
         : fresh;
       return json(res, 200, { group: responseGroup });
     }
