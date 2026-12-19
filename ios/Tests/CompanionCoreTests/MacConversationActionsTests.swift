@@ -519,4 +519,177 @@ final class MacConversationActionsTests: XCTestCase {
         XCTAssertEqual(MacConversationAction.regenerate.title, "Regenerate")
         XCTAssertEqual(MacConversationAction.retryTurn.title, "Retry Turn")
     }
+
+    // MARK: - Edit last prompt
+
+    private func lastPromptState(
+        messages: [Message], busy: Bool = false, scopedActions: Bool? = nil,
+        leaf: String? = nil, chronological: Bool = false
+    ) throws -> (CompanionState, Bot) {
+        var bot = try makeBot(threadId: "thread", busy: busy)
+        bot.id = "bot"
+        bot.off = false
+        bot.hidden = false
+        bot.tasks = []
+        bot.supportsScopedConversationActions = scopedActions
+        bot.activeLeafId = leaf
+        var state = CompanionState()
+        state.hydrate(Fleet(bots: [bot], groups: [], usesChronologicalTranscript: chronological))
+        state.messages[bot.threadId] = messages
+        return (state, bot)
+    }
+
+    private func lastPromptTarget(
+        bot: Bot, host: MacComposerHost = .nativeThisMac, botID: String? = nil
+    ) -> MacComposerTarget {
+        MacComposerTarget(
+            generation: UUID(),
+            address: MacComposerDraftAddress(
+                host: host, destination: .bot(botID ?? bot.id), threadId: bot.threadId
+            )
+        )
+    }
+
+    private func lastPromptDraft(_ text: String = "") -> MacComposerDraft {
+        var draft = MacComposerDraft()
+        draft.text = text
+        return draft
+    }
+
+    private func hostedPromptTarget(_ bot: Bot) -> MacComposerTarget {
+        lastPromptTarget(
+            bot: bot,
+            host: .server(recordID: "record", hostID: "host", origin: URL(string: "https://example.test")!)
+        )
+    }
+
+    func testNativeMainConversationReusesTheLatestPlainPrompt() throws {
+        let earlier = message(id: "u1", at: 1, text: "earlier")
+        let latest = message(id: "u2", at: 2, text: "last prompt")
+        let (state, bot) = try lastPromptState(messages: [earlier, latest], chronological: true)
+
+        let result = MacLastPrompt(
+            target: lastPromptTarget(bot: bot), visit: UUID(), draft: lastPromptDraft(), state: state
+        )
+
+        XCTAssertEqual(result?.text, "last prompt")
+        XCTAssertEqual(result?.messageID, "u2")
+        XCTAssertNil(result?.edit)
+    }
+
+    func testHostedPromptRequiresCapabilityAndExactConfirmedLeaf() throws {
+        let prompt = message(id: "u1", at: 1, text: "hosted prompt")
+        let reply = message(id: "b1", role: .bot, at: 2, text: "answer", parentId: "u1")
+        let (unsupported, bot) = try lastPromptState(messages: [prompt, reply], leaf: "b1")
+        let target = hostedPromptTarget(bot)
+        XCTAssertNil(MacLastPrompt(target: target, visit: UUID(), draft: lastPromptDraft(), state: unsupported))
+
+        var capableBot = bot
+        capableBot.supportsScopedConversationActions = true
+        var capable = CompanionState()
+        capable.hydrate(Fleet(bots: [capableBot], groups: [], usesChronologicalTranscript: false))
+        capable.messages[bot.threadId] = [prompt, reply]
+        let result = MacLastPrompt(target: target, visit: UUID(), draft: lastPromptDraft(), state: capable)
+        XCTAssertEqual(result?.text, "hosted prompt")
+        XCTAssertEqual(result?.messageID, "u1")
+        XCTAssertEqual(result?.edit?.kind, .edit)
+        XCTAssertEqual(result?.edit?.sourceID, "u1")
+        XCTAssertEqual(result?.edit?.anchorID, "u1")
+
+        var wrongLeafBot = capableBot
+        wrongLeafBot.activeLeafId = "missing"
+        var unconfirmed = CompanionState()
+        unconfirmed.hydrate(Fleet(bots: [wrongLeafBot], groups: [], usesChronologicalTranscript: false))
+        unconfirmed.messages[bot.threadId] = [prompt, reply]
+        XCTAssertNil(MacLastPrompt(target: target, visit: UUID(), draft: lastPromptDraft(), state: unconfirmed))
+    }
+
+    func testLatestUserComesFromTheActiveBranchAndIgnoresInactiveSibling() throws {
+        let root = message(id: "u0", at: 1, text: "root")
+        let inactive = message(id: "u-old", at: 2, text: "inactive", parentId: "u0")
+        let latest = message(id: "u-new", at: 3, text: "active", parentId: "u0")
+        let reply = message(id: "b-new", role: .bot, at: 4, text: "answer", parentId: "u-new")
+        let (state, bot) = try lastPromptState(
+            messages: [root, inactive, latest, reply], scopedActions: true, leaf: "b-new"
+        )
+
+        let result = MacLastPrompt(
+            target: hostedPromptTarget(bot), visit: UUID(), draft: lastPromptDraft(), state: state
+        )
+
+        XCTAssertEqual(result?.messageID, "u-new")
+        XCTAssertEqual(result?.text, "active")
+    }
+
+    func testLatestIneligibleRowRefusesInsteadOfFallingBackToEarlierPrompt() throws {
+        let ordinary = message(id: "u1", at: 1, text: "eligible earlier")
+        var automation = message(id: "automation", at: 2, text: "automated", parentId: "u1")
+        automation.automationSource = "webhook"
+        var attachment = message(id: "attachment", at: 2, text: "file", parentId: "u1")
+        attachment.hasImage = true
+        var tool = message(id: "tool", at: 2, text: "tool row", parentId: "u1")
+        tool.tool = ToolActivity(name: "run_command")
+        var queued = message(id: "queued", at: 2, text: "not settled", parentId: "u1")
+        queued.queued = true
+        let blockedRows = [
+            tool,
+            automation,
+            attachment,
+            queued,
+        ]
+        for latest in blockedRows {
+            let (state, bot) = try lastPromptState(messages: [ordinary, latest], chronological: true)
+            XCTAssertNil(
+                MacLastPrompt(target: lastPromptTarget(bot: bot), visit: UUID(), draft: lastPromptDraft(), state: state),
+                "latest row \(latest.id) must block fallback"
+            )
+        }
+    }
+
+    func testDraftMustBeEmptyAndTargetMustBeIdleUniqueAndOwned() throws {
+        let prompt = message(id: "u1", at: 1, text: "prompt")
+        let (state, bot) = try lastPromptState(messages: [prompt], chronological: true)
+        let target = lastPromptTarget(bot: bot)
+        let visit = UUID()
+        XCTAssertNil(MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(" \n\t "), state: state))
+        XCTAssertNil(MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft("draft text"), state: state))
+        var attachedDraft = lastPromptDraft()
+        attachedDraft.attachments = [PendingChatAttachment(name: "pending.txt", mime: "text/plain", data: Data([1]))]
+        XCTAssertNil(MacLastPrompt(target: target, visit: visit, draft: attachedDraft, state: state))
+
+        let (busy, busyBot) = try lastPromptState(messages: [prompt], busy: true, chronological: true)
+        XCTAssertNil(MacLastPrompt(target: lastPromptTarget(bot: busyBot), visit: visit, draft: lastPromptDraft(), state: busy))
+
+        var duplicateOwner = bot
+        duplicateOwner.id = "another-bot"
+        var duplicate = state
+        duplicate.bots.append(duplicateOwner)
+        XCTAssertNil(MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(), state: duplicate))
+        XCTAssertNil(MacLastPrompt(
+            target: lastPromptTarget(bot: bot, botID: "other"), visit: visit, draft: lastPromptDraft(), state: state
+        ))
+    }
+
+    func testPromptSnapshotEqualityIncludesVisitLeafAndExactUTF8Text() throws {
+        let prompt = message(id: "u1", at: 1, text: "café")
+        let replyA = message(id: "b1", role: .bot, at: 2, text: "answer one", parentId: "u1")
+        let (state, bot) = try lastPromptState(messages: [prompt, replyA], scopedActions: true, leaf: "b1")
+        let target = hostedPromptTarget(bot)
+        let visit = UUID()
+        let base = try XCTUnwrap(MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(), state: state))
+        XCTAssertEqual(base, MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(), state: state))
+        XCTAssertNotEqual(base, MacLastPrompt(target: target, visit: UUID(), draft: lastPromptDraft(), state: state))
+
+        var changedText = state
+        changedText.messages[bot.threadId] = [message(id: "u1", at: 1, text: "cafe\u{301}"), replyA]
+        XCTAssertNotEqual(base, try XCTUnwrap(MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(), state: changedText)))
+
+        var branchBot = bot
+        branchBot.activeLeafId = "b2"
+        var changedLeaf = CompanionState()
+        changedLeaf.hydrate(Fleet(bots: [branchBot], groups: [], usesChronologicalTranscript: false))
+        changedLeaf.messages[bot.threadId] = [prompt, replyA, message(id: "b2", role: .bot, at: 3, text: "answer two", parentId: "u1")]
+        let leafSnapshot = MacLastPrompt(target: target, visit: visit, draft: lastPromptDraft(), state: changedLeaf)
+        XCTAssertNotEqual(base, try XCTUnwrap(leafSnapshot))
+    }
 }
