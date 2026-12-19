@@ -2174,9 +2174,24 @@ public struct CompanionClient: Sendable {
     }
 
     public func reviewRecording(threadId: String, messageId: String, correction: String, comment: String) async throws -> Message {
-        try await send(try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
+        guard ConversationImage.isRouteID(threadId), ConversationImage.isRouteID(messageId),
+              correction.utf16.count <= PhoneRecordingDraft.limit, comment.utf16.count <= PhoneRecordingDraft.limit
+        else { throw APIError.badURL }
+        var request = try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
             "correction": correction, "comment": comment,
-        ]), as: MessageResponse.self).message
+        ])
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == request.url,
+              let reply = try? JSONDecoder().decode(MessageResponse.self, from: data).message,
+              reply.id.utf8.elementsEqual(messageId.utf8), reply.role == .user, reply.recording != nil,
+              reply.recordingReview?.correction?.utf8.elementsEqual(correction.utf8) == true,
+              reply.recordingReview?.comment?.utf8.elementsEqual(comment.utf8) == true else {
+            throw APIError.transport("The computer didn’t confirm the recording review.")
+        }
+        return reply
     }
 
     public func reviewRecording(_ edit: MacRecordingEdit, correction: String, comment: String) async throws -> RecordingReview {
