@@ -180,13 +180,16 @@ struct ChatView: View {
     private var threadFacts: ThreadChatFacts.Strip {
         let task: BotTask?
         let bot: Bot?
+        let room: Room?
         switch current {
         case let .bot(currentBot):
             bot = currentBot
+            room = nil
             task = ThreadChatFacts.task(in: currentBot.tasks, threadId: displayedThreadId)
-        case let .room(room):
+        case let .room(currentRoom):
             bot = nil
-            task = ThreadChatFacts.task(in: room.tasks, threadId: displayedThreadId)
+            room = currentRoom
+            task = ThreadChatFacts.task(in: currentRoom.tasks, threadId: displayedThreadId)
         }
         let selection = bot.flatMap { BotConversationModelSelection.selection(for: $0, inThread: displayedThreadId) }
         let engine = selection.flatMap { selection in
@@ -218,6 +221,8 @@ struct ChatView: View {
                 threadID: displayedThreadId,
                 threadTitle: task?.title,
                 bot: bot,
+                room: hasRoute && session.status == .live ? room : nil,
+                roomBots: session.state.bots,
                 driverKinds: hasRoute ? session.instanceDriverKinds : [:],
                 sending: sending
             )
