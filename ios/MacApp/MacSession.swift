@@ -113,7 +113,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
     @Published var isPresentingChatFiles = false
-    @Published var fleetSearchPresentation: FleetSearchTarget?
+    @Published var fleetSearchPresentation: FleetSearchPresentation?
     @Published private var fleetSearchMatch: FleetSearchMatch?
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
     private var historicalImageCache: [String: Data] = [:]
@@ -1277,6 +1277,31 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    func isCurrentConversationImageOriginal(_ reference: ConversationImage, for target: ComposerTarget) -> Bool {
+        guard !Task.isCancelled, composerTarget == target, status.isConnected,
+              let route = documentFeedbackRoute(for: target),
+              conversationImages(for: target).contains(reference) else { return false }
+        let scope: ConversationAttachment.TranscriptScope
+        switch route.destination {
+        case .activeBot: scope = .primary(activeLeafID: route.activeLeafID)
+        case .retainedBot, .room: scope = .roomOrRetained
+        }
+        return reference.isCurrentOriginal(in: state, threadID: target.threadId, scope: scope)
+    }
+
+    func conversationImageOriginal(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
+        guard isCurrentConversationImageOriginal(reference, for: target),
+              case .attachment(_, let path) = reference.id.origin else { return nil }
+        let bytes: Data?
+        if target.address.host == .nativeThisMac, nativeChat != nil {
+            bytes = try? await nativeAttachmentStore.imageData(at: path)
+        } else if let client = transcriptHarness(for: target) {
+            bytes = try? await client.originalImage(for: reference)
+        } else { return nil }
+        guard isCurrentConversationImageOriginal(reference, for: target) else { return nil }
+        return bytes
+    }
+
     func conversationImageData(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
         guard !Task.isCancelled, conversationImages(for: target).contains(reference),
               let row = state.macConversationProjection(for: target.threadId).visible.first(where: {
@@ -1375,7 +1400,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func isDocumentFeedbackCurrent(_ target: DocumentFeedbackTarget) -> Bool {
         let composer = target.composer
-        guard transcriptHarness(for: composer) != nil, let route = documentFeedbackRoute(for: composer),
+        let local = composer.address.host == .nativeThisMac
+        let connected = local ? (isNativeConnection && nativeChat != nil) : (transcriptHarness(for: composer) != nil)
+        guard connected, let route = documentFeedbackRoute(for: composer),
               route.destination == target.destination, let stored = state.messages[composer.threadId] else { return false }
         let matches = stored.filter { $0.id.utf8.elementsEqual(target.messageID.utf8) }
         guard matches.count == 1, let row = matches.first,
@@ -1385,13 +1412,22 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func canSendDocumentFeedback(_ target: DocumentFeedbackTarget) -> Bool {
-        isDocumentFeedbackCurrent(target) && documentFeedbackRoute(for: target.composer)?.canWrite == true
+        target.composer.address.host != .nativeThisMac && isDocumentFeedbackCurrent(target)
+            && documentFeedbackRoute(for: target.composer)?.canWrite == true
     }
 
     func readDocument(for target: DocumentFeedbackTarget) async throws -> String {
-        guard !Task.isCancelled, isDocumentFeedbackCurrent(target),
-              let client = transcriptHarness(for: target.composer) else { throw CancellationError() }
-        let text = try await client.documentText(for: target.attachment, in: target.file)
+        guard !Task.isCancelled, isDocumentFeedbackCurrent(target) else { throw CancellationError() }
+        let text: String
+        if target.composer.address.host == .nativeThisMac {
+            guard let nativeChat else { throw CancellationError() }
+            text = try await nativeChat.messageDocument(
+                target.attachment, threadId: target.composer.threadId, messageId: target.messageID, prompt: target.prompt
+            )
+        } else {
+            guard let client = transcriptHarness(for: target.composer) else { throw CancellationError() }
+            text = try await client.documentText(for: target.attachment, in: target.file)
+        }
         guard !Task.isCancelled, isDocumentFeedbackCurrent(target) else { throw CancellationError() }
         return text
     }
@@ -1929,6 +1965,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return nativeStore != nil && nativeChat != nil ? target : nil
         }
         return transcriptHarness(for: target) != nil ? target : nil
+    }
+
+    var conversationStepsTarget: ComposerTarget? {
+        guard let target = savableConversationTarget, activeBot?.hidden != true else { return nil }
+        return target
     }
 
     var nativeVersionsTarget: ComposerTarget? {
@@ -3301,6 +3342,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             )
         }
         updateMainWindowFocusState()
+    }
+
+    var canReturnFromRoutineList: Bool {
+        guard isPresentingRoutines, routineEditor == nil,
+              let sheet = mainWindow?.attachedSheet, NSApp.keyWindow === sheet,
+              sheet.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+        return (sheet.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
+    var canUseMainWindowKeyboardShortcuts: Bool {
+        guard let mainWindow, NSApp.keyWindow === mainWindow,
+              mainWindow.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+        return (mainWindow.firstResponder as? NSTextView)?.hasMarkedText() != true
     }
 
     /// Keeps the coordinator's on-screen flag in step with the window.
@@ -6714,6 +6768,12 @@ extension MacSession {
         var id: UUID { generation }
     }
 
+    struct FleetSearchPresentation: Identifiable {
+        let id = UUID()
+        let target: FleetSearchTarget
+        let isQuickSwitcher: Bool
+    }
+
     struct FleetSearchMatch: Identifiable {
         let id = UUID()
         let target: ComposerTarget
@@ -6731,9 +6791,16 @@ extension MacSession {
         fleetSearchTarget != nil && fleetSearchPresentation == nil && !isPresentingChatFiles
     }
 
-    func presentFleetSearch() {
-        guard canPresentFleetSearch else { return }
-        fleetSearchPresentation = fleetSearchTarget
+    func presentFleetSearch(asQuickSwitcher: Bool = false) {
+        guard canPresentFleetSearch, let target = fleetSearchTarget else { return }
+        fleetSearchPresentation = .init(target: target, isQuickSwitcher: asQuickSwitcher)
+    }
+
+    func selectSidebarBotFromKeyboard(_ id: String, on connection: FleetSearchTarget) {
+        guard canUseMainWindowKeyboardShortcuts, composerVoiceTarget == nil,
+              fleetSearchPresentation == nil,
+              selectedBotId?.utf8.elementsEqual(id.utf8) != true else { return }
+        openFleetSearchChat(.bot(id), target: connection)
     }
 
     func namedFleetChats(matching query: String, target: FleetSearchTarget) -> [MacFleetSearchOrder.Chat] {

@@ -16,9 +16,9 @@ public struct MacRootView: View {
 
     public init() {}
 
-    private var navigation: some View {
+    private func navigation(groups: [MacSidebarGroup]) -> some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            MacSidebarView()
+            MacSidebarView(groups: groups)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
         } content: {
             MacThreadListView()
@@ -45,19 +45,33 @@ public struct MacRootView: View {
         .navigationTitle(session.activeTitle)
     }
 
-    private var searchFleetAction: (() -> Void)? {
+    private func searchFleetAction(asQuickSwitcher: Bool = false) -> (() -> Void)? {
         guard session.canPresentFleetSearch else { return nil }
-        return { session.presentFleetSearch() }
+        return {
+            if asQuickSwitcher, !session.canUseMainWindowKeyboardShortcuts { return }
+            session.presentFleetSearch(asQuickSwitcher: asQuickSwitcher)
+        }
     }
 
-    private var rememberedNavigation: some View {
-        navigation
+    private func rememberedNavigation(groups: [MacSidebarGroup]) -> some View {
+        navigation(groups: groups)
             .onChange(of: session.historySelection, initial: true) { _, selection in
                 history.update(selection)
                 refreshHistoryActions()
             }
             .onChange(of: session.state.bots) { _, _ in refreshHistoryActions() }
             .onChange(of: session.state.rooms) { _, _ in refreshHistoryActions() }
+    }
+
+    private func sidebarBotNavigation(groups: [MacSidebarGroup]) -> MacSidebarBotNavigation? {
+        guard let connection = session.fleetSearchTarget, session.fleetSearchPresentation == nil else { return nil }
+        let order = MacSidebarBotOrder(groups: groups)
+        return MacSidebarBotNavigation(order: order, currentBotID: session.selectedBotId) { shortcut in
+            // Read the selection at invocation so repeated key presses keep moving
+            // even before the menu has been rebuilt.
+            guard let bot = order.destination(for: shortcut, from: session.selectedBotId) else { return }
+            session.selectSidebarBotFromKeyboard(bot.id, on: connection)
+        }
     }
 
     // Avoid scanning roster ownership for every streamed token and composer keystroke.
@@ -88,14 +102,21 @@ public struct MacRootView: View {
     }
 
     public var body: some View {
+        let groups = session.sidebarGroups
         let back = historyAction(.back)
         let forward = historyAction(.forward)
-        rememberedNavigation
+        rememberedNavigation(groups: groups)
+        .focusedSceneValue(\.showChatsAndThreads, {
+            guard session.canUseMainWindowKeyboardShortcuts else { return }
+            columnVisibility = .all
+        })
         .focusedSceneValue(\.previousConversation, back)
         .focusedSceneValue(\.nextConversation, forward)
-        .focusedSceneValue(\.searchFleet, searchFleetAction)
-        .sheet(item: $session.fleetSearchPresentation) { target in
-            MacFleetSearchView(target: target)
+        .focusedSceneValue(\.sidebarBotNavigation, sidebarBotNavigation(groups: groups))
+        .focusedSceneValue(\.openQuickSwitcher, searchFleetAction(asQuickSwitcher: true))
+        .focusedSceneValue(\.searchFleet, searchFleetAction())
+        .sheet(item: $session.fleetSearchPresentation) { presentation in
+            MacFleetSearchView(presentation: presentation)
         }
         .sheet(isPresented: $session.isPresentingChatFiles) {
             if let connection = session.chatFileConnection {
@@ -205,6 +226,58 @@ public struct MacRootView: View {
     }
 }
 
+struct MacSidebarBotNavigation {
+    let order: MacSidebarBotOrder
+    let currentBotID: String?
+    let select: (MacSidebarBotOrder.Shortcut) -> Void
+
+    func canCycle(_ shortcut: MacSidebarBotOrder.Shortcut) -> Bool {
+        guard let bot = order.destination(for: shortcut, from: currentBotID) else { return false }
+        return currentBotID?.utf8.elementsEqual(bot.id.utf8) != true
+    }
+}
+
+struct MacSidebarBotCommands: View {
+    @FocusedValue(\.sidebarBotNavigation) private var navigation
+
+    var body: some View {
+        Group {
+            Button("Previous Bot") { navigation?.select(.previous) }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled(navigation?.canCycle(.previous) != true)
+            Button("Next Bot") { navigation?.select(.next) }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .disabled(navigation?.canCycle(.next) != true)
+            if let navigation {
+                Menu("Go To Bot") {
+                    ForEach(1...9, id: \.self) { position in
+                        let shortcut = MacSidebarBotOrder.Shortcut.numbered(position)
+                        if let bot = navigation.order.destination(for: shortcut, from: nil) {
+                            Button(bot.name) { navigation.select(shortcut) }
+                                .keyboardShortcut(KeyEquivalent(Character(String(position))), modifiers: [.command, .option])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct MacChatsAndThreadsCommand: View {
+    @FocusedValue(\.showChatsAndThreads) private var showChatsAndThreads
+
+    var body: some View {
+        Button("Chat and Threads") { showChatsAndThreads?() }
+            .keyboardShortcut("1", modifiers: .command)
+            .disabled(showChatsAndThreads == nil)
+    }
+}
+
+extension FocusedValues {
+    @Entry var showChatsAndThreads: (() -> Void)?
+    @Entry var sidebarBotNavigation: MacSidebarBotNavigation?
+}
+
 struct MacStatusPillView: View {
     let kind: MacStatusPillKind
     var detailText: String? = nil
@@ -249,12 +322,12 @@ struct MacStatusPillView: View {
 struct MacSidebarView: View {
     @EnvironmentObject private var session: MacSession
     @State private var roomEdit: MacRoomEdit?
+    let groups: [MacSidebarGroup]
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
 
     var body: some View {
-        let groups = session.sidebarGroups
         let queueSummaries = session.nativeQueueSidebarSummaries
         let displayedSections = groups.filter { $0.id.hasPrefix("section:") }.map(\.title)
         VStack(spacing: 0) {
@@ -2274,6 +2347,8 @@ struct MacDetailChatView: View {
                 threadID: threadId,
                 threadTitle: task?.title ?? (bot == nil ? nil : conversationTitle),
                 bot: bot,
+                room: matchesDisplayedChat && session.status.isConnected ? room : nil,
+                roomBots: session.state.bots,
                 driverKinds: session.status.isConnected ? session.instanceDriverKinds : [:],
                 usesNativeMacEngine: matchesDisplayedChat && address?.host == .nativeThisMac,
                 sending: sending
@@ -2288,17 +2363,22 @@ struct MacDetailChatView: View {
 /// expandable strip outright \— the model, the status and the start
 /// date moved to the header, and no fact is shown in two places.
 private struct MacThreadFactsLine: View {
+    @EnvironmentObject private var session: MacSession
     let facts: ThreadChatFacts.Strip
     @State private var showDetails = false
 
     var body: some View {
-        if facts.factsLine != nil || !facts.details.isEmpty {
+        if facts.factsLine != nil || !facts.details.isEmpty || session.conversationStepsTarget != nil {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if let line = facts.factsLine {
                     Text(line)
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
+                if let target = session.conversationStepsTarget {
+                    MacConversationStepsButton(target: target, visit: session.composerNavigationRevision)
+                        .id(session.composerNavigationRevision)
+                }
                 if !facts.details.isEmpty {
                     Button("Details") { showDetails = true }
                         .buttonStyle(.borderless)

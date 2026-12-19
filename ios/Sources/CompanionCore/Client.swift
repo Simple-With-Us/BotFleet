@@ -643,7 +643,8 @@ public struct CompanionClient: Sendable {
         _ path: String,
         body: Data? = nil,
         query: [URLQueryItem] = [],
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 20,
+        expectedDirectStatus: Int? = nil
     ) async throws -> Data {
         var request = try makeRequest(method, path, percentEncodedQuery: Self.computerQuery(query))
         request.timeoutInterval = timeout
@@ -651,8 +652,18 @@ public struct CompanionClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        let (data, response) = try await perform(request)
+        if expectedDirectStatus != nil {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            try Task.checkCancellation()
+        }
+        let (data, response) = try await perform(request, followsRedirects: expectedDirectStatus == nil)
         try Self.check(response, data)
+        if let expectedDirectStatus {
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == expectedDirectStatus, http.url == request.url else {
+                throw APIError.transport("The computer couldn’t confirm the requested action.")
+            }
+        }
         return data
     }
 
@@ -1371,7 +1382,22 @@ public struct CompanionClient: Sendable {
     /// approval route. Bound the received bytes even without Content-Length.
     public func approvalAvatar(path: String) async throws -> Data {
         guard requiresDirectResponse, Self.validAvatarPath(path) else { throw APIError.badURL }
+        return try await boundedImage(path: path, original: false)
+    }
+
+    /// Download the original attachment directly, without using the preview cache.
+    public func originalImage(for image: ConversationImage) async throws -> Data {
+        guard case .attachment(let position, let file) = image.id.origin, position >= 0,
+              ConversationImage.isRouteID(image.id.messageID),
+              let path = ConversationImage.attachmentFetchPath(file), Self.validAvatarPath(path) else {
+            throw APIError.badURL
+        }
+        return try await boundedImage(path: path, original: true)
+    }
+
+    private func boundedImage(path: String, original: Bool) async throws -> Data {
         var request = try makeRequest("GET", path)
+        if original { request.setValue("identity", forHTTPHeaderField: "Accept-Encoding") }
         guard let url = request.url, hostOrigin?.contains(url) != false else { throw APIError.badURL }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
@@ -1390,6 +1416,10 @@ public struct CompanionClient: Sendable {
             data.append(byte)
         }
         try Task.checkCancellation()
+        if original {
+            guard !data.isEmpty, Int64(data.count) == http.expectedContentLength,
+                  ChatAttachments.sniffImageMIME(data) == mime.lowercased() else { throw APIError.badURL }
+        }
         return data
     }
 
@@ -1658,7 +1688,10 @@ public struct CompanionClient: Sendable {
         mime: String,
         filename: String
     ) async throws -> (path: String, mime: String, bytes: Int) {
-        let normalized = ChatAttachments.normalizeMIME(mime)
+        // The text MIME already selects the inert .txt store on both routes.
+        // Do not forward the original filename or any part of the local path.
+        let source = ChatAttachments.isSourceFile(named: filename)
+        let normalized = source ? "text/plain" : ChatAttachments.normalizeMIME(mime)
         guard ChatAttachments.isAllowedMIME(normalized) else {
             throw APIError.transport("\(filename) is not a type this chat can send.")
         }
@@ -1674,7 +1707,20 @@ public struct CompanionClient: Sendable {
         request.setValue(normalized, forHTTPHeaderField: "Content-Type")
         request.httpBody = data
         if data.count > 2 * 1_024 * 1_024 { request.timeoutInterval = 60 }
-        let saved = try await send(request, as: AttachmentResponse.self)
+        if source {
+            let (body, response) = try await perform(request, followsRedirects: false)
+            try Self.check(response, body)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 201,
+                  let requested = request.url?.absoluteString,
+                  http.url?.absoluteString.utf8.elementsEqual(requested.utf8) == true,
+                  let receipt = try? JSONDecoder().decode(AttachmentResponse.self, from: body),
+                  receipt.bytes == data.count, receipt.mime == "text/plain",
+                  DocumentFeedbackAttachment.acceptsSourceUpload(path: receipt.path) else {
+                throw APIError.transport("The computer could not confirm the uploaded text file.")
+            }
+            return (receipt.path, receipt.mime, receipt.bytes)
+        }
+        let saved = try await send(request, as: AttachmentResponse.self, followsRedirects: false)
         guard !saved.path.isEmpty, !saved.path.contains("\0") else {
             throw APIError.transport("The uploaded file could not be used.")
         }
@@ -2139,9 +2185,24 @@ public struct CompanionClient: Sendable {
     }
 
     public func reviewRecording(threadId: String, messageId: String, correction: String, comment: String) async throws -> Message {
-        try await send(try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
+        guard ConversationImage.isRouteID(threadId), ConversationImage.isRouteID(messageId),
+              correction.utf16.count <= PhoneRecordingDraft.limit, comment.utf16.count <= PhoneRecordingDraft.limit
+        else { throw APIError.badURL }
+        var request = try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
             "correction": correction, "comment": comment,
-        ]), as: MessageResponse.self).message
+        ])
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == request.url,
+              let reply = try? JSONDecoder().decode(MessageResponse.self, from: data).message,
+              reply.id.utf8.elementsEqual(messageId.utf8), reply.role == .user, reply.recording != nil,
+              reply.recordingReview?.correction?.utf8.elementsEqual(correction.utf8) == true,
+              reply.recordingReview?.comment?.utf8.elementsEqual(comment.utf8) == true else {
+            throw APIError.transport("The computer didn’t confirm the recording review.")
+        }
+        return reply
     }
 
     public func reviewRecording(_ edit: MacRecordingEdit, correction: String, comment: String) async throws -> RecordingReview {

@@ -38,6 +38,18 @@ public struct ConversationImage: Hashable, Identifiable, Sendable {
         }
     }
 
+    public func isCurrentOriginal(
+        in state: CompanionState, threadID: String, scope: ConversationAttachment.TranscriptScope
+    ) -> Bool {
+        guard case let .attachment(position, path) = id.origin,
+              Self.isRouteID(threadID),
+              let row = scope.currentMessage(id.messageID, threadID: threadID, in: state) else { return false }
+        return Self.references(in: row, includesHostedImages: true).contains { candidate in
+            guard case let .attachment(candidatePosition, candidatePath) = candidate.id.origin else { return false }
+            return candidatePosition == position && candidatePath.utf8.elementsEqual(path.utf8)
+        }
+    }
+
     /// Fetch only the registered basename through the attachment store.
     /// Restrict new previews to stored attachment paths rather than letting a
     /// URL or an unrelated disk path name an image with the same basename.

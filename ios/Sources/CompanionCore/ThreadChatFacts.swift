@@ -50,6 +50,8 @@ public enum ThreadChatFacts {
         threadID: String?,
         threadTitle: String?,
         bot: Bot?,
+        room: Room? = nil,
+        roomBots: [Bot] = [],
         driverKinds: [String: String],
         usesNativeMacEngine: Bool = false,
         sending: SendAvailability
@@ -79,9 +81,85 @@ public enum ThreadChatFacts {
             ("Configured Model", selection?.model),
             ("Configured Engine", engine)
         ]
-        return fields.compactMap { label, value in
+        var rows = fields.compactMap { label, value in
             cleaned(value).map { Row(label: label, value: $0) }
         }
+        if let threadID {
+            rows.append(contentsOf: roomDetails(room: room, bots: roomBots, threadID: threadID))
+        }
+        return rows
+    }
+
+    /// Describes configured Room membership and fallback reply policy. These
+    /// are configuration facts; explicit mentions and @everyone can override
+    /// the fallback when a message is sent.
+    static func roomDetails(room: Room?, bots: [Bot], threadID: String) -> [Row] {
+        guard let room, !threadID.isEmpty else { return [] }
+        // The active task also appears in the server's task list. Only
+        // repeated records in that list make its identity ambiguous.
+        let matchingTasks = room.tasks?.filter { $0.threadId.utf8.elementsEqual(threadID.utf8) }.count ?? 0
+        guard matchingTasks <= 1, matchingTasks == 1 || room.threadId.utf8.elementsEqual(threadID.utf8) else { return [] }
+
+        let memberIDs = room.memberIds
+        let uniqueMemberIDs = uniqueUTF8(memberIDs)
+        guard uniqueMemberIDs.count == memberIDs.count else {
+            return [
+                Row(label: "Current Room Members", value: "Unavailable (duplicate membership)"),
+                Row(label: "Current Default Reply Policy", value: "Unavailable (duplicate membership)")
+            ]
+        }
+
+        let byID = Dictionary(grouping: bots, by: { Data($0.id.utf8) })
+        let resolved = uniqueMemberIDs.map { id -> String? in
+            guard !id.isEmpty, let matches = byID[Data(id.utf8)], matches.count == 1 else { return nil }
+            return cleaned(matches[0].name)
+        }
+        let displayLimit = 6
+        let foldedNames = resolved.compactMap { $0.map(normalizedMemberName) }
+        let nameCounts = Dictionary(grouping: foldedNames, by: { $0 }).mapValues(\.count)
+        var names = resolved.prefix(displayLimit).map { member in
+            guard let name = member else { return "Unavailable member" }
+            let key = normalizedMemberName(name)
+            return nameCounts[key, default: 0] > 1 ? "Ambiguous member name" : name
+        }
+        if resolved.count > displayLimit { names.append("+\(resolved.count - displayLimit) more") }
+        let membersValue = names.isEmpty ? "None configured" : names.joined(separator: ", ")
+
+        let reply: String
+        switch room.defaultResponder.kind {
+        case "everyone":
+            reply = "Everyone (available members)"
+        case "member", "agent":
+            guard let id = room.defaultResponder.botId,
+                  let index = uniqueMemberIDs.firstIndex(where: { $0.utf8.elementsEqual(id.utf8) }) else {
+                reply = "Unavailable configured member"
+                break
+            }
+            if let name = resolved[index] {
+                reply = nameCounts[normalizedMemberName(name), default: 0] == 1
+                    ? "\(name) (when available)"
+                    : "Ambiguous configured member"
+            } else {
+                reply = "Unavailable configured member"
+            }
+        case "mentions":
+            reply = "Mentioned available members"
+        default:
+            reply = "Unrecognized reply configuration"
+        }
+        return [
+            Row(label: "Current Room Members", value: membersValue),
+            Row(label: "Current Default Reply Policy", value: reply)
+        ]
+    }
+
+    private static func uniqueUTF8(_ values: [String]) -> [String] {
+        var seen = Set<Data>()
+        return values.filter { seen.insert(Data($0.utf8)).inserted }
+    }
+
+    private static func normalizedMemberName(_ name: String) -> String {
+        name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
 
     private static func safeHostName(_ value: String?) -> String? {

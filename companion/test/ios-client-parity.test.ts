@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { bypassCoverageNote } from "../../shared/bypass-coverage.ts";
+import { CODE_FILE_EXTENSIONS } from "../../shared/code-file.ts";
 import { COMPANION_PROFILE_PATCH_FIELDS as sharedProfileFields } from "../../shared/cross-platform-profile-settings.ts";
 import { COMPANION_PROFILE_PATCH_FIELDS, denyReason } from "../src/routes.ts";
 
@@ -39,6 +40,13 @@ function clientRoutes(): Array<{ method: string; path: string }> {
 }
 
 describe("the native client against the allowlist", () => {
+  it("offers the same inert source file extensions as the harness", () => {
+    const declaration = read("ChatAttachments.swift").match(/let sourceExtensions: Set<String> = \[([^\]]+)\]/);
+    expect(declaration).not.toBeNull();
+    const extensions = [...(declaration?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((match) => "." + match[1]);
+    expect(extensions.sort()).toEqual([...CODE_FILE_EXTENSIONS].sort());
+  });
+
   it("finds the routes it is meant to check", () => {
     // A guard that matched nothing would pass forever.
     const routes = clientRoutes();
@@ -83,7 +91,7 @@ describe("the routes only the Mac window builds", () => {
   // The team library, the file exports and the side question remain
   // computer-only. The shared transport takes a path but the paired phone
   // builds none of these calls.
-  const macFiles = ["MacFileExports.swift", "MacResourceTriggers.swift", "MacTeamImport.swift", "MacWebhooks.swift", "SideQuestion.swift"];
+  const macFiles = ["MacConversationSteps.swift", "MacFileExports.swift", "MacResourceTriggers.swift", "MacTeamImport.swift", "MacWebhooks.swift", "SideQuestion.swift"];
 
   /** Whether a Swift source is wrapped, whole, in a macOS-only condition. */
   const compiledOnMacOnly = (source: string) =>
@@ -107,6 +115,8 @@ describe("the routes only the Mac window builds", () => {
     // A guard that matched nothing would pass forever.
     const routes = macFiles.flatMap(macOnlyRoutes);
     expect(routes).toEqual(expect.arrayContaining([
+      { method: "GET", path: "/api/threads/1/events" },
+      { method: "GET", path: "/api/threads/1/items/1/io" },
       { method: "POST", path: "/api/teams/export" },
       { method: "GET", path: "/api/transcripts/export" },
       { method: "POST", path: "/api/teams/preview" },
