@@ -49,6 +49,22 @@ final class MacQueuedSendActionsTests: XCTestCase {
         XCTAssertNil(MacQueuedSendTarget(conversation: try conversation(), entry: unconfirmed))
     }
 
+    func testFileOnlyQueueLabelsDoNotExposeWireTagsOrDependOnACaption() throws {
+        let file = PendingChatAttachment(name: "private/Report.txt", mime: "text/plain", data: Data([1]))
+        var row = QueuedSend(queueId: "file-only", text: "", attachments: [file])
+        XCTAssertEqual(MacQueuedSendReview.rowLabel(for: row), "1 attachment")
+        row.text = "<attached-file path=\"/private/Report.txt\" />"
+        row.rawText = " \n\t"
+        row.attachments.append(.init(name: "Notes.txt", mime: "text/plain", data: Data([2])))
+        XCTAssertEqual(MacQueuedSendReview.rowLabel(for: row), "2 attachments")
+        row.rawText = "\n  A literal [link](https://fixture.invalid)"
+        XCTAssertEqual(MacQueuedSendReview.rowLabel(for: row), "A literal [link](https://fixture.invalid)")
+        let target = try conversation(.room("room-a"))
+        let review = try XCTUnwrap(MacQueuedSendReview(conversation: target, entry: row))
+        XCTAssertEqual(review.text, row.rawText)
+        XCTAssertEqual(review.attachmentDisplayNames, ["Report.txt", "Notes.txt"])
+    }
+
     func testReviewKeepsFullDraftAndOnlyAttachmentDisplayNames() throws {
         let body = String(repeating: "Review this paragraph. 📝\n", count: 250)
             + "[A literal link](https://fixture.invalid)\nEnd of message.\n"
