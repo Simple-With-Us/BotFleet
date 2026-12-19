@@ -2434,7 +2434,8 @@ final class Session: ObservableObject {
         }
         return await submitPendingSend(
             text, to: .bot(bot), threadId: target.threadID, localId: localId, rawText: text,
-            attachments: [selection], nativeTextFile: file, client: client, routeGeneration: chatRouteGeneration
+            attachments: [selection], nativeFile: (file, target, rejected),
+            client: client, routeGeneration: chatRouteGeneration
         )
     }
 
@@ -2587,23 +2588,37 @@ final class Session: ObservableObject {
         localId: String,
         rawText: String,
         attachments: [PendingChatAttachment],
-        nativeTextFile: NativePairedTextFile? = nil,
+        nativeFile: (file: NativePairedTextFile, target: TranscriptTarget, rejected: RejectedSendDraft)? = nil,
         recording: IncomingRecording? = nil,
         draftRecording: (data: Data, transcript: String)? = nil,
         busyDelivery: String? = nil,
         client: CompanionClient,
         routeGeneration: Int
     ) async -> MessageSendOutcome {
+        // No request has left the phone yet.  Preserve a cleared file and
+        // caption on the original pairing even if the visible route changed.
+        func rejectBeforeSubmission() -> MessageSendOutcome {
+            if let nativeFile {
+                rememberRejectedDraft(nativeFile.rejected, in: SendDestination(nativeFile.target))
+            }
+            return MessageSendOutcome(ok: false, clientNonce: localId)
+        }
         if nativeChatTextOnly == nil { await waitBrieflyForChatCapabilities(on: routeGeneration) }
         guard checkChatRoute(routeGeneration),
               let target = transcriptTarget(for: chat, threadID: threadId),
               target.route.authority.pairing.id == client.connection.id else {
-            return MessageSendOutcome(ok: false, clientNonce: localId)
+            return rejectBeforeSubmission()
         }
         guard let nativeChatTextOnly else {
             actionError = "Wait for the connection before sending your message."
-            return MessageSendOutcome(ok: false, clientNonce: localId)
+            return rejectBeforeSubmission()
         }
+        if let nativeFile {
+            guard nativeChatTextOnly, target.route == nativeFile.target.route,
+                  SendDestination(target) == SendDestination(nativeFile.target),
+                  nativeTextFileBot(in: nativeFile.target) != nil else { return rejectBeforeSubmission() }
+        }
+        let nativeTextFile = nativeFile?.file
         // Native hosts already store this request ID as the message ID and
         // strictly decode the original body. Node accepts a separate receipt.
         let clientNonce = nativeChatTextOnly ? nil : localId
@@ -2678,11 +2693,8 @@ final class Session: ObservableObject {
             withOriginSendState(origin.pairing) { state in
                 state.cancelPendingQueued(threadId: threadId, queueId: localId)
             }
-            if nativeTextFile != nil, let selection = attachments.first {
-                rememberRejectedDraft(
-                    RejectedSendDraft(id: localId, text: rawText, attachments: [], recording: nil, nativeTextFile: selection),
-                    in: origin
-                )
+            if let nativeFile {
+                rememberRejectedDraft(nativeFile.rejected, in: SendDestination(nativeFile.target))
             }
             if isCurrentTranscriptRoute(target.route) {
                 if apiError?.isUnauthorized == true {

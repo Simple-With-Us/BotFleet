@@ -1,6 +1,11 @@
 import Foundation
 import Testing
 @testable import CompanionCore
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 @Suite(.serialized)
 struct NativePairedTextFileClientTests {
@@ -36,6 +41,71 @@ struct NativePairedTextFileClientTests {
             let selection = PendingChatAttachment(name: name, mime: mime, data: fileData)
             #expect(NativePairedTextFile(selection: selection) == nil)
         }
+    }
+
+    @Test func readsRegularFilesUpToTheLimit() throws {
+        let directory = try fixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("notes.txt")
+        try fileData.write(to: file)
+        #expect(try NativePairedTextFile.readSelectedFile(at: file) == fileData)
+
+        let atLimit = Data(repeating: 65, count: NativePairedTextFile.maxBytes)
+        try atLimit.write(to: file)
+        #expect(try NativePairedTextFile.readSelectedFile(at: file) == atLimit)
+
+        try (atLimit + Data([65])).write(to: file)
+        let rejection = #expect(throws: CocoaError.self) {
+            _ = try NativePairedTextFile.readSelectedFile(at: file)
+        }
+        #expect(rejection?.code == .fileReadTooLarge)
+    }
+
+    @Test func refusesLinksAndSpecialFiles() throws {
+        let files = FileManager.default
+        let directory = try fixtureDirectory()
+        defer { try? files.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("notes.txt")
+        let symlink = directory.appendingPathComponent("symlink.txt")
+        let hardLink = directory.appendingPathComponent("hardlink.txt")
+        let fifo = directory.appendingPathComponent("fifo.txt")
+        try fileData.write(to: file)
+        try files.createSymbolicLink(at: symlink, withDestinationURL: file)
+        let symlinkRejection = #expect(throws: CocoaError.self) {
+            _ = try NativePairedTextFile.readSelectedFile(at: symlink)
+        }
+        #expect(symlinkRejection?.code == .fileReadUnknown)
+
+        try files.linkItem(at: file, to: hardLink)
+        try #require(mkfifo(fifo.path, 0o600) == 0)
+        for candidate in [file, hardLink, fifo, directory] {
+            let rejection = #expect(throws: CocoaError.self) {
+                _ = try NativePairedTextFile.readSelectedFile(at: candidate)
+            }
+            #expect(rejection?.code == .fileReadUnknown)
+        }
+    }
+
+    @Test func refusesAChangedSelectionAfterReading() throws {
+        let files = FileManager.default
+        let directory = try fixtureDirectory()
+        defer { try? files.removeItem(at: directory) }
+        let selected = directory.appendingPathComponent("selected", isDirectory: true)
+        let moved = directory.appendingPathComponent("moved", isDirectory: true)
+        let file = selected.appendingPathComponent("notes.txt")
+        let replacementData = Data(repeating: 65, count: fileData.count)
+        try files.createDirectory(at: selected, withIntermediateDirectories: false)
+        try fileData.write(to: file)
+
+        let rejection = #expect(throws: CocoaError.self) {
+            _ = try NativePairedTextFile.readSelectedFile(at: file) {
+                try files.moveItem(at: selected, to: moved)
+                try files.createDirectory(at: selected, withIntermediateDirectories: false)
+                try replacementData.write(to: file)
+            }
+        }
+        #expect(rejection?.code == .fileReadUnknown)
+        #expect(try Data(contentsOf: file) == replacementData)
     }
 
     @Test func readsOptInFromTheRosterAndDefaultsToFalse() async throws {
@@ -140,6 +210,12 @@ struct NativePairedTextFileClientTests {
             token: "fixture-only", session: session
         )
         return (client, session)
+    }
+
+    private func fixtureDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        return directory
     }
 }
 
