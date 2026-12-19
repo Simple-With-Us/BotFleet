@@ -36,6 +36,32 @@ struct MacComposerCommandsTests {
         #expect(MacNewConversationCommand.evaluate(ready, isAvailable: true, isBusy: false, hasMessages: false) == .empty)
     }
 
+    @Test func newConversationWaitsForAPendingDropBeforeCheckingHistory() throws {
+        let (original, target, ready) = submission()
+        var drafts = original
+        let visit = UUID()
+        let ticket = try #require(drafts.beginImport(to: target, whileCurrent: target))
+        let importing = drafts.submission(to: target)
+
+        #expect(importing.attachments.isEmpty)
+        #expect(!importing.matchesDraft(of: ready))
+        #expect(MacNewConversationCommand.evaluate(importing, isAvailable: true, isBusy: false, hasMessages: true) == .importing)
+        #expect(!MacNewConversationCommand.importing.canSubmit)
+        #expect(MacNewConversationCommand.Check(submission: importing, navigation: visit) == nil)
+
+        drafts.finishImport(ticket)
+        let emptyDrop = drafts.submission(to: target)
+        #expect(MacNewConversationCommand.Check(submission: emptyDrop, navigation: visit) != nil)
+        #expect(MacNewConversationCommand.evaluate(emptyDrop, isAvailable: true, isBusy: false, hasMessages: true) == .ready)
+
+        let fileDrop = try #require(drafts.beginImport(to: target, whileCurrent: target))
+        drafts.update(target, whileCurrent: target) { $0.attachments = [file("notes.txt")] }
+        drafts.finishImport(fileDrop)
+        let attached = drafts.submission(to: target)
+        #expect(MacNewConversationCommand.evaluate(attached, isAvailable: true, isBusy: false, hasMessages: true) == .attachments)
+        #expect(MacNewConversationCommand.Check(submission: attached, navigation: visit) == nil)
+    }
+
     @Test func newConversationCommandMatchesOnlyTheExactNativeBotCommand() {
         for text in ["/new please", "/newthing", "say /new", "'/new'", "/new\nmore", "", " /new /new"] {
             let (_, _, candidate) = submission(text)

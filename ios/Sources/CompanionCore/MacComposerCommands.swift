@@ -2,7 +2,7 @@ import Foundation
 
 /// A standalone Mac has no server command parser to handle a typed /new.
 public enum MacNewConversationCommand: Equatable, Sendable {
-    case checking, ready, attachments, unavailable, readFailed, busy, empty
+    case checking, ready, importing, attachments, unavailable, readFailed, busy, empty
 
     /// A delayed read must still describe the same visit and exact draft.
     public struct Check: Equatable, Sendable {
@@ -10,7 +10,8 @@ public enum MacNewConversationCommand: Equatable, Sendable {
         let navigation: UUID
 
         public init?(submission: MacComposerSubmission, navigation: UUID) {
-            guard submission.matchesDraft(of: submission), submission.attachments.isEmpty,
+            guard submission.matchesDraft(of: submission), !submission.hasPendingAttachmentImport,
+                  submission.attachments.isEmpty,
                   MacNewConversationCommand.matches(submission.text, for: submission.target) else { return nil }
             self.submission = submission
             self.navigation = navigation
@@ -45,6 +46,7 @@ public enum MacNewConversationCommand: Equatable, Sendable {
         _ submission: MacComposerSubmission, isAvailable: Bool, isBusy: Bool, hasMessages: Bool?
     ) -> Self? {
         guard matches(submission.text, for: submission.target) else { return nil }
+        guard !submission.hasPendingAttachmentImport else { return .importing }
         guard submission.attachments.isEmpty else { return .attachments }
         guard isAvailable else { return .unavailable }
         guard !isBusy else { return .busy }
@@ -56,6 +58,7 @@ public enum MacNewConversationCommand: Equatable, Sendable {
         switch self {
         case .checking: return "Checking this conversation…"
         case .ready: return "Start a new conversation with this bot and keep the current one in history."
+        case .importing: return "Wait for the files to finish loading before starting a new conversation."
         case .attachments: return "Remove attachments before starting a new conversation."
         case .unavailable: return "Choose a connected, writable bot conversation on This Mac."
         case .readFailed: return "Couldn’t read this conversation.\u{00A0} Try checking again."
