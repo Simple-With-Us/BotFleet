@@ -580,6 +580,133 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["Earlier point", "More recent point"])
     }
 
+    private func localRoomReply(
+        fixture: Fixture
+    ) async throws -> (chat: NativeDesktopChat, room: Room, state: CompanionState, request: NativeMacReplyRequest) {
+        try await fixture.register("bot-a", thread: "thread-a")
+        try await fixture.register("bot-b", thread: "thread-b")
+        let chat = fixture.chat(registered: ["bot-a", "bot-b"])
+        _ = try await chat.start()
+        let room = try await chat.createRoom(MacNewRoomForm.submission(
+            name: "Reply Fixture", roster: ["bot-a", "bot-b"], members: ["bot-a", "bot-b"],
+            responderKind: "everyone", leadBotId: "", cwd: "", bulletin: ""
+        ))
+        let quoteText = "@everyone Earlier point"
+        let initialRound = try await chat.send(roomId: room.id, threadId: room.threadId, text: quoteText)
+        for await _ in initialRound.frames {}
+        #expect(await fixture.engine.inputs.map(\.botId) == ["bot-a", "bot-b"])
+
+        var state = CompanionState()
+        state.hydrate(try await chat.start().snapshot.fleet)
+        let currentRoom = try #require(state.room(forThread: room.threadId))
+        let rows = state.transcript(forThread: room.threadId)
+        let source = try #require(rows.first { $0.role == .user && $0.text == quoteText })
+        let leaf = try #require(rows.first { $0.from?.botId == "bot-b" })
+        let reply = try #require(NativeMessageReply.Index(room: currentRoom, state: state).target(for: source))
+        #expect(reply.sourceID == source.id)
+        #expect(reply.leafID == leaf.id)
+        let request = try #require(NativeMacReplyRequest(
+            reply: reply, text: "@bot-b Follow up", requestID: UUID().uuidString
+        ))
+        return (chat, currentRoom, state, request)
+    }
+
+    @Test("A local Room reply routes its authored mention and persists its quote and parent")
+    func nativeRoomReplySeparatesPromptAndReceipt() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        let (chat, room, _, request) = try await localRoomReply(fixture: fixture)
+        #expect(try await !chat.hasStoredNativeMacReply(request))
+
+        let round = try #require(try await chat.sendFromMacWindow(roomReply: request, expectedRoom: room))
+        var sent: Message?
+        for await frame in round.frames {
+            if case .message(let threadId, let message) = frame, message.id == request.messageID {
+                #expect(threadId == room.threadId)
+                sent = message
+            }
+        }
+        let inputs = await fixture.engine.inputs
+        #expect(inputs.map(\.botId) == ["bot-a", "bot-b", "bot-b"])
+        let prompt = try #require(inputs.last?.prompt)
+        #expect(prompt.contains(request.prompt))
+        #expect(request.prompt.contains("> @everyone Earlier point"))
+        #expect(try await chat.hasStoredNativeMacReply(request))
+
+        let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
+        let record = try #require(try await reopened.loadMessage(id: request.messageID))
+        #expect(record.content == request.text)
+        let projected = try await NativeDesktopFleetSource(database: reopened).snapshot()
+        let rows = try #require(projected.fleet.groups.first { $0.id == room.id }?.messages)
+        let stored = try #require(rows.first { $0.id == request.messageID })
+        #expect(stored.text == request.text)
+        #expect(stored.replyToId == request.reply.sourceID)
+        #expect(stored.clientNonce == request.requestID)
+        #expect(stored.parentId == request.reply.leafID)
+        #expect(sent == stored)
+        #expect(rows.count == 5)
+        #expect(try await reopened.hasStoredNativeMacReply(request))
+
+        // A later speaker can be more than a page away from the original request.
+        let bot = try #require(projected.fleet.bots.first)
+        var longAnswer = Message(id: "long-answer", role: .bot, kind: .text, at: 5)
+        longAnswer.text = String(repeating: "x", count: 128 * 1024)
+        for history in [[longAnswer], [stored, longAnswer]] {
+            let laterPrompt = NativeRoomRouting.prompt(
+                room: room, speaker: bot, members: projected.fleet.bots, history: history, linkedReply: request
+            )
+            #expect(laterPrompt.components(separatedBy: request.prompt).count == 2)
+            #expect(!laterPrompt.contains(String(repeating: "x", count: 100)))
+        }
+
+        let retry = try await chat.sendFromMacWindow(roomReply: request, expectedRoom: room)
+        #expect(retry == nil)
+        let changedText = try #require(NativeMacReplyRequest(
+            reply: request.reply, text: "@bot-a Follow up", requestID: request.requestID
+        ))
+        await #expect(throws: (any Error).self) {
+            _ = try await chat.sendFromMacWindow(roomReply: changedText, expectedRoom: room)
+        }
+        #expect(try await !chat.hasStoredNativeMacReply(changedText))
+        #expect(await fixture.engine.inputs == inputs)
+        #expect(try await reopened.loadRecentMessages(forThread: room.threadId).messages.count == rows.count)
+    }
+
+    enum RoomReplyChange: CaseIterable, Sendable {
+        case audience, source, leaf
+    }
+
+    @Test("A stale local Room reply leaves no transcript row or provider call", arguments: RoomReplyChange.allCases)
+    func nativeRoomReplyRejectsChangedConversation(change: RoomReplyChange) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let (chat, room, state, request) = try await localRoomReply(fixture: fixture)
+        switch change {
+        case .audience:
+            let remaining = try #require(state.bot("bot-a"))
+            _ = try await chat.changeRoomMembers(
+                room, members: [remaining], responder: room.defaultResponder, bulletin: room.bulletin
+            )
+        case .source:
+            let source = try #require(try await fixture.database.loadMessage(id: request.reply.sourceID))
+            _ = try await fixture.database.saveNativeRoomMessage(.init(
+                id: source.id, threadId: source.threadId, role: source.role, content: "Changed source",
+                createdAt: source.createdAt, metadataJSON: source.metadataJSON
+            ), roomId: room.id)
+        case .leaf:
+            let newRound = try await chat.send(roomId: room.id, threadId: room.threadId, text: "Later point")
+            for await _ in newRound.frames {}
+        }
+        let before = try await fixture.database.loadRecentMessages(forThread: room.threadId).messages
+        let inputs = await fixture.engine.inputs
+        await #expect(throws: (any Error).self) {
+            _ = try await chat.sendFromMacWindow(roomReply: request, expectedRoom: room)
+        }
+        #expect(try await fixture.database.loadRecentMessages(forThread: room.threadId).messages == before)
+        #expect(try await !chat.hasStoredNativeMacReply(request))
+        #expect(await fixture.engine.inputs == inputs)
+    }
+
     @Test("Only the active Mac window generation can stop its quoted reply")
     func nativeReplyStopUsesTheWindowGeneration() async throws {
         let fixture = try await makeFixture()
