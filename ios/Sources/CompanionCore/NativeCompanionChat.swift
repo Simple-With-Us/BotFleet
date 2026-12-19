@@ -67,7 +67,7 @@ actor NativeCompanionChat {
     }
 
     enum Failure: Error, Equatable, Sendable {
-        case invalidPrompt, invalidRequestID, missingConversation, unavailable, busy, conflict
+        case invalidPrompt, invalidRequestID, missingConversation, unavailable, busy, conflict, fileNotAccepted
     }
 
     enum Event: Sendable {
@@ -182,7 +182,7 @@ actor NativeCompanionChat {
 
     func submit(
         _ destination: Destination, text: String, requestID: String, deviceID: String,
-        authorization: NativeApprovalAuthorization? = nil, textFile: NativePairedTextFile? = nil
+        authorization: NativeApprovalAuthorization? = nil, textFile: NativePairedFileSubmission? = nil
     ) async throws -> Receipt {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !prompt.utf8.contains(0) else { throw Failure.invalidPrompt }
@@ -209,7 +209,7 @@ actor NativeCompanionChat {
         let messageId = requestID
         if let pending = admissions[admissionKey] {
             guard pending.destination == destination, pending.text.utf8.elementsEqual(prompt.utf8),
-                  pending.fileBytes == textFile?.data else {
+                  pending.fileBytes == textFile?.file.data else {
                 throw Failure.conflict
             }
             return try await pending.task.value
@@ -222,7 +222,7 @@ actor NativeCompanionChat {
                 deviceID: Data(deviceID.utf8), authorization: authorization, textFile: textFile
             )
         }
-        admissions[admissionKey] = Admission(destination: destination, text: prompt, fileBytes: textFile?.data, task: task)
+        admissions[admissionKey] = Admission(destination: destination, text: prompt, fileBytes: textFile?.file.data, task: task)
         defer { admissions.removeValue(forKey: admissionKey) }
         return try await task.value
     }
@@ -443,7 +443,7 @@ actor NativeCompanionChat {
 
     private func admit(
         _ destination: Destination, text: String, messageId: String, admissionKey: String,
-        deviceID: Data, authorization: NativeApprovalAuthorization?, textFile: NativePairedTextFile?
+        deviceID: Data, authorization: NativeApprovalAuthorization?, textFile: NativePairedFileSubmission?
     ) async throws -> Receipt {
         let threadId = destination.threadId
         let owned = try await validate(destination)
@@ -457,7 +457,7 @@ actor NativeCompanionChat {
         if let textFile {
             guard case .bot(let bot) = owned, let authorization,
                   let store = await database.nativeMacQueueAttachmentStore() else { throw Failure.unavailable }
-            storedKey = admissionKey + "-file-" + SHA256.hash(data: textFile.data).map { String(format: "%02x", $0) }.joined()
+            storedKey = admissionKey + "-file-" + SHA256.hash(data: textFile.file.data).map { String(format: "%02x", $0) }.joined()
             let plan = store.planPairedFile(textFile, botID: bot.id, authorization: authorization)
             pairedFile = plan
             prompt = plan.compose(text)
@@ -516,6 +516,19 @@ actor NativeCompanionChat {
             if turns[key]?.generation == generation {
                 turns.removeValue(forKey: key)
                 publish(.busy(destination, false))
+            }
+            if let pairedFile {
+                // A failed dispatcher can lose its receipt after commit.
+                // Fence any late claim before checking SQLite. Never invite
+                // a retry unless the request is provably absent.
+                pairedFile.admission.invalidate()
+                if let prior = try await acceptedReceipt(
+                    receipt, text: text, admissionKey: storedKey, pairedFile: pairedFile
+                ) { return prior }
+                guard pairedFile.authorization.isAuthorized, pairedFile.listener.isAuthorized else {
+                    throw Failure.unavailable
+                }
+                throw Failure.fileNotAccepted
             }
             if let error = error as? NativeDesktopChatError, case .turnAlreadyActive = error { throw Failure.busy }
             if case .protocolError(code: "duplicate_user_message_id", message: _)? = error as? EngineDriverError {

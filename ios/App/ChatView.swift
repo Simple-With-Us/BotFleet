@@ -532,6 +532,14 @@ struct ChatView: View {
             recordingCapabilityTask?.cancel()
             if dictation.isStarting || dictation.isListening { dictation.stop() }
         }
+        .onChange(of: fileDraftMoved) { _, moved in
+            guard moved, let file = nativeFileDraft, fileDraftMoved else { return }
+            // This local caption and file belong to the previous composer.
+            // A removed pairing cannot reclaim either from the session.
+            session.parkFileDraft(file.selection, text: draft, from: file.origin)
+            nativeFileDraft = nil
+            draft = ""
+        }
         .onChange(of: session.chatDraftRecoveryGeneration) { _, generation in
             if !pendingAttachments.isEmpty, pendingAttachmentsGeneration != generation { clearPendingAttachments() }
         }
@@ -1776,8 +1784,14 @@ struct ChatView: View {
         return session.nativeTextFileTarget(for: current, threadID: displayedThreadId)
     }
 
+    private var fileDraftMoved: Bool {
+        guard let file = nativeFileDraft else { return false }
+        return !session.ownsFileDraft(file.origin, for: current, threadID: displayedThreadId)
+    }
+
     private func sendTarget(for file: NativeFileDraft) -> Session.TranscriptTarget? {
-        guard session.isCurrentSendDestination(file.origin, for: current, threadID: displayedThreadId) else { return nil }
+        guard session.ownsFileDraft(file.origin, for: current, threadID: displayedThreadId),
+              session.isCurrentSendDestination(file.origin, for: current, threadID: displayedThreadId) else { return nil }
         return nativeTextFileTarget
     }
 
@@ -1957,6 +1971,7 @@ struct ChatView: View {
                 guard isChatVisible, draft.isEmpty, nativeFileDraft == nil, !readingNativeFile,
                       pendingAttachments.isEmpty, !dictation.isListening, !dictation.isStarting,
                       dictation.recordedWAV == nil,
+                      session.ownsFileDraft(nativeFile.origin, for: current, threadID: displayedThreadId),
                       session.isCurrentSendDestination(nativeFile.origin, for: current, threadID: threadId),
                       session.takeRejectedSendDraft(outcome.clientNonce, for: current, threadID: threadId) != nil
                 else { return outcome.ok }
@@ -2241,7 +2256,7 @@ struct ChatView: View {
                 .padding(.horizontal, 4)
             }
 
-            let composerAttachments = pendingAttachments + (nativeFileDraft.map { [$0.selection] } ?? [])
+            let composerAttachments = pendingAttachments + (fileDraftMoved ? [] : nativeFileDraft.map { [$0.selection] } ?? [])
             if !composerAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {

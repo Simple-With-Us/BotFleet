@@ -470,6 +470,57 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["hello"])
     }
 
+    @Test("A paired text file is committed before the desktop engine begins", .timeLimit(.minutes(1)))
+    func pairedTextFileCommitsBeforeDispatch() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.base.path)
+        let botID = "bot-a"
+        let threadID = "thread-a"
+        let requestID = "paired-file-dispatch"
+        let text = "Review the attachment"
+        let bytes = Data("Cafe\u{301}\r\n\t🧪\n".utf8)
+        let file = try #require(NativePairedTextFile(data: bytes))
+        let directory = fixture.base.resolvingSymlinksInPath().appendingPathComponent("attachments", isDirectory: true)
+        let reader = try DatabaseService(
+            path: fixture.base.appendingPathComponent("native.sqlite").path,
+            createSchemaIfNeeded: false
+        )
+        try await fixture.register(botID, thread: threadID)
+        await fixture.engine.inspectTurns { input in
+            let stored = try #require(try await reader.loadMessage(id: requestID))
+            #expect(stored.threadId == threadID && stored.role == "user" && stored.kind == "text")
+            #expect(NativePairedPromptOwner.recordedKey(in: stored) != nil)
+            #expect(input.botId == botID && input.threadId == threadID)
+            #expect(input.prompt.utf8.elementsEqual(stored.content.utf8))
+            let attachment = ChatAttachments.split(stored.content)
+            #expect(attachment.display == text && attachment.images.isEmpty && attachment.files.count == 1)
+            let url = URL(fileURLWithPath: try #require(attachment.files.first))
+            #expect(url.deletingLastPathComponent().resolvingSymlinksInPath().path == directory.path)
+            #expect(url.pathExtension == "txt")
+            #expect(UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil)
+            #expect(try Data(contentsOf: url) == bytes)
+        }
+
+        let broker = fixture.chat(registered: [botID]).makeCompanionChat()
+        let events = await broker.events()
+        let receipt = try await broker.submit(
+            .bot(id: botID, threadId: threadID), text: text, requestID: requestID, deviceID: "fixture-phone",
+            authorization: NativeApprovalAuthorization(),
+            textFile: .init(file: file, listener: NativeApprovalAuthorization())
+        )
+        #expect(receipt.threadId == threadID && receipt.messageId == requestID)
+        var terminal: String?
+        for await update in events {
+            guard case .frame(.runtime(let event)) = update, event.threadId == threadID,
+                  ["turn.completed", "turn.failed", "turn.aborted"].contains(event.type) else { continue }
+            terminal = event.type
+            break
+        }
+        #expect(terminal == "turn.completed")
+        #expect(await fixture.engine.inputs.count == 1)
+    }
+
     #if os(macOS)
     @Test("A standalone Mac sends only its saved attachment paths to the exact native thread")
     func macWindowAttachmentPromptStaysInItsOwnConversation() async throws {
@@ -1822,7 +1873,14 @@ private actor ChatFixtureEngine: EngineDriver {
 
     func holdReplies() { holdsReplies = true }
 
+    private var turnInspector: (@Sendable (TurnInput) async throws -> Void)?
+
+    func inspectTurns(_ inspect: @escaping @Sendable (TurnInput) async throws -> Void) {
+        turnInspector = inspect
+    }
+
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        try await turnInspector?(input)
         inputs.append(input)
         let scope = NativeCodexPresetScope.current
         boundPresets.append(scope?.matches(input) == true && scope?.generation != nil && scope?.attempt != nil)

@@ -1829,6 +1829,40 @@ struct NativeCompanionPairingContractTests {
         #expect(try Self.textFileNames(in: directory) == [file.lastPathComponent])
     }
 
+    @Test("Blocked file publication rolls back the insert and allows an explicit same-ID retry")
+    func pairedTextFilePublicationFailure() async throws {
+        let directory = try Self.makeTextFileDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = try DatabaseService(path: directory.appendingPathComponent("fixture.sqlite").path)
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        let driver = PairedTextFileDriver(database: db)
+        let broker = await driver.makeBroker()
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        try #require(await server.bindPairedChat(broker, for: db))
+        let device = try await Self.pairTextFileDevice(server)
+        let bytes = Data("Save these bytes".utf8)
+        let body = try Self.textFileBody(bytes: bytes)
+        let blocker = directory.appendingPathComponent("attachments")
+        let sentinel = Data("Other file".utf8)
+        try sentinel.write(to: blocker, options: .withoutOverwriting)
+        let refusal = await Self.postTextFile(server, body: body, headers: device.headers)
+        #expect(refusal.statusCode == 409)
+        #expect(try Data(contentsOf: blocker) == sentinel)
+        #expect(try await db.loadMessage(id: "file-request") == nil)
+        #expect(await driver.prompts.isEmpty)
+        try FileManager.default.removeItem(at: blocker)
+        let retried = await Self.postTextFile(server, body: body, headers: device.headers)
+        await driver.finish()
+        try #require(retried.statusCode == 200)
+        #expect(await driver.attempts == 2)
+        let prompt = try #require(try await db.loadMessage(id: "file-request"))
+        #expect(await driver.prompts == [prompt.content])
+        let file = URL(fileURLWithPath: try #require(ChatAttachments.split(prompt.content).files.first))
+        #expect(try Data(contentsOf: file) == bytes)
+        #expect(try Self.textFileNames(in: directory) == [file.lastPathComponent])
+    }
+
     @Test("Rejected paired text file submissions leave no attachment or prompt")
     func rejectsNativeTextFileSendsWithoutPersisting() async throws {
         let directory = try Self.makeTextFileDirectory()
@@ -1882,7 +1916,7 @@ struct NativeCompanionPairingContractTests {
         #expect(await driver.attempts == 0)
 
         await driver.failNext()
-        #expect(await Self.postTextFile(server, body: valid, headers: device.headers).statusCode == 503)
+        #expect(await Self.postTextFile(server, body: valid, headers: device.headers).statusCode == 409)
         #expect(await driver.attempts == 1)
         #expect(await driver.prompts.isEmpty)
         #expect(await broker.generation(for: .bot(id: "bot-a", threadId: "thread-a")) == nil)
@@ -1908,6 +1942,96 @@ struct NativeCompanionPairingContractTests {
         #expect(try await db.loadRecentMessages(forThread: "thread-a").messages.isEmpty)
         #expect(try await db.loadRecentMessages(forThread: "thread-retained").messages.isEmpty)
         #expect(try Self.textFileNames(in: directory).isEmpty)
+    }
+
+    @Test("Replacing the paired listener retires a suspended text file send", .timeLimit(.minutes(1)))
+    func replacingListenerRetiresPendingTextFileSend() async throws {
+        let directory = try Self.makeTextFileDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = try DatabaseService(path: directory.appendingPathComponent("fixture.sqlite").path)
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        let driver = PairedTextFileDriver(database: db)
+        let broker = await driver.makeBroker()
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        try #require(await server.bindPairedChat(broker, for: db))
+        let device = try await Self.pairTextFileDevice(server)
+        let staleBody = try Self.textFileBody(bytes: Data("Old listener file".utf8), requestID: "old-listener")
+        let freshBytes = Data("Current listener file".utf8)
+        let freshBody = try Self.textFileBody(bytes: freshBytes, requestID: "new-listener")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        do {
+            let oldPort = try #require(try await server.startListening(port: 0))
+            let oldGeneration = try #require(await server.activeListenerGeneration)
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            await driver.pauseNextAdmission(until: gate)
+            let pending = Task {
+                try await Self.postChatFixture(
+                    session, port: oldPort, token: device.token, path: Self.textFilePath,
+                    body: String(decoding: staleBody, as: UTF8.self)
+                )
+            }
+            defer {
+                release.finish()
+                pending.cancel()
+            }
+
+            let admissionDeadline = ContinuousClock.now + .seconds(4)
+            while await driver.attempts == 0 && ContinuousClock.now < admissionDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(await driver.attempts == 1)
+            #expect(try Self.textFileNames(in: directory).isEmpty)
+
+            var newPort = try #require(try await server.startListening(port: 0))
+            if newPort == oldPort {
+                newPort = try #require(try await server.startListening(port: 0))
+            }
+            try #require(newPort != oldPort)
+            #expect(await server.activeListenerGeneration != oldGeneration)
+            release.finish()
+
+            // The socket closes without a response for a retired listener generation.
+            do {
+                _ = try await pending.value
+                Issue.record("The retired listener unexpectedly sent a response.")
+            } catch let error as URLError {
+                #expect(error.code != .timedOut)
+            }
+            let destination = NativeCompanionChat.Destination.bot(id: "bot-a", threadId: "thread-a")
+            let cleanupDeadline = ContinuousClock.now + .seconds(4)
+            while await broker.generation(for: destination) != nil && ContinuousClock.now < cleanupDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(await broker.generation(for: destination) == nil)
+            #expect(await driver.prompts.isEmpty)
+            #expect(try await db.loadRecentMessages(forThread: "thread-a").messages.isEmpty)
+            #expect(try Self.textFileNames(in: directory).isEmpty)
+
+            let fresh = try await Self.postChatFixture(
+                session, port: newPort, token: device.token, path: Self.textFilePath,
+                body: String(decoding: freshBody, as: UTF8.self)
+            )
+            try #require(fresh.status == 200)
+            let receipt = try JSONDecoder().decode(PairedTextFileReceipt.self, from: fresh.data)
+            #expect(receipt == .init(threadId: "thread-a", messageId: "new-listener", textFileBytes: freshBytes.count))
+            let prompt = try #require(try await db.loadMessage(id: receipt.messageId))
+            #expect(await driver.prompts == [prompt.content])
+            #expect(try await db.loadRecentMessages(forThread: "thread-a").messages.map(\.id) == [receipt.messageId])
+            let file = URL(fileURLWithPath: try #require(ChatAttachments.split(prompt.content).files.first))
+            #expect(try Self.textFileNames(in: directory) == [file.lastPathComponent])
+            #expect(try Data(contentsOf: file) == freshBytes)
+        } catch {
+            await server.stopListening()
+            await driver.finish()
+            throw error
+        }
+        await server.stopListening()
+        await driver.finish()
     }
 
     @Test("The native text file route requires one exact HTTP body length")
