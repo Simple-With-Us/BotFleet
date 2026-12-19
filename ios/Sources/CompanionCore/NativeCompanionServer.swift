@@ -2810,7 +2810,7 @@ public actor NativeCompanionServer {
             guard NativeCompanionServer.isValidPairedChatIdentifier(threadID),
                   NativeCompanionServer.isValidPairedRequestID(requestID),
                   ConversationImage.isRouteID(threadID), ConversationImage.isRouteID(requestID),
-                  text.utf8.count <= CompanionFieldLimits.messageContent,
+                  text.utf8.count <= NativePairedTextFile.maxCaptionBytes,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !text.utf8.contains(0), !text.contains("<attached-"),
                   encoded.utf8.count <= 4 * ((NativePairedTextFile.maxBytes + 2) / 3),
