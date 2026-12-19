@@ -148,6 +148,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private var previousComposerTarget: ComposerTarget?
     private(set) var composerNavigationRevision = UUID()
     @Published private(set) var nativeBackupSendError: String?
+    @Published private(set) var newConversationError: String?
+    private var newConversationRead: (
+        id: UUID, check: MacNewConversationCommand.Check, task: Task<MacNewConversationCommand, Never>
+    )?
+    @Published private var checkedNewConversation: (
+        check: MacNewConversationCommand.Check, result: MacNewConversationCommand
+    )?
     private let nativeAttachmentStore: NativeMacChatAttachmentStore
     private let recordingImport: NativeLegacyStoreImport
     private var uncertainNativeAttachmentSends: [MacComposerDraftAddress: NativeAttachmentAttempt] = [:]
@@ -971,6 +978,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard composerTarget == target, !text.utf8.elementsEqual(composerDraft(for: target).text.utf8) else { return }
         composerDrafts.update(target, whileCurrent: composerTarget) { $0.text = text }
         if nativeBackupSendError != nil { nativeBackupSendError = nil }
+        if newConversationError != nil { newConversationError = nil }
     }
 
     func composerSubmission(for target: ComposerTarget) -> MacComposerSubmission? {
@@ -1520,6 +1528,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         if current != previousComposerTarget {
             previousComposerTarget = current
             composerNavigationRevision = UUID()
+            if newConversationError != nil { newConversationError = nil }
             if nativeBackupSendError != nil { nativeBackupSendError = nil }
         }
         guard let target = composerVoiceTarget, target != current else { return }
@@ -1876,11 +1885,131 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public private(set) var isCreatingThread = false
 
     public var canCreateThreadOnActiveBot: Bool {
-        guard let bot = activeBot, activeRoom == nil, !isCreatingThread else { return false }
+        guard let bot = activeBot, activeRoom == nil, !isCreatingThread,
+              composerTarget.map({ !composerDrafts.submission(to: $0).hasPendingAttachmentImport }) != false else { return false }
         if nativeChat != nil {
             return !isSending && activeNativeTurnThreadId == nil
         }
         return client != nil && bot.busy != true
+    }
+
+    private func localNewConversationState(
+        _ submission: MacComposerSubmission, checkingSource: Bool = false
+    ) -> MacNewConversationCommand? {
+        let target = submission.target
+        guard MacNewConversationCommand.matches(submission.text, for: target),
+              case .bot(let botID) = target.destination else { return nil }
+        let available = status.isConnected && shownHost == .thisMac && nativeChat != nil
+            && composerTarget == target && !isNativeComposerArchived
+            && activeBot?.id.utf8.elementsEqual(botID.utf8) == true
+            && activeBot?.hidden != true && activeBot?.isOff == false
+        return MacNewConversationCommand.evaluate(
+            submission, isAvailable: available,
+            isBusy: (!checkingSource && isCreatingThread) || isSending || isNativeComposerBusy(for: target),
+            hasMessages: nil
+        )
+    }
+
+    /// A disconnected, archived or off bot needs a local state change first.
+    /// The runtime and storage checks can be retried on a writable selection.
+    var newConversationCheck: MacNewConversationCommand.Check? {
+        guard let target = composerTarget,
+              MacNewConversationCommand.matches(composerDraft(for: target).text, for: target),
+              let submission = composerSubmission(for: target),
+              localNewConversationState(submission, checkingSource: true) == .checking else { return nil }
+        return .init(submission: submission, navigation: composerNavigationRevision)
+    }
+
+    func checkNewConversation(_ check: MacNewConversationCommand.Check?, retry: Bool = false) async {
+        guard check == newConversationCheck else { return }
+        guard let check, let chat = nativeChat, case .bot(let botId) = check.submission.target.destination else {
+            // The argument and the live check are both nil here on the main actor.
+            // Retire that obsolete read so a temporary loss of eligibility forces a fresh check.
+            newConversationRead?.task.cancel()
+            newConversationRead = nil
+            if checkedNewConversation != nil { checkedNewConversation = nil }
+            return
+        }
+        if !retry, checkedNewConversation?.check == check { return }
+        if newConversationRead?.check != check || retry {
+            newConversationRead?.task.cancel()
+            if retry { newConversationError = nil }
+            checkedNewConversation = nil
+            let target = check.submission.target
+            let task = Task { @MainActor [weak self] () -> MacNewConversationCommand in
+                guard let self, await self.supportsNativeCommandThreadCreation(for: target) else {
+                    return Task.isCancelled ? .readFailed : .unavailable
+                }
+                do {
+                    let hasHistory = try await chat.hasNewConversationHistory(botId: botId, threadId: target.threadId)
+                    try Task.checkCancellation()
+                    return hasHistory ? .ready : .empty
+                } catch {
+                    return .historyFailure(error)
+                }
+            }
+            newConversationRead = (UUID(), check, task)
+        }
+        // The view and a pending Return share one read.  A cancelled view must
+        // not discard a result that a reserved submission is still awaiting.
+        guard let read = newConversationRead else { return }
+        let result = await read.task.value
+        guard read.id == newConversationRead?.id else { return }
+        newConversationRead = nil
+        guard check == newConversationCheck else { return }
+        checkedNewConversation = (check, result)
+    }
+
+    func newConversationCommand(for submission: MacComposerSubmission) -> MacNewConversationCommand? {
+        let state = localNewConversationState(submission)
+        guard state == .checking, let checkedNewConversation,
+              checkedNewConversation.check == newConversationCheck,
+              checkedNewConversation.check.submission.matchesDraft(of: submission) else { return state }
+        return checkedNewConversation.result
+    }
+
+    /// Keep a typed command out of provider, backup and queue sends, even if admission fails.
+    func startNewConversation(_ submission: MacComposerSubmission, navigationRevision: UUID) async {
+        let target = submission.target
+        func sameVisit() -> Bool {
+            !Task.isCancelled && navigationRevision == composerNavigationRevision && composerTarget == target
+        }
+        func ready() -> Bool {
+            sameVisit() && isCurrentSend(submission) && newConversationCommand(for: submission) == .ready
+        }
+        func explainRejection() {
+            guard sameVisit(), let current = composerSubmission(for: target),
+                  let state = newConversationCommand(for: current) else { return }
+            if !submission.matchesDraft(of: current) {
+                newConversationError = "Your draft changed.\u{00A0} Review it and try again."
+            } else if state != .ready && state != .checking {
+                newConversationError = state.hint
+            } else {
+                newConversationError = "Could not start a conversation.\u{00A0} Check this bot and try again."
+            }
+        }
+        guard sameVisit(), isCurrentSend(submission),
+              let initial = newConversationCommand(for: submission), initial.canSubmit else {
+            explainRejection()
+            return
+        }
+        guard composerDrafts.beginSend(submission, whileCurrent: composerTarget) else { return }
+        defer { composerDrafts.finishSend(submission) }
+        newConversationError = nil
+        if initial == .checking { await checkNewConversation(newConversationCheck) }
+        guard ready() else { explainRejection(); return }
+        let supported = await supportsNativeCommandThreadCreation(for: target)
+        guard ready() else { explainRejection(); return }
+        guard supported else {
+            if let check = newConversationCheck { checkedNewConversation = (check, .unavailable) }
+            newConversationError = MacNewConversationCommand.unavailable.hint
+            return
+        }
+        if await createThreadOnActiveBot(afterCommand: submission) {
+            composerDrafts.didSend(submission, includeAttachments: false)
+        } else if newConversationError == nil {
+            explainRejection()
+        }
     }
 
     func supportsNativeCommandThreadCreation(for target: ComposerTarget) async -> Bool {
@@ -1896,9 +2025,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// choice of host, bot, or conversation while creation was in flight.
     @discardableResult
     public func createThreadOnActiveBot() async -> Bool {
+        await createThreadOnActiveBot(afterCommand: nil)
+    }
+
+    private func createThreadOnActiveBot(afterCommand command: MacComposerSubmission?) async -> Bool {
         guard canCreateThreadOnActiveBot, let bot = activeBot else { return false }
+        if let command {
+            guard isCurrentSend(command), nativeChat != nil, newConversationCommand(for: command) == .ready else { return false }
+        }
         let generation = connectionGeneration
-        let previousThread = selectedThreadId
+        let previousRoute = composerTarget
+        let previousNavigation = composerNavigationRevision
         isCreatingThread = true
         defer {
             if connectionGeneration == generation { isCreatingThread = false }
@@ -1907,9 +2044,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             let updated: Bot
             let openedThreadId: String
             if let nativeChat {
-                let thread = try await nativeChat.createThread(botId: bot.id)
+                let thread = if let command {
+                    try await nativeChat.createThread(botId: bot.id, afterConversation: command.target.threadId)
+                } else {
+                    try await nativeChat.createThread(botId: bot.id)
+                }
                 guard connectionGeneration == generation else { return false }
-                guard var current = state.bots.first(where: { $0.id == bot.id }) else { return true }
+                guard var current = state.bots.first(where: { $0.id.utf8.elementsEqual(bot.id.utf8) }) else { return true }
                 current.tasks = (current.tasks ?? []) + [thread]
                 updated = current
                 openedThreadId = thread.threadId
@@ -1919,7 +2060,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 guard connectionGeneration == generation else { return false }
                 openedThreadId = MacThreadList.addedThread(before: bot, after: updated)?.threadId ?? updated.threadId
             }
-            let stillShowingOriginalSelection = activeBot?.id == bot.id && selectedThreadId == previousThread
+            let stillShowingOriginalSelection = composerNavigationRevision == previousNavigation
+                && composerTarget == previousRoute && activeBot?.id.utf8.elementsEqual(bot.id.utf8) == true
             state.apply(.bot(updated))
             if stillShowingOriginalSelection {
                 selectedThreadId = openedThreadId
@@ -1929,7 +2071,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return true
         } catch {
             guard connectionGeneration == generation else { return false }
-            fleetActionErrorMessage = error.localizedDescription
+            if let command {
+                if previousNavigation == composerNavigationRevision, isCurrentSend(command) {
+                    newConversationError = error.localizedDescription
+                }
+            } else {
+                fleetActionErrorMessage = error.localizedDescription
+            }
             return false
         }
     }
@@ -3993,7 +4141,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func availableNativeBackupChoices(for submission: MacComposerSubmission) -> [NativeMacModelBackup] {
-        guard canSubmitMessage, !isNativeBackupSendBusy(for: submission.target) else { return [] }
+        guard canSubmitMessage, !isNativeComposerBusy(for: submission.target) else { return [] }
         return nativeBackupChoices(for: submission)
     }
 
@@ -4006,6 +4154,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               case .bot(let botId) = target.destination, let bot = activeBot, !bot.isOff,
               bot.id.utf8.elementsEqual(botId.utf8), bot.threadId.utf8.elementsEqual(target.threadId.utf8),
               submission.attachments.isEmpty, uncertainNativeAttachmentSends[target.address] == nil,
+              !MacNewConversationCommand.matches(submission.text, for: target),
               MacConversationSkillReview.command(in: submission.text) == nil else { return [] }
         let text = submission.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.lowercased() != SideQuestionCommand.word,
@@ -4017,7 +4166,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return NativeMacModelBackup.choices(for: bot, threadID: target.threadId)
     }
 
-    private func isNativeBackupSendBusy(for target: ComposerTarget) -> Bool {
+    private func isNativeComposerBusy(for target: ComposerTarget) -> Bool {
         activeBot?.busy == true || activeNativeTurnThreadId != nil || hasActiveTurnOnScreen
             || shouldQueueNativeComposer(for: target)
     }
@@ -4040,7 +4189,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               nativeBackupChoices(for: submission).contains(backup.choice) else {
             return reportNativeBackupSendFailure("The conversation, draft or available models changed.\u{00A0} Your draft was kept.")
         }
-        guard !engineBusy, !isNativeBackupSendBusy(for: submission.target) else {
+        guard !engineBusy, !isNativeComposerBusy(for: submission.target) else {
             return reportNativeBackupSendFailure("Wait for the current or queued turn to finish.\u{00A0} Your draft was kept.")
         }
         return true
@@ -4307,7 +4456,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can attach a file to the next message.
     func canAttachFiles(for target: ComposerTarget) -> Bool {
-        canSubmitMessage && canStageAttachments(for: target)
+        !isCreatingThread && canSubmitMessage && canStageAttachments(for: target)
     }
 
     private func canStageAttachments(for target: ComposerTarget) -> Bool {
@@ -4316,8 +4465,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func beginAttachmentImport(to target: ComposerTarget) -> MacComposerAttachmentImport? {
-        guard canStageAttachments(for: target) else { return nil }
+        guard canAttachFiles(for: target) else { return nil }
         return composerDrafts.beginImport(to: target, whileCurrent: composerTarget)
+    }
+
+    func finishAttachmentImport(_ ticket: MacComposerAttachmentImport) {
+        composerDrafts.finishImport(ticket)
     }
 
     /// Reads the files the person chose and holds them for the next message.
@@ -4325,6 +4478,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// A file the chat cannot carry is refused in words,  and the files that
     /// were accepted stay held,  so one bad file does not lose the others.
     func addPendingAttachments(_ urls: [URL], for ticket: MacComposerAttachmentImport) async {
+        defer { finishAttachmentImport(ticket) }
         let target = ticket.target
         func current() -> Bool {
             !Task.isCancelled && canStageAttachments(for: target) && composerDrafts.canAcceptImport(ticket, whileCurrent: composerTarget)
@@ -4570,7 +4724,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let text = submission.text
         let attachments = submission.attachments
         let hasAttachments = !attachments.isEmpty
-        guard MacConversationSkillReview.command(in: text) == nil,
+        guard !MacNewConversationCommand.matches(text, for: target),
+              MacConversationSkillReview.command(in: text) == nil,
               canSubmitMessage, isCurrentSend(submission),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments,
               composerDrafts.beginSend(submission, whileCurrent: composerTarget) else { return false }

@@ -142,13 +142,25 @@ public actor NativeDesktopChatService {
         try await database.setNativeDesktopReaction(request)
     }
 
-    func createThread(botId: String) async throws -> BotTask {
-        guard await executionContext.registeredProfile(forBotId: botId) != nil else {
+    func createThread(botId: String, afterConversation sourceID: String? = nil) async throws -> BotTask {
+        guard let registered = await executionContext.registeredProfile(forBotId: botId),
+              registered.id.utf8.elementsEqual(botId.utf8) else {
             throw NativeDesktopChatError.botNotRegistered(botId: botId)
         }
         let threadId = "thread-\(UUID().uuidString.lowercased())"
         let now = Date().timeIntervalSince1970
         let thread = ThreadRecord(id: threadId, title: "New Thread", botId: botId, createdAt: now, updatedAt: now)
+        if let sourceID {
+            let coordinator = engineCoordinator
+            let database = database
+            try await engineSwitch.createIdleDesktopConversation(botId: botId) {
+                guard await !coordinator.isNativeMacQueueBotBusy(botId: botId) else {
+                    throw NativeDesktopBotManagementError.botBusy
+                }
+                try await database.insertAfterIdleConversation(thread, sourceID: sourceID)
+            }
+            return NativeDesktopFleetSource.task(from: thread)
+        }
         let operationId = try await beginNativeWork(botId: botId)
         do {
             guard try await database.insertThreadForExistingBot(thread) else {
