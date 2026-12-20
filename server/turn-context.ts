@@ -4,7 +4,12 @@
 // user switched the bot's model mid-thread). They coincide today but are
 // distinct markers on purpose: rewound also invalidates OTHER instances'
 // cursors, fresh does not.
-import type { ContextPolicy } from "../shared/bot-profile.ts";
+import {
+  DEFAULT_CONTEXT_POLICY,
+  DEFAULT_HYBRID_EXCHANGES,
+  type ContextBudgetKind,
+  type ContextPolicy,
+} from "../shared/bot-profile.ts";
 
 export interface TurnContextInput {
   /** the user's new message */
@@ -23,10 +28,49 @@ export interface TurnContextInput {
   contextPolicy?: ContextPolicy;
   /** Pre-computed or rolling summary note for older omitted history. */
   summaryNote?: string;
-  /** How many dropped messages `summaryNote` covers;  beyond that the
-   *  omission marker rides along, so a stale note never stands in for
-   *  history it does not summarize. */
+  /** How many of this transcript's leading messages `summaryNote` covers.
+   *  Those messages are never replayed verbatim while the note stands:
+   *  the watermark a compaction persisted holds at replay until it is
+   *  cleared (Revert), even when the resolved budget drops nothing on its
+   *  own.  Beyond the covered count the omission marker rides along, so a
+   *  stale note never stands in for history it does not summarize. */
   summaryCoveredMessages?: number;
+}
+
+/** The profile fields compaction resolution reads.  A bot record carries
+ *  them all; nothing else about the bot matters here. */
+export interface CompactionProfile {
+  contextPolicy?: ContextPolicy;
+  contextBudgetKind?: ContextBudgetKind;
+  contextBudgetValue?: number;
+  maxHistoryTurns?: number;
+}
+
+/** Resolve a bot's compaction settings: the policy that shapes replay and
+ *  the exchange limit it replays under, if any.  An Off budget resolves to
+ *  NO exchange limit — replay is then bounded only by the byte budget and
+ *  by a stored summary's watermark, never by an exchange count. */
+export function resolveBotCompactionSettings(bot: CompactionProfile): {
+  contextPolicy: ContextPolicy;
+  keepExchanges: number | undefined;
+} {
+  const contextPolicy: ContextPolicy = bot.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
+  let keepExchanges: number | undefined;
+  if (bot.contextBudgetKind === "off") {
+    keepExchanges = undefined;
+  } else if (bot.contextBudgetKind === "exchanges") {
+    keepExchanges = bot.contextBudgetValue ?? DEFAULT_HYBRID_EXCHANGES;
+  } else if (bot.contextBudgetKind === "tokens") {
+    keepExchanges = bot.maxHistoryTurns !== undefined ? Math.ceil(bot.maxHistoryTurns / 2) : DEFAULT_HYBRID_EXCHANGES;
+  } else if (bot.maxHistoryTurns !== undefined) {
+    // A legacy cap counts turns (messages);  an exchange is two of them.
+    keepExchanges = Math.ceil(bot.maxHistoryTurns / 2);
+  } else {
+    // No budget kind and no saved cap:  the settings screens show this state
+    // as keeping everything, so replay stays unbounded.
+    keepExchanges = undefined;
+  }
+  return { contextPolicy, keepExchanges };
 }
 
 /** Does this engine need the thread replayed to it? True when a DIFFERENT
@@ -96,6 +140,23 @@ export function sliceTailExchanges(
   };
 }
 
+/** Drop the leading `coveredMessages` of a transcript — the prefix a
+ *  stored summary already covers — without splitting an exchange:  a count
+ *  that would land mid-exchange backs off to that exchange's start, so a
+ *  prompt is never dropped while its reply is kept.  The note then covers
+ *  slightly less than its count, never more. */
+export function dropCoveredMessages<T extends { role: "user" | "assistant" }>(
+  transcript: T[],
+  coveredMessages: number,
+): { kept: T[]; droppedCount: number } {
+  if (coveredMessages <= 0 || transcript.length === 0) return { kept: transcript, droppedCount: 0 };
+  let count = Math.min(coveredMessages, transcript.length);
+  while (count > 0 && count < transcript.length && transcript[count].role === "assistant") {
+    count -= 1;
+  }
+  return { kept: transcript.slice(count), droppedCount: count };
+}
+
 /** Chat-completions drivers resend this history on every request and tool round.
  * Keep its newest complete turns within a byte budget; one oversized newest
  * turn is clipped so a single paste cannot defeat the limit. */
@@ -114,6 +175,17 @@ export function boundNativeTranscript(
     const sliced = sliceTailExchanges(transcript, options.keepExchanges);
     working = sliced.kept;
     droppedByExchange = sliced.dropped.length > 0;
+  }
+  // The stored summary's watermark, as in buildTurnContext:  the messages
+  // it covers are replaced by the notice below until the summary is
+  // cleared, even when no exchange limit drops them.
+  if (options?.summaryCoveredMessages !== undefined) {
+    const alreadyDropped = transcript.length - working.length;
+    if (alreadyDropped < options.summaryCoveredMessages) {
+      const floored = dropCoveredMessages(working, options.summaryCoveredMessages - alreadyDropped);
+      working = floored.kept;
+      droppedByExchange = droppedByExchange || floored.droppedCount > 0;
+    }
   }
 
   const sliceDropped = transcript.length - working.length;
@@ -204,6 +276,20 @@ export function buildTurnContext(input: TurnContextInput): {
     const sliced = sliceTailExchanges(transcript, keepExchanges);
     working = sliced.kept;
     truncated = sliced.dropped.length > 0;
+  }
+  // The stored summary's watermark:  the messages it covers are replaced
+  // by the note for as long as the summary stands (until Revert clears
+  // it), even when the resolved budget — Off resolves to no exchange
+  // limit — drops nothing on its own.  Without this floor a manual
+  // compaction under Off reported success while the next replay quietly
+  // restored everything the note had replaced.
+  if (summaryCoveredMessages !== undefined) {
+    const alreadyDropped = transcript.length - working.length;
+    if (alreadyDropped < summaryCoveredMessages) {
+      const floored = dropCoveredMessages(working, summaryCoveredMessages - alreadyDropped);
+      working = floored.kept;
+      truncated = truncated || floored.droppedCount > 0;
+    }
   }
 
   const lines: string[] = [];

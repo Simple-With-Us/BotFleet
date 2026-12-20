@@ -210,12 +210,10 @@ import { effectiveFallbackTiers } from "./model-fallback.ts";
 import { resolvePlaybookInstall } from "./playbook-install.ts";
 import { spendCeilingDecision } from "./rolling-spend.ts";
 import {
-  DEFAULT_CONTEXT_POLICY,
   DEFAULT_HYBRID_EXCHANGES,
   MAX_HISTORY_TURNS,
   effectiveToolRounds,
   toolBudgetPrompt,
-  type ContextPolicy,
   type DispatchHold,
   type MaxHistoryTurns,
   maxHistoryTurnsSchema,
@@ -617,7 +615,7 @@ import { deterministicSpokenText, summarizeForVoiceDetailed, voiceSummaryWorthSt
 import { isWrittenScript, MessageAudio, type SummarizedSpeech } from "./tts/message-audio.ts";
 import { narrateTool, toUtterances } from "./tts/speech-text.ts";
 import { fitListToBudget, serializedPreview } from "./serialized-preview.ts";
-import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, ROOM_REPLY_PREFIX, sliceTailExchanges } from "./turn-context.ts";
+import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, sliceTailExchanges } from "./turn-context.ts";
 import { TurnWatchdog } from "./turn-watchdog.ts";
 import {
   ensureWorkspace,
@@ -3582,26 +3580,6 @@ const botMcpServersBodySchema = z
   .strict();
 
 type BotRecordForCompaction = NonNullable<ReturnType<typeof store.bot>>;
-
-function resolveBotCompactionSettings(bot: BotRecordForCompaction) {
-  const contextPolicy: ContextPolicy = bot.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
-  let keepExchanges: number | undefined;
-  if (bot.contextBudgetKind === "off") {
-    keepExchanges = undefined;
-  } else if (bot.contextBudgetKind === "exchanges") {
-    keepExchanges = bot.contextBudgetValue ?? DEFAULT_HYBRID_EXCHANGES;
-  } else if (bot.contextBudgetKind === "tokens") {
-    keepExchanges = bot.maxHistoryTurns !== undefined ? Math.ceil(bot.maxHistoryTurns / 2) : DEFAULT_HYBRID_EXCHANGES;
-  } else if (bot.maxHistoryTurns !== undefined) {
-    // A legacy cap counts turns (messages);  an exchange is two of them.
-    keepExchanges = Math.ceil(bot.maxHistoryTurns / 2);
-  } else {
-    // No budget kind and no saved cap:  the settings screens show this state
-    // as keeping everything, so replay stays unbounded.
-    keepExchanges = undefined;
-  }
-  return { contextPolicy, keepExchanges };
-}
 
 function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
   const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
@@ -8133,13 +8111,18 @@ async function startTurn(
   const skipTranscript = new Set<string>([userMessage.id, ...(opts?.excludeMessageIds ?? [])]);
   const activeMessages = replayPath(store.messagesFor(threadId), store.activeLeaf(threadId));
   const quoteFor = branchReplyContext(activeMessages);
-  let transcript = activeMessages
+  const mappedTranscript = activeMessages
     .filter((m) => m.kind === "text" && m.text && !m.command && !skipTranscript.has(m.id))
-    .slice(-40)
     .map((m) => ({
       role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
       text: transcriptText(m, quoteFor(m), cfg.profile?.name?.trim() || "User"),
     }));
+  // The replay window keeps only the newest 40 turns.  A stored summary's
+  // covered count is measured from the start of the full path, so the
+  // payload builders are told only the part of that watermark that falls
+  // inside this window.
+  const transcriptWindowOffset = mappedTranscript.length - Math.min(mappedTranscript.length, 40);
+  let transcript = mappedTranscript.slice(-40);
   if (opts?.ephemeralDispatch) {
     store.setResumeCursor(bot.id, selection.instanceId, undefined, threadId);
     transcript = [];
@@ -8175,7 +8158,10 @@ async function startTurn(
   );
   const compaction = resolveBotCompactionSettings(bot);
   const activeSummaryNote = bot.contextSummary?.threadId === threadId ? bot.contextSummary.text : undefined;
-  const activeSummaryCovered = bot.contextSummary?.threadId === threadId ? bot.contextSummary.coveredMessages : undefined;
+  const activeSummaryCovered =
+    bot.contextSummary?.threadId === threadId
+      ? Math.max(0, bot.contextSummary.coveredMessages - transcriptWindowOffset)
+      : undefined;
   // A command is written bare, so the conversation is never replayed in front
   // of it.  Whether the native session continues is decided the same way.
   const { turnText, resume } = opts?.command ? { turnText: text, resume: !rewound && !fresh } : buildTurnContext({
