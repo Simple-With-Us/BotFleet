@@ -13,6 +13,9 @@ struct MacBotEditorSheet: View {
     @State private var recolorable: AvatarRecolorable
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
+    @State private var contextPolicy: String
+    @State private var contextBudgetKind: String
+    @State private var contextBudgetValueText: String
     @State private var nativeBackupModels: [BackupModelDraft]
     @State private var autoApprove: Bool
     @State private var autoReview: AutoReviewMode
@@ -46,6 +49,9 @@ struct MacBotEditorSheet: View {
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
+        _contextPolicy = State(initialValue: target.bot?.contextPolicy ?? "hybrid")
+        _contextBudgetKind = State(initialValue: target.bot?.contextBudgetKind ?? "off")
+        _contextBudgetValueText = State(initialValue: target.bot?.contextBudgetValue.map(String.init) ?? "")
         let backups = target.isNative ? (saved?.fallbacks ?? []) : []
         _nativeBackupModels = State(initialValue: backups.map { BackupModelDraft(model: $0.model) })
         _autoApprove = State(initialValue: target.bot?.autoApprove ?? false)
@@ -138,6 +144,17 @@ struct MacBotEditorSheet: View {
                             }
                         }
                     }
+                    Section("Model") {
+                        if let active = target.bot?.activeModelSelection,
+                           active != target.bot?.modelSelection {
+                            // The harness may have moved the bot onto
+                            // another model, and the person should see which
+                            // one is running rather than only the one saved.
+                            Label("Running \(active.model) now", systemImage: "bolt.horizontal.circle")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if target.isNative {
                         if let bot = target.bot, bot.hidden != true, bot.off != true {
                             Section("Workspace on This Mac") {
@@ -211,6 +228,7 @@ struct MacBotEditorSheet: View {
                         }
                         Section("Execution & Safety") {
                             Toggle("Auto Approve", isOn: $autoApprove)
+                                .disabled(computers.contains("local"))
                             Picker("Auto Review", selection: $autoReview) {
                                 ForEach(AutoReviewMode.allCases, id: \.self) { mode in
                                     Text(mode.rawValue.capitalized).tag(mode)
@@ -218,6 +236,12 @@ struct MacBotEditorSheet: View {
                             }
                             Toggle("Approve Peer Comms", isOn: $approvePeerComms)
                             Toggle("Bypass Permissions", isOn: $bypassPermissions)
+                                .disabled(computers.contains("local"))
+                            if computers.contains("local") {
+                                Text("Auto Approve and Bypass Permissions cannot be turned on for a bot that can use This Mac; the computer refuses that combination, so the save would be rejected.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                         }
                         Section("Computers & Workspace") {
                             Toggle("This Mac (local)", isOn: computerBinding("local"))
@@ -236,6 +260,22 @@ struct MacBotEditorSheet: View {
                                 }
                             }
                         }
+                    }
+                    if !target.isNative {
+                    Section("Context & Compaction") {
+                        Picker("Method", selection: $contextPolicy) {
+                            Text("Hybrid (Recommended)").tag("hybrid")
+                            Text("Summarize").tag("summarize")
+                            Text("Cutoff").tag("cutoff")
+                        }
+                        Picker("Budget", selection: $contextBudgetKind) {
+                            Text("Complete Exchanges").tag("exchanges")
+                            Text("Off").tag("off")
+                        }
+                        if contextBudgetKind == "exchanges" {
+                            TextField("Kept Exchanges", text: $contextBudgetValueText)
+                        }
+                    }
                     }
                 }
             }
@@ -374,6 +414,12 @@ struct MacBotEditorSheet: View {
             }
             return nil
         }
+        if contextBudgetKind == "exchanges" {
+            let budgetText = contextBudgetValueText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !budgetText.isEmpty, Int(budgetText).map({ !(0...500).contains($0) }) ?? true {
+                return "Kept Exchanges must be a whole number from 0 to 500."
+            }
+        }
         if target.bot != nil, let problem = MacModelSettings.problem(
             selection: modelSelection,
             roster: session.modelInstances,
@@ -423,6 +469,10 @@ struct MacBotEditorSheet: View {
                     } else {
                         model = modelSelection
                     }
+                    let basePolicy = bot.contextPolicy ?? "hybrid"
+                    let baseBudgetKind = bot.contextBudgetKind ?? "off"
+                    let baseBudgetVal = bot.contextBudgetValue
+                    let parsedBudgetVal = Int(contextBudgetValueText.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { (0...500).contains($0) ? $0 : nil }
                     let cropChanged = avatarCrop != (bot.avatarCrop ?? .mascot)
                     let recolorChanged = !target.isNative && recolorable != (bot.recolorable ?? .none)
                     let baseComputers = Set(bot.computers ?? [])
@@ -438,6 +488,9 @@ struct MacBotEditorSheet: View {
                         recolorable: recolorChanged ? recolorable : nil,
                         speakReplies: target.isNative || speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
                         modelSelection: backupEdit == nil && model == bot.modelSelection ? nil : model,
+                        contextPolicy: target.isNative || contextPolicy == basePolicy ? nil : contextPolicy,
+                        contextBudgetKind: target.isNative || contextBudgetKind == baseBudgetKind ? nil : contextBudgetKind,
+                        contextBudgetValue: target.isNative || parsedBudgetVal == nil || parsedBudgetVal == baseBudgetVal ? nil : parsedBudgetVal,
                         autoApprove: target.isNative || autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
                         autoReview: target.isNative || autoReview == baseAutoReview ? nil : autoReview,
                         approvePeerComms: target.isNative || approvePeerComms == (bot.approvePeerComms ?? false) ? nil : approvePeerComms,
@@ -449,7 +502,9 @@ struct MacBotEditorSheet: View {
                         || patch.notifications != nil || patch.avatarCrop != nil
                         || patch.recolorable != nil
                         || patch.speakReplies != nil
-                        || patch.modelSelection != nil || patch.autoApprove != nil
+                        || patch.modelSelection != nil || patch.contextPolicy != nil
+                        || patch.contextBudgetKind != nil || patch.contextBudgetValue != nil
+                        || patch.autoApprove != nil
                         || patch.autoReview != nil || patch.approvePeerComms != nil
                         || patch.bypassPermissions != nil || patch.computers != nil
                         || patch.cwd != nil {
