@@ -448,8 +448,13 @@ export interface Bot {
   contextBudgetValue?: number | null;
   contextSummary?: {
     threadId: string;
-    text: string;
+    /** Absent under the cutoff policy, which persists coverage without a note. */
+    text?: string;
     coveredMessages: number;
+    /** Provenance of the covered prefix (ids + fingerprint); the server
+     * applies the watermark only while the replay prefix still matches. */
+    coveredMessageIds?: string[];
+    coveredPrefixHash?: string;
     method: ContextPolicy;
     updatedAt: number;
     manual: boolean;

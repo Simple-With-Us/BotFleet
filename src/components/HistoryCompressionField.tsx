@@ -61,7 +61,8 @@ export function HistoryCompressionField({
   contextBudgetKind?: ContextBudgetKind | null;
   contextBudgetValue?: number | null;
   contextSummary?: {
-    text: string;
+    /** Absent under the cutoff policy, which persists coverage without a note. */
+    text?: string;
     coveredMessages: number;
     method: ContextPolicy;
     updatedAt: number;

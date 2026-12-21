@@ -615,7 +615,7 @@ import { deterministicSpokenText, summarizeForVoiceDetailed, voiceSummaryWorthSt
 import { isWrittenScript, MessageAudio, type SummarizedSpeech } from "./tts/message-audio.ts";
 import { narrateTool, toUtterances } from "./tts/speech-text.ts";
 import { fitListToBudget, serializedPreview } from "./serialized-preview.ts";
-import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, sliceTailExchanges } from "./turn-context.ts";
+import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, compactionCoverageFor, engineIsFresh, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, sliceTailExchanges, validateCompactionCoverage } from "./turn-context.ts";
 import { TurnWatchdog } from "./turn-watchdog.ts";
 import {
   ensureWorkspace,
@@ -3585,12 +3585,11 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
   const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
   const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
   const activeMessages = store.activePath(bot.threadId);
-  const transcript = activeMessages
-    .filter((m) => m.kind === "text" && m.text && !m.command)
-    .map((m) => ({
-      role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
-      text: m.text ?? "",
-    }));
+  const settled = activeMessages.filter((m) => m.kind === "text" && m.text && !m.command);
+  const transcript = settled.map((m) => ({
+    role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
+    text: m.text ?? "",
+  }));
   const { dropped } = sliceTailExchanges(transcript, keep);
   if (dropped.length === 0) {
     if (bot.pendingManualCompaction) {
@@ -3606,17 +3605,27 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
           dropped.map((m) => m.text),
           dropped.length,
         );
+  // Coverage is persisted for every policy, with or without a note:
+  // under cutoff there is no summary text, but the covered prefix must
+  // still drop at replay or the compaction changed nothing while
+  // reporting success.  The dropped slice is the transcript's leading
+  // prefix, so its provenance is the same-length prefix of the settled
+  // messages — the dispatch validates it against the active replay
+  // prefix before applying either the note or the count.
+  const coverage = compactionCoverageFor(
+    settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text ?? "" })),
+  );
   const updated = store.patchBot(bot.id, {
-    contextSummary: summaryNote
-      ? {
-          threadId: bot.threadId,
-          text: summaryNote,
-          coveredMessages: dropped.length,
-          method: contextPolicy,
-          updatedAt: Date.now(),
-          manual,
-        }
-      : undefined,
+    contextSummary: {
+      threadId: bot.threadId,
+      ...(summaryNote ? { text: summaryNote } : {}),
+      coveredMessages: dropped.length,
+      coveredMessageIds: coverage.coveredMessageIds,
+      coveredPrefixHash: coverage.coveredPrefixHash,
+      method: contextPolicy,
+      updatedAt: Date.now(),
+      manual,
+    },
     pendingManualCompaction: undefined,
   });
   if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
@@ -8111,21 +8120,28 @@ async function startTurn(
   const skipTranscript = new Set<string>([userMessage.id, ...(opts?.excludeMessageIds ?? [])]);
   const activeMessages = replayPath(store.messagesFor(threadId), store.activeLeaf(threadId));
   const quoteFor = branchReplyContext(activeMessages);
-  const mappedTranscript = activeMessages
+  const mappedEntries = activeMessages
     .filter((m) => m.kind === "text" && m.text && !m.command && !skipTranscript.has(m.id))
     .map((m) => ({
+      id: m.id,
+      rawText: m.text ?? "",
       role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
       text: transcriptText(m, quoteFor(m), cfg.profile?.name?.trim() || "User"),
     }));
-  // The replay window keeps only the newest 40 turns.  A stored summary's
-  // covered count is measured from the start of the full path, so the
-  // payload builders are told only the part of that watermark that falls
-  // inside this window.
-  const transcriptWindowOffset = mappedTranscript.length - Math.min(mappedTranscript.length, 40);
+  const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
+  // The replay window keeps only the newest 40 turns for the views that
+  // consume the transcript directly (fresh-engine detection, native
+  // session history).  The payload builders instead receive the full
+  // path and apply the window themselves, after the compaction slice
+  // and the summary watermark:  windowing first would discard a stored
+  // summary's covered prefix before the budget ever saw it, and the
+  // summary (and its note) would silently vanish from the payload.
   let transcript = mappedTranscript.slice(-40);
+  let builderTranscript = mappedTranscript;
   if (opts?.ephemeralDispatch) {
     store.setResumeCursor(bot.id, selection.instanceId, undefined, threadId);
     transcript = [];
+    builderTranscript = [];
   }
 
   // After a rewind (edit / branch switch) the provider's native session
@@ -8157,16 +8173,26 @@ async function startTurn(
     opts?.fileComments,
   );
   const compaction = resolveBotCompactionSettings(bot);
-  const activeSummaryNote = bot.contextSummary?.threadId === threadId ? bot.contextSummary.text : undefined;
-  const activeSummaryCovered =
-    bot.contextSummary?.threadId === threadId
-      ? Math.max(0, bot.contextSummary.coveredMessages - transcriptWindowOffset)
-      : undefined;
+  // A stored summary's watermark binds to the exact prefix it covered:
+  // it is applied — note and count together — only when the covered
+  // message ids and their current texts still match this replay's
+  // leading messages (post-exclusion).  A branch switch, an edit to a
+  // covered message, or an exclusion that removes one leaves the
+  // watermark unapplied, so one branch's summary can never replace
+  // another branch's own exchanges.
+  const activeSummary = bot.contextSummary?.threadId === threadId ? bot.contextSummary : undefined;
+  const activeSummaryCovered = activeSummary
+    ? validateCompactionCoverage(
+        activeSummary,
+        mappedEntries.map(({ id, rawText }) => ({ id, text: rawText })),
+      )
+    : undefined;
+  const activeSummaryNote = activeSummaryCovered !== undefined ? activeSummary?.text : undefined;
   // A command is written bare, so the conversation is never replayed in front
   // of it.  Whether the native session continues is decided the same way.
   const { turnText, resume } = opts?.command ? { turnText: text, resume: !rewound && !fresh } : buildTurnContext({
     text: turnBase,
-    transcript,
+    transcript: builderTranscript,
     rewound,
     fresh,
     // Every chat-completions driver (minimax, openai-compat, grok) rebuilds
@@ -8180,13 +8206,15 @@ async function startTurn(
     contextPolicy: compaction.contextPolicy,
     summaryNote: activeSummaryNote,
     summaryCoveredMessages: activeSummaryCovered,
+    windowMessages: 40,
   });
   const driverTranscript = instance.adapter.capabilities.replaysTranscript === true
-    ? boundNativeTranscript(transcript, {
+    ? boundNativeTranscript(builderTranscript, {
         keepExchanges: compaction.keepExchanges,
         policy: compaction.contextPolicy,
         summaryNote: activeSummaryNote,
         summaryCoveredMessages: activeSummaryCovered,
+        windowMessages: 40,
       })
     : transcript;
 
@@ -8197,7 +8225,7 @@ async function startTurn(
   const recoveryText = resume && !opts?.command
     ? buildTurnContext({
         text: turnBase,
-        transcript,
+        transcript: builderTranscript,
         rewound: false,
         fresh: true,
         replaysNatively: instance.adapter.capabilities.replaysTranscript === true,
@@ -8205,6 +8233,7 @@ async function startTurn(
         contextPolicy: compaction.contextPolicy,
         summaryNote: activeSummaryNote,
         summaryCoveredMessages: activeSummaryCovered,
+        windowMessages: 40,
       }).turnText
     : undefined;
 

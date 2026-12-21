@@ -35,6 +35,13 @@ export interface TurnContextInput {
    *  own.  Beyond the covered count the omission marker rides along, so a
    *  stale note never stands in for history it does not summarize. */
   summaryCoveredMessages?: number;
+  /** Cap on replayed messages, applied AFTER the exchange slice and the
+   *  summary watermark:  compaction is resolved against the full path
+   *  first, and only then is the surviving tail windowed, so a stored
+   *  summary's covered prefix is never silently discarded by the window
+   *  before the budget sees it — and the note (or omission marker) is
+   *  presented whenever the window drops history beyond the summary. */
+  windowMessages?: number;
 }
 
 /** The profile fields compaction resolution reads.  A bot record carries
@@ -157,6 +164,91 @@ export function dropCoveredMessages<T extends { role: "user" | "assistant" }>(
   return { kept: transcript.slice(count), droppedCount: count };
 }
 
+/** Keep only the newest `windowMessages` messages of a transcript,
+ *  backing the cut off to an exchange start so a reply is never kept
+ *  without its prompt (the window may therefore keep one extra message —
+ *  it is a cap on history, not a target size). */
+export function windowTailMessages<T extends { role: "user" | "assistant" }>(
+  transcript: T[],
+  windowMessages: number,
+): { kept: T[]; droppedCount: number } {
+  if (windowMessages <= 0 || transcript.length <= windowMessages) {
+    return { kept: transcript, droppedCount: 0 };
+  }
+  let cut = transcript.length - windowMessages;
+  while (cut > 0 && transcript[cut].role === "assistant") cut -= 1;
+  return { kept: transcript.slice(cut), droppedCount: cut };
+}
+
+/** Provenance a persisted compaction summary carries about the exact
+ *  prefix it covers:  the covered messages' ids, oldest first, and a
+ *  fingerprint of their (id, text) pairs.  A count alone cannot tell the
+ *  covered prefix apart from a different branch of the same thread that
+ *  merely has the same length — after a branch switch the old branch's
+ *  note would otherwise replace the new branch's own early exchanges. */
+export interface CompactionCoverage {
+  coveredMessageIds: string[];
+  coveredPrefixHash: string;
+}
+
+/** FNV-1a over the covered (id, text) pairs.  A fingerprint, not a
+ *  signature:  it only has to change when any covered message's id or
+ *  text changes, and it must be identical at write and read time. */
+function compactionPrefixHash(entries: ReadonlyArray<{ id: string; text: string }>): string {
+  let hash = 0x811c9dc5;
+  const mix = (value: string) => {
+    for (let i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    hash ^= 0;
+    hash = Math.imul(hash, 0x01000193);
+  };
+  for (const entry of entries) {
+    mix(entry.id);
+    mix(entry.text);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/** The coverage record for the messages a compaction dropped, in the
+ *  order they were dropped (the transcript's leading prefix). */
+export function compactionCoverageFor(
+  dropped: ReadonlyArray<{ id: string; text: string }>,
+): CompactionCoverage {
+  return {
+    coveredMessageIds: dropped.map((m) => m.id),
+    coveredPrefixHash: compactionPrefixHash(dropped),
+  };
+}
+
+/** How many leading replay messages a stored summary's watermark covers
+ *  on THIS replay, or undefined when the watermark must not be applied
+ *  at all.  The covered ids must match the replay's own leading messages
+ *  exactly, position for position, and the fingerprint of those messages'
+ *  current texts must match what the compaction recorded — so a branch
+ *  switch, an edit to a covered message, or a replay exclusion that
+ *  removes a covered message invalidates the watermark wholesale:  the
+ *  note is not applied either, because it summarizes a prefix this
+ *  replay does not have.  A summary persisted before provenance was
+ *  recorded carries no coverage and is likewise not applied.  `replay`
+ *  holds the replay transcript's source messages (post-exclusion) with
+ *  their raw texts, oldest first. */
+export function validateCompactionCoverage(
+  coverage: { coveredMessageIds?: string[]; coveredPrefixHash?: string } | undefined | null,
+  replay: ReadonlyArray<{ id: string; text: string }>,
+): number | undefined {
+  const ids = coverage?.coveredMessageIds;
+  const hash = coverage?.coveredPrefixHash;
+  if (!ids || ids.length === 0 || !hash) return undefined;
+  if (replay.length < ids.length) return undefined;
+  for (let i = 0; i < ids.length; i++) {
+    if (replay[i].id !== ids[i]) return undefined;
+  }
+  if (compactionPrefixHash(replay.slice(0, ids.length)) !== hash) return undefined;
+  return ids.length;
+}
+
 /** Chat-completions drivers resend this history on every request and tool round.
  * Keep its newest complete turns within a byte budget; one oversized newest
  * turn is clipped so a single paste cannot defeat the limit. */
@@ -167,6 +259,9 @@ export function boundNativeTranscript(
     policy?: ContextPolicy;
     summaryNote?: string;
     summaryCoveredMessages?: number;
+    /** Newest-messages cap, applied after the exchange slice and the
+     *  watermark (see TurnContextInput.windowMessages). */
+    windowMessages?: number;
   },
 ): Array<{ role: "user" | "assistant"; text: string }> {
   let working = transcript;
@@ -186,6 +281,15 @@ export function boundNativeTranscript(
       working = floored.kept;
       droppedByExchange = droppedByExchange || floored.droppedCount > 0;
     }
+  }
+  // The replay window comes last:  compaction (slice + watermark) is
+  // resolved against the full path first, so the window can only drop
+  // history the summary does not cover — and the notice below then pairs
+  // the note with the omission marker for exactly that excess.
+  if (options?.windowMessages !== undefined) {
+    const windowed = windowTailMessages(working, options.windowMessages);
+    working = windowed.kept;
+    droppedByExchange = droppedByExchange || windowed.droppedCount > 0;
   }
 
   const sliceDropped = transcript.length - working.length;
@@ -265,7 +369,7 @@ export function buildTurnContext(input: TurnContextInput): {
   /** false when the native session must not be resumed */
   resume: boolean;
 } {
-  const { text, transcript, rewound, fresh, replaysNatively, keepExchanges, contextPolicy, summaryNote, summaryCoveredMessages } = input;
+  const { text, transcript, rewound, fresh, replaysNatively, keepExchanges, contextPolicy, summaryNote, summaryCoveredMessages, windowMessages } = input;
   const resume = !rewound && !fresh;
   const replay = !resume && !replaysNatively && transcript.length > 0;
   if (!replay) return { turnText: text, resume };
@@ -290,6 +394,15 @@ export function buildTurnContext(input: TurnContextInput): {
       working = floored.kept;
       truncated = truncated || floored.droppedCount > 0;
     }
+  }
+  // The replay window comes last, as in boundNativeTranscript:  the
+  // slice and the watermark are resolved against the full path first,
+  // and the window then drops only history beyond them — marked as
+  // truncated so the notice line is presented, never a silent cut.
+  if (windowMessages !== undefined) {
+    const windowed = windowTailMessages(working, windowMessages);
+    working = windowed.kept;
+    truncated = truncated || windowed.droppedCount > 0;
   }
 
   const lines: string[] = [];

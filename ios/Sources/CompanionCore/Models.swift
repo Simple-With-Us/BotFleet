@@ -727,8 +727,15 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
 
 public struct BotContextSummary: Codable, Hashable, Sendable {
     public var threadId: String
-    public var text: String
+    /// The summary note. Nil under the cutoff policy, which persists
+    /// coverage without a note.
+    public var text: String? = nil
     public var coveredMessages: Int
+    /// Provenance of the covered prefix (ids + fingerprint), recorded by
+    /// the server; the watermark applies only while the replay prefix
+    /// still matches both.
+    public var coveredMessageIds: [String]? = nil
+    public var coveredPrefixHash: String? = nil
     public var method: String
     public var updatedAt: Double
     public var manual: Bool

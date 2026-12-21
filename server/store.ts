@@ -821,8 +821,21 @@ export interface BotRecord {
    * mutating stored messages. */
   contextSummary?: {
     threadId: string;
-    text: string;
+    /** The summary note.  Absent under the cutoff policy, which persists
+     * coverage without a note:  replay drops the covered prefix and
+     * presents the omission marker instead of a summary. */
+    text?: string;
     coveredMessages: number;
+    /** Provenance of the covered prefix:  the covered messages' ids and
+     * a fingerprint of their (id, text) pairs, recorded when the
+     * compaction ran.  The dispatch applies the watermark only when the
+     * active replay prefix still matches both — a branch switch, an
+     * edit to a covered message, or a replay exclusion that removes a
+     * covered message invalidates it, and the note is not applied
+     * either.  Absent on summaries persisted before provenance was
+     * recorded; those are not applied. */
+    coveredMessageIds?: string[];
+    coveredPrefixHash?: string;
     method: ContextPolicy;
     updatedAt: number;
     manual: boolean;

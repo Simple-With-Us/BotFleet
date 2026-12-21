@@ -11,9 +11,13 @@ import { buildExtractiveHistoryNote } from "./drivers/acp/prompt-budget.ts";
 import {
   boundNativeTranscript,
   buildTurnContext,
+  compactionCoverageFor,
   dropCoveredMessages,
+  OMITTED_HISTORY,
   resolveBotCompactionSettings,
   sliceTailExchanges,
+  validateCompactionCoverage,
+  windowTailMessages,
 } from "./turn-context.ts";
 
 describe("BF-2444 Hybrid Context Compaction", () => {
@@ -301,5 +305,257 @@ describe("BF-2444 manual compaction watermark (Hybrid + Off)", () => {
     });
     expect(ctx.turnText).not.toContain("detail-q01");
     expect(ctx.turnText).toContain("detail-q03");
+  });
+});
+
+describe("BF-2444 watermark provenance, windowing order, cutoff coverage (Codex seq 683)", () => {
+  interface Msg {
+    id: string;
+    role: "user" | "assistant";
+    kind: "text";
+    text: string;
+    command?: boolean;
+  }
+
+  const msg = (id: string, role: "user" | "assistant", text: string): Msg => ({ id, role, kind: "text", text });
+
+  function exchanges(prefix: string, count: number, start = 1): Msg[] {
+    const out: Msg[] = [];
+    for (let i = start; i < start + count; i++) {
+      const n = String(i).padStart(2, "0");
+      out.push(msg(`${prefix}u${n}`, "user", `question ${prefix}${n}\ndetail-${prefix}q${n}`));
+      out.push(msg(`${prefix}a${n}`, "assistant", `answer ${prefix}${n}\ndetail-${prefix}a${n}`));
+    }
+    return out;
+  }
+
+  interface PersistedSummary {
+    threadId: string;
+    text?: string;
+    coveredMessages: number;
+    coveredMessageIds?: string[];
+    coveredPrefixHash?: string;
+    method: string;
+    manual: boolean;
+  }
+
+  // The Compact Now endpoint's write (applyBotCompaction), composed from
+  // the same pieces production uses, in production's order:  resolve,
+  // slice the settled path, build the note (hybrid/summarize only), and
+  // persist coverage — ids + fingerprint of the dropped prefix — for
+  // every policy.
+  function endpointCompactNow(messages: Msg[], bot: Parameters<typeof resolveBotCompactionSettings>[0]) {
+    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
+    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
+    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
+    const { dropped } = sliceTailExchanges(transcript, keep);
+    if (dropped.length === 0) return { compacted: false, summary: undefined as PersistedSummary | undefined };
+    const summaryNote =
+      contextPolicy === "cutoff"
+        ? undefined
+        : buildExtractiveHistoryNote(
+            dropped.map((m) => m.text),
+            dropped.length,
+          );
+    const coverage = compactionCoverageFor(
+      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
+    );
+    const summary: PersistedSummary = {
+      threadId: "thread-1",
+      ...(summaryNote ? { text: summaryNote } : {}),
+      coveredMessages: dropped.length,
+      coveredMessageIds: coverage.coveredMessageIds,
+      coveredPrefixHash: coverage.coveredPrefixHash,
+      method: contextPolicy,
+      manual: true,
+    };
+    return { compacted: true, summary };
+  }
+
+  // The dispatch's payload construction (sendTurn), composed the same
+  // way:  validate the stored coverage against this replay's own
+  // post-exclusion prefix, then feed the builders the FULL mapped path
+  // with the 40-message window applied inside, after compaction.
+  function dispatchPayload(
+    messages: Msg[],
+    bot: Parameters<typeof resolveBotCompactionSettings>[0],
+    summary: PersistedSummary | undefined,
+    opts?: { rewound?: boolean; excludeMessageIds?: string[] },
+  ) {
+    const skipTranscript = new Set<string>(["<the-new-user-message>", ...(opts?.excludeMessageIds ?? [])]);
+    const mappedEntries = messages
+      .filter((m) => m.kind === "text" && m.text && !m.command && !skipTranscript.has(m.id))
+      .map((m) => ({ id: m.id, rawText: m.text, role: m.role, text: m.text }));
+    const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
+    const compaction = resolveBotCompactionSettings(bot);
+    const activeSummaryCovered = summary
+      ? validateCompactionCoverage(
+          summary,
+          mappedEntries.map(({ id, rawText }) => ({ id, text: rawText })),
+        )
+      : undefined;
+    const activeSummaryNote = activeSummaryCovered !== undefined ? summary?.text : undefined;
+    const ctx = buildTurnContext({
+      text: "latest",
+      transcript: mappedTranscript,
+      rewound: opts?.rewound ?? false,
+      fresh: true,
+      replaysNatively: false,
+      keepExchanges: compaction.keepExchanges,
+      contextPolicy: compaction.contextPolicy,
+      summaryNote: activeSummaryNote,
+      summaryCoveredMessages: activeSummaryCovered,
+      windowMessages: 40,
+    });
+    const bounded = boundNativeTranscript(mappedTranscript, {
+      keepExchanges: compaction.keepExchanges,
+      policy: compaction.contextPolicy,
+      summaryNote: activeSummaryNote,
+      summaryCoveredMessages: activeSummaryCovered,
+      windowMessages: 40,
+    });
+    return { ctx, bounded };
+  }
+
+  it("validateCompactionCoverage binds the watermark to the exact covered prefix", () => {
+    const path = exchanges("V", 6);
+    const covered = path.slice(0, 4).map((m) => ({ id: m.id, text: m.text }));
+    const coverage = compactionCoverageFor(covered);
+    const replay = path.map((m) => ({ id: m.id, text: m.text }));
+
+    // The same prefix, with later messages appended, validates.
+    expect(validateCompactionCoverage(coverage, replay)).toBe(4);
+    // A different branch diverging inside the covered prefix does not.
+    const branched = [...path.slice(0, 2), ...exchanges("W", 4, 3)].map((m) => ({ id: m.id, text: m.text }));
+    expect(validateCompactionCoverage(coverage, branched)).toBeUndefined();
+    // An edit to a covered message (same id, new text) does not.
+    const edited = replay.map((m, i) => (i === 1 ? { ...m, text: "rewritten" } : m));
+    expect(validateCompactionCoverage(coverage, edited)).toBeUndefined();
+    // A replay too short to hold the covered prefix does not.
+    expect(validateCompactionCoverage(coverage, replay.slice(0, 3))).toBeUndefined();
+    // A summary persisted before provenance was recorded is not applied.
+    expect(validateCompactionCoverage({ coveredMessages: 4 } as never, replay)).toBeUndefined();
+    expect(validateCompactionCoverage(undefined, replay)).toBeUndefined();
+  });
+
+  it("windowTailMessages keeps whole exchanges at the cut", () => {
+    const five = exchanges("T", 2).concat([msg("Tu03", "user", "question T03\ndetail-Tq03")]);
+    expect(windowTailMessages(five, 40)).toEqual({ kept: five, droppedCount: 0 });
+    // A cut landing on a reply backs off so the reply keeps its prompt.
+    const windowed = windowTailMessages(five, 2);
+    expect(windowed.droppedCount).toBe(2);
+    expect(windowed.kept.map((m) => m.text)).toEqual(five.slice(2).map((m) => m.text));
+  });
+
+  it("branch switch: the old branch's summary no longer replaces the new branch's exchanges", () => {
+    const shared = exchanges("S", 1);
+    const branchA = [...shared, ...exchanges("A", 9, 2)];
+    const branchB = [...shared, ...exchanges("B", 9, 2)];
+    const bot = { contextPolicy: "hybrid" as const, contextBudgetKind: "off" as const };
+
+    const { compacted, summary } = endpointCompactNow(branchA, bot);
+    expect(compacted).toBe(true);
+    if (!summary) throw new Error("expected a persisted summary");
+    expect(summary.coveredMessages).toBe(4);
+    expect(summary.coveredMessageIds).toEqual(["Su01", "Sa01", "Au02", "Aa02"]);
+
+    // Control — same-path replay:  the watermark holds, as before.
+    const samePath = dispatchPayload(branchA, bot, summary);
+    expect(samePath.ctx.turnText).toContain("question A02");
+    expect(samePath.ctx.turnText).not.toContain("detail-Aq02");
+    expect(samePath.ctx.turnText).toContain("detail-Aq03");
+
+    // Branch switch (sets rewound):  A's coverage does not validate
+    // against B's prefix, so neither the count nor the note is applied —
+    // B's own second exchange replays verbatim, in both payload shapes.
+    const switched = dispatchPayload(branchB, bot, summary, { rewound: true });
+    expect(switched.ctx.turnText).toContain("detail-Bq02");
+    expect(switched.ctx.turnText).toContain("detail-Ba02");
+    expect(switched.ctx.turnText).not.toContain("question A02");
+    expect(switched.bounded.some((m) => m.text.includes("detail-Bq02"))).toBe(true);
+    expect(switched.bounded.some((m) => m.text.includes("question A02"))).toBe(false);
+    expect(switched.bounded).toHaveLength(20);
+  });
+
+  it("a replay exclusion that removes a covered message invalidates the watermark", () => {
+    const path = exchanges("X", 10);
+    const bot = { contextPolicy: "hybrid" as const, contextBudgetKind: "off" as const };
+    const { summary } = endpointCompactNow(path, bot);
+    if (!summary) throw new Error("expected a persisted summary");
+
+    const excluded = dispatchPayload(path, bot, summary, { excludeMessageIds: ["Xu02"] });
+    // Xu02 is inside the covered prefix; with it excluded from replay the
+    // prefix no longer matches, so the note and count stay unapplied and
+    // the surviving covered messages replay verbatim.
+    expect(excluded.ctx.turnText).toContain("detail-Xq01");
+    expect(excluded.ctx.turnText).not.toContain("earlier turns omitted");
+  });
+
+  it("deep history: compaction is applied before the window, and the note survives it", () => {
+    const thirty = exchanges("E", 30);
+    const bot = { contextPolicy: "hybrid" as const, contextBudgetKind: "exchanges" as const, contextBudgetValue: 25 };
+
+    const { compacted, summary } = endpointCompactNow(thirty, bot);
+    expect(compacted).toBe(true);
+    if (!summary) throw new Error("expected a persisted summary");
+    expect(summary.coveredMessages).toBe(10);
+
+    const { ctx, bounded } = dispatchPayload(thirty, bot, summary);
+    // The payload still begins at exchange 11 — the window's job — but
+    // the summary note is presented, paired with the omission marker for
+    // the window-dropped exchanges the note does not cover.
+    expect(ctx.turnText).toContain("10 earlier turns omitted");
+    expect(ctx.turnText).toContain(OMITTED_HISTORY);
+    expect(ctx.turnText).toContain("detail-Eq11");
+    expect(ctx.turnText).not.toContain("detail-Eq10");
+    expect(bounded[0]?.text).toContain("10 earlier turns omitted");
+    expect(bounded[0]?.text).toContain(OMITTED_HISTORY);
+    expect(bounded.some((m) => m.text.includes("detail-Eq11"))).toBe(true);
+    expect(bounded.some((m) => m.text.includes("detail-Eq10"))).toBe(false);
+
+    // The Off variant:  a covered count larger than the window offset is
+    // floored against the full path, not the windowed remainder.
+    const offBot = { contextPolicy: "hybrid" as const, contextBudgetKind: "off" as const };
+    const off = endpointCompactNow(thirty, offBot);
+    if (!off.summary) throw new Error("expected a persisted summary");
+    expect(off.summary.coveredMessages).toBe(44);
+    const offPayload = dispatchPayload(thirty, offBot, off.summary);
+    expect(offPayload.ctx.turnText).toContain("44 earlier turns omitted");
+    expect(offPayload.ctx.turnText).toContain("detail-Eq23");
+    expect(offPayload.ctx.turnText).not.toContain("detail-Eq22");
+  });
+
+  it("cutoff + Off: coverage persists without a note, and replay honors it until Revert", () => {
+    const ten = exchanges("C", 10);
+    const bot = { contextPolicy: "cutoff" as const, contextBudgetKind: "off" as const };
+
+    const before = dispatchPayload(ten, bot, undefined);
+    const { compacted, summary } = endpointCompactNow(ten, bot);
+    expect(compacted).toBe(true);
+    if (!summary) throw new Error("cutoff compaction must persist coverage");
+    expect(summary.text).toBeUndefined();
+    expect(summary.coveredMessages).toBe(4);
+    expect(summary.coveredMessageIds).toEqual(["Cu01", "Ca01", "Cu02", "Ca02"]);
+
+    const after = dispatchPayload(ten, bot, summary);
+    // The covered prefix is gone from both shapes, replaced by the
+    // omission marker — cutoff presents no note text — so the payloads
+    // differ from the pre-compaction ones the success report describes.
+    expect(after.ctx.turnText).not.toBe(before.ctx.turnText);
+    expect(after.ctx.turnText).toContain(OMITTED_HISTORY);
+    expect(after.ctx.turnText).not.toContain("earlier turns omitted");
+    expect(after.ctx.turnText).not.toContain("detail-Cq01");
+    expect(after.ctx.turnText).not.toContain("detail-Cq02");
+    expect(after.ctx.turnText).toContain("detail-Cq03");
+    expect(after.bounded[0]).toEqual({ role: "user", text: OMITTED_HISTORY });
+    expect(after.bounded.some((m) => m.text.includes("detail-Cq02"))).toBe(false);
+    expect(after.bounded.some((m) => m.text.includes("detail-Cq03"))).toBe(true);
+    expect(after.bounded).toHaveLength(17);
+
+    // Revert clears the summary and full replay returns.
+    const reverted = dispatchPayload(ten, bot, undefined);
+    expect(reverted.ctx.turnText).toBe(before.ctx.turnText);
+    expect(reverted.bounded).toEqual(before.bounded);
   });
 });
