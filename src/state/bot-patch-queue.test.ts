@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { DEFAULT_HYBRID_EXCHANGES } from "../../shared/bot-profile";
+import { buildExtractiveHistoryNote } from "../../server/drivers/acp/prompt-budget";
+import { compactionCoverageFor, resolveBotCompactionSettings, sliceTailExchanges } from "../../server/turn-context";
 import { applyBotPatch, createBotPatchQueue, mergeBotPatches, type BotUpdatePatch } from "./bot-patch-queue";
 import type { Bot, BotAnnouncement } from "./store";
 
@@ -299,5 +302,82 @@ describe("per-device voice patches", () => {
     expect(
       mergeBotPatches({ voices: { mac: "a" }, voice: "shared-1" }, { voices: { mac: null, iphone: "b" }, voice: "shared-2" }),
     ).toEqual({ voices: { mac: null, iphone: "b" }, voice: "shared-2" });
+  });
+});
+
+describe("Compact Now waits for the settings save (Codex seq 684)", () => {
+  it("flushes the queued patch before posting, so compaction uses the new settings", async () => {
+    // The server's stored settings: Hybrid (8) until the PATCH lands.
+    const serverSettings: { contextPolicy: string; contextBudgetKind: string; contextBudgetValue?: number } = {
+      contextPolicy: "hybrid",
+      contextBudgetKind: "exchanges",
+      contextBudgetValue: 8,
+    };
+    const order: string[] = [];
+    const queue = createBotPatchQueue({
+      send: async (_botId, patch) => {
+        order.push("PATCH");
+        Object.assign(serverSettings, patch);
+        return bot();
+      },
+      reconcile: async () => bot(),
+      onAuthoritative: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    const messages = Array.from({ length: 10 }, (_, i) => {
+      const n = String(i + 1).padStart(2, "0");
+      return [
+        { id: `u${n}`, role: "user" as const, kind: "text" as const, text: `question ${n}` },
+        { id: `a${n}`, role: "assistant" as const, kind: "text" as const, text: `answer ${n}` },
+      ];
+    }).flat();
+
+    // The compact endpoint's write, composed from the same pieces
+    // applyBotCompaction uses, against the server's stored settings.
+    const endpointCompactNow = () => {
+      const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(
+        serverSettings as Parameters<typeof resolveBotCompactionSettings>[0],
+      );
+      const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+      const transcript = messages.map((m) => ({ role: m.role, text: m.text }));
+      const { dropped } = sliceTailExchanges(transcript, keep);
+      if (dropped.length === 0) return undefined;
+      const coverage = compactionCoverageFor(
+        messages.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
+      );
+      return {
+        method: contextPolicy,
+        coveredMessages: dropped.length,
+        coveredMessageIds: coverage.coveredMessageIds,
+        note:
+          contextPolicy === "cutoff"
+            ? undefined
+            : buildExtractiveHistoryNote(
+                dropped.map((m) => m.text),
+                dropped.length,
+              ),
+      };
+    };
+
+    // The panel's Compact Now handler: flush the bot's queued patches,
+    // then post. The settings save for Minimal (1) — cutoff, one
+    // exchange — is enqueued in the same tick, still inside its
+    // debounce window when the click lands.
+    const onCompactNow = async () => {
+      await queue.flush("bot-1");
+      order.push("POST /compact");
+      return endpointCompactNow();
+    };
+    queue.enqueue(
+      "bot-1",
+      { contextPolicy: "cutoff", contextBudgetKind: "exchanges", contextBudgetValue: 1 } as BotUpdatePatch,
+      bot(),
+    );
+    const compacted = await onCompactNow();
+
+    expect(order).toEqual(["PATCH", "POST /compact"]);
+    expect(compacted?.method).toBe("cutoff");
+    expect(compacted?.coveredMessages).toBe(18);
   });
 });

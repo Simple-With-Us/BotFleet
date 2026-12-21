@@ -863,6 +863,16 @@ export interface BotRecord {
    * provider sessions still hold the abandoned branch, so the next turn
    * must start fresh (drop cursors) and replay the surviving path. */
   rewound?: boolean;
+  /** The thread whose engine sessions must rebuild once before resuming:
+   * set when a compaction takes effect on the thread (directly or when a
+   * staged request settles) and when one is reverted — a live session
+   * still holds the pre-compaction history, or lacks the history a
+   * revert restored, so the next turn on the thread starts fresh and
+   * replays under the new state, exactly as after a rewind.  Spent, with
+   * the thread's cursors, once a turn is actually dispatched on the
+   * rebuilt state; every other instance then rebuilds on its own next
+   * turn because its cursor is gone. */
+  contextRebuildThreadId?: string;
   pinned?: boolean;
   hidden?: boolean;
   /** The bot's On/Off switch (shared/bot-power.ts).  Absent or false = on.

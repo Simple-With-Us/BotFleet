@@ -3628,6 +3628,10 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
       manual,
     },
     pendingManualCompaction: undefined,
+    // The compaction takes effect with this write — directly or as a
+    // staged request settling — so every live session on the thread is
+    // stale from here:  the next turn rebuilds instead of resuming.
+    contextRebuildThreadId: bot.threadId,
   });
   if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
   return { compacted: true };
@@ -8161,6 +8165,14 @@ async function startTurn(
     opts?.ephemeralDispatch === true ||
     (!rewound &&
       engineIsFresh({ instanceId, lastInstanceId: task.lastInstanceId, resumeCursors: task.resumeCursors, transcript }));
+  // A compaction that took effect (or was reverted) since this thread's
+  // sessions were built leaves them holding the wrong history — the
+  // pre-compaction exchanges, or a replay missing what a revert
+  // restored.  The next turn rebuilds once, exactly as after a rewind:
+  // fresh replay, no cursor.  The marker is spent below, beside the
+  // rewind's, only once that turn is actually dispatched.
+  const contextRebuild =
+    !opts?.ephemeralDispatch && threadId === bot.threadId && bot.contextRebuildThreadId === threadId;
   // The message with a reply's framing and quoted excerpt, and the turn the
   // model actually gets: the comments ride with the message, the quotes as
   // data inside a records block and the notes as the person's own words
@@ -8195,7 +8207,7 @@ async function startTurn(
     text: turnBase,
     transcript: builderTranscript,
     rewound,
-    fresh,
+    fresh: fresh || contextRebuild,
     // Every chat-completions driver (minimax, openai-compat, grok) rebuilds
     // its own message history from `turnInput.transcript` each round, same
     // as a CLI driver replaying its own native session — so inlining the
@@ -9191,6 +9203,13 @@ async function startTurn(
       // dispatched: the rewind is spent, and the old cursors are dead
       if (!activeTurnOwners.isLatest(threadId, dispatchOwner.dispatchId)) return;
       if (rewound) store.patchBot(bot.id, { rewound: false, resumeCursors: {} });
+      // dispatched: the compaction rebuild is spent the same way — the
+      // rebuilt session is now the current one, and every other instance
+      // rebuilds on its own next turn because its cursor is gone.  A
+      // command turn never replays, so it does not spend the marker.
+      if (contextRebuild && !opts?.command) {
+        store.patchBot(bot.id, { contextRebuildThreadId: undefined, resumeCursors: {} });
+      }
       // and this engine now owns the thread's most recent turn
       store.markTaskDispatched(bot.id, threadId, instanceId);
       // a turn can settle before dispatch returns, and a poller started
@@ -18804,7 +18823,15 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "POST") {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      const updated = store.patchBot(bot.id, { contextSummary: undefined, pendingManualCompaction: undefined });
+      const updated = store.patchBot(bot.id, {
+        contextSummary: undefined,
+        pendingManualCompaction: undefined,
+        // Reverting a summary that was in effect restores the full
+        // history, which a live session built under the compaction does
+        // not hold:  the next turn rebuilds instead of resuming.  A
+        // staged request that never took effect needs no rebuild.
+        ...(bot.contextSummary !== undefined ? { contextRebuildThreadId: bot.threadId } : {}),
+      });
       if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
       return json(res, 200, { ok: true, bot: updated ? wireBot(updated) : wireBot(bot) });
     }

@@ -293,6 +293,21 @@ function peelInlineHarnessPrefix(region: string) {
   if (region.slice(pos).startsWith(OMITTED_HISTORY)) {
     pos += OMITTED_HISTORY.length;
     if (region[pos] === "\n") pos++;
+  } else if (/^\[\d+ earlier turns? omitted to fit the prompt budget\./.test(region.slice(pos))) {
+    // A validated compaction note rides at the head of the replay as a
+    // protected block of its own:  it is the server's coverage record for
+    // the exchanges it replaced, not a history turn, so it must stay
+    // outside the turn count and both budget passes — counting it as a
+    // turn lets the passes drop it and re-summarize its header, losing
+    // every excerpt it carries.  Its shape is
+    // buildExtractiveHistoryNote's:  the header line, up to a dozen
+    // single-line excerpts, and a closing line (the omission marker
+    // rides as a second line in the combo form), with no blank line
+    // inside, so the block ends at the first blank line — the separator
+    // buildTurnContext writes after it.  No blank line, no peel:  the
+    // text is not recognized as a note block and keeps today's handling.
+    const blockEnd = region.indexOf("\n\n", pos);
+    if (blockEnd !== -1) pos = blockEnd + 1;
   }
   if (region[pos] === "\n") pos++;
   return { prefix: region.slice(0, pos), body: region.slice(pos) };

@@ -359,7 +359,7 @@ function MemoryCard({ bot }: { bot: Bot }) {
 }
 
 export function SettingsPanel({ bot }: { bot: Bot }) {
-  const { state, dispatch } = useStore();
+  const { state, dispatch, flushBotPatches } = useStore();
   const { capabilities } = useDesktopCapabilities();
   const providerSupportsLocal = instanceSupportsLocalComputer(state.instances, bot);
   const localSelectable = localComputerSelectable({ capabilities, providerSupportsLocal });
@@ -783,7 +783,16 @@ export function SettingsPanel({ bot }: { bot: Bot }) {
               onHistorySummaryModel={(historySummaryModel) => patch({ historySummaryModel })}
               onContextConfig={(next) => patch(next)}
               onCompactNow={() => {
-                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact`, { method: "POST" }).catch((error: Error) => {
+                void (async () => {
+                  // The server compacts under the bot's SAVED settings,
+                  // and a settings change made just before this click is
+                  // still inside the patch queue's debounce — posting
+                  // first would compact under the old settings and
+                  // persist coverage for a configuration the user just
+                  // replaced.  Flush the queue so the save lands first.
+                  await flushBotPatches(bot.id);
+                  await api(`/api/bots/${encodeURIComponent(bot.id)}/compact`, { method: "POST" });
+                })().catch((error: Error) => {
                   console.warn("[history-compaction] the Compact Now request failed", error.message);
                 });
               }}

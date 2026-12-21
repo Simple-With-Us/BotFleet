@@ -7,12 +7,13 @@ import {
   DEFAULT_HYBRID_WINDOW_SHARE,
 } from "../shared/bot-profile.ts";
 import { parseBotProfilePatch } from "./bot-profile.ts";
-import { buildExtractiveHistoryNote } from "./drivers/acp/prompt-budget.ts";
+import { applyAcpPromptBudget, buildExtractiveHistoryNote } from "./drivers/acp/prompt-budget.ts";
 import {
   boundNativeTranscript,
   buildTurnContext,
   compactionCoverageFor,
   dropCoveredMessages,
+  engineIsFresh,
   OMITTED_HISTORY,
   resolveBotCompactionSettings,
   sliceTailExchanges,
@@ -558,5 +559,329 @@ describe("BF-2444 watermark provenance, windowing order, cutoff coverage (Codex 
     const reverted = dispatchPayload(ten, bot, undefined);
     expect(reverted.ctx.turnText).toBe(before.ctx.turnText);
     expect(reverted.bounded).toEqual(before.bounded);
+  });
+});
+
+describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex seq 684)", () => {
+  interface Msg {
+    id: string;
+    role: "user" | "assistant";
+    kind: "text";
+    text: string;
+    command?: boolean;
+  }
+
+  const msg = (id: string, role: "user" | "assistant", text: string): Msg => ({ id, role, kind: "text", text });
+
+  function exchanges(prefix: string, count: number, start = 1): Msg[] {
+    const out: Msg[] = [];
+    for (let i = start; i < start + count; i++) {
+      const n = String(i).padStart(2, "0");
+      out.push(msg(`${prefix}u${n}`, "user", `question ${prefix}${n}\ndetail-${prefix}q${n}`));
+      out.push(msg(`${prefix}a${n}`, "assistant", `answer ${prefix}${n}\ndetail-${prefix}a${n}`));
+    }
+    return out;
+  }
+
+  interface PersistedSummary {
+    threadId: string;
+    text?: string;
+    coveredMessages: number;
+    coveredMessageIds?: string[];
+    coveredPrefixHash?: string;
+    method: string;
+    manual: boolean;
+  }
+
+  interface BotState {
+    contextPolicy?: "hybrid" | "summarize" | "cutoff";
+    contextBudgetKind?: "exchanges" | "tokens" | "off";
+    contextBudgetValue?: number;
+    contextSummary?: PersistedSummary;
+    contextRebuildThreadId?: string;
+  }
+
+  // applyBotCompaction's write, composed from the same pieces production
+  // uses, including the session-rebuild marker the write now carries:
+  // a compaction taking effect leaves every live session on the thread
+  // holding the pre-compaction history.
+  function endpointCompactNow(messages: Msg[], bot: BotState) {
+    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
+    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
+    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
+    const { dropped } = sliceTailExchanges(transcript, keep);
+    if (dropped.length === 0) return { compacted: false };
+    const summaryNote =
+      contextPolicy === "cutoff"
+        ? undefined
+        : buildExtractiveHistoryNote(
+            dropped.map((m) => m.text),
+            dropped.length,
+          );
+    const coverage = compactionCoverageFor(
+      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
+    );
+    bot.contextSummary = {
+      threadId: "thread-1",
+      text: summaryNote,
+      coveredMessages: dropped.length,
+      coveredMessageIds: coverage.coveredMessageIds,
+      coveredPrefixHash: coverage.coveredPrefixHash,
+      method: contextPolicy,
+      manual: true,
+    };
+    bot.contextRebuildThreadId = "thread-1";
+    return { compacted: true };
+  }
+
+  // POST /compact/clear's write: the summary goes, and — because a
+  // summary was in effect — the rebuild marker is set, so the restored
+  // history reaches the driver instead of the compacted session resuming.
+  function endpointRevert(bot: BotState) {
+    const hadSummary = bot.contextSummary !== undefined;
+    bot.contextSummary = undefined;
+    if (hadSummary) bot.contextRebuildThreadId = "thread-1";
+  }
+
+  interface TaskState {
+    lastInstanceId?: string;
+    resumeCursors: Record<string, string>;
+  }
+
+  // sendTurn's driver input, composed from production's pieces in
+  // production's order: freshness from the task's cursor state, the
+  // rebuild marker forcing one fresh replay, coverage validation, then
+  // the cursor the driver is handed.
+  function driverInputFor(messages: Msg[], bot: BotState, task: TaskState, instanceId = "inst-1") {
+    const mappedEntries = messages
+      .filter((m) => m.kind === "text" && m.text && !m.command)
+      .map((m) => ({ id: m.id, rawText: m.text, role: m.role, text: m.text }));
+    const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
+    const rewound = false;
+    const contextRebuild = bot.contextRebuildThreadId === "thread-1";
+    const fresh = engineIsFresh({
+      instanceId,
+      lastInstanceId: task.lastInstanceId,
+      resumeCursors: task.resumeCursors,
+      transcript: mappedTranscript,
+    });
+    const compaction = resolveBotCompactionSettings(bot);
+    const summary = bot.contextSummary?.threadId === "thread-1" ? bot.contextSummary : undefined;
+    const activeSummaryCovered = summary
+      ? validateCompactionCoverage(
+          summary,
+          mappedEntries.map(({ id, rawText }) => ({ id, text: rawText })),
+        )
+      : undefined;
+    const activeSummaryNote = activeSummaryCovered !== undefined ? summary?.text : undefined;
+    const { turnText, resume } = buildTurnContext({
+      text: "send",
+      transcript: mappedTranscript,
+      rewound,
+      fresh: fresh || contextRebuild,
+      replaysNatively: false,
+      keepExchanges: compaction.keepExchanges,
+      contextPolicy: compaction.contextPolicy,
+      summaryNote: activeSummaryNote,
+      summaryCoveredMessages: activeSummaryCovered,
+      windowMessages: 40,
+    });
+    const bounded = boundNativeTranscript(mappedTranscript, {
+      keepExchanges: compaction.keepExchanges,
+      policy: compaction.contextPolicy,
+      summaryNote: activeSummaryNote,
+      summaryCoveredMessages: activeSummaryCovered,
+      windowMessages: 40,
+    });
+    return { turnText, bounded, resume, resumeCursor: resume ? task.resumeCursors[instanceId] : undefined };
+  }
+
+  // The dispatched-turn bookkeeping: the marker is spent with the
+  // thread's cursors, and the rebuilt session stores its own cursor.
+  function completeDispatch(bot: BotState, task: TaskState, instanceId = "inst-1") {
+    bot.contextRebuildThreadId = undefined;
+    task.resumeCursors = { [instanceId]: "cursor-new" };
+    task.lastInstanceId = instanceId;
+  }
+
+  it("Compact and Revert each rebuild the live session once, then it resumes", () => {
+    const ten = exchanges("R", 10);
+    const bot: BotState = { contextPolicy: "hybrid", contextBudgetKind: "off" };
+    const task: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old" } };
+
+    // Before any compaction the same-engine send resumes as always.
+    const before = driverInputFor(ten, bot, task);
+    expect(before.resume).toBe(true);
+    expect(before.resumeCursor).toBe("cursor-old");
+    expect(before.turnText).toBe("send");
+
+    expect(endpointCompactNow(ten, bot).compacted).toBe(true);
+    expect(bot.contextSummary?.coveredMessages).toBe(4);
+
+    // The next send does NOT resume the stale session: no cursor, and
+    // the replay it carries holds the note in place of the covered
+    // exchanges, in both payload shapes.
+    const rebuilt = driverInputFor(ten, bot, task);
+    expect(rebuilt.resume).toBe(false);
+    expect(rebuilt.resumeCursor).toBeUndefined();
+    expect(rebuilt.turnText).toContain("earlier turns omitted");
+    expect(rebuilt.turnText).not.toContain("detail-Rq01");
+    expect(rebuilt.turnText).toContain("detail-Rq03");
+    expect(rebuilt.bounded[0]?.text).toContain("earlier turns omitted");
+    expect(rebuilt.bounded.some((m) => m.text.includes("detail-Rq01"))).toBe(false);
+
+    // The rebuild is spent once: the following send resumes the NEW
+    // session's cursor.
+    completeDispatch(bot, task);
+    const resumed = driverInputFor(ten, bot, task);
+    expect(resumed.resume).toBe(true);
+    expect(resumed.resumeCursor).toBe("cursor-new");
+    expect(resumed.turnText).toBe("send");
+
+    // Revert restores the full history, and the live session — built
+    // under the compaction — does not hold it: one more rebuild, whose
+    // replay carries everything again.
+    endpointRevert(bot);
+    const restored = driverInputFor(ten, bot, task);
+    expect(restored.resume).toBe(false);
+    expect(restored.resumeCursor).toBeUndefined();
+    expect(restored.turnText).toContain("detail-Rq01");
+    expect(restored.turnText).toContain("detail-Ra10");
+    expect(restored.turnText).not.toContain("earlier turns omitted");
+
+    completeDispatch(bot, task);
+    const afterRevert = driverInputFor(ten, bot, task);
+    expect(afterRevert.resume).toBe(true);
+    expect(afterRevert.resumeCursor).toBe("cursor-new");
+  });
+
+  // The ACP driver's two budget passes, composed exactly as core.ts
+  // composes them: pass 1 collects dropped text, the driver builds its
+  // own note from it, pass 2 substitutes that note for the same number
+  // of dropped turns.
+  function acpFinalPrompt(composed: string, maxHistoryTurns: number) {
+    const planned = applyAcpPromptBudget({
+      composed,
+      userText: composed,
+      budgetBytes: null,
+      maxHistoryTurns,
+      collectDroppedText: true,
+    });
+    if (!planned.trimmed || planned.dropped.historyTurns === 0) return planned.text;
+    const note = buildExtractiveHistoryNote(planned.dropped.historyTexts ?? [], planned.dropped.historyTurns);
+    return applyAcpPromptBudget({
+      composed,
+      userText: composed,
+      budgetBytes: null,
+      maxHistoryTurns,
+      historySummary: { text: note, coversTurns: planned.dropped.historyTurns },
+    }).text;
+  }
+
+  it("the saved note's excerpts survive both ACP budget passes in the final prompt", () => {
+    const ten = exchanges("R", 10);
+    const bot: BotState = { contextPolicy: "hybrid", contextBudgetKind: "exchanges", contextBudgetValue: 8 };
+    expect(endpointCompactNow(ten, bot).compacted).toBe(true);
+    const summary = bot.contextSummary;
+    if (!summary?.text) throw new Error("expected a persisted note");
+    expect(summary.text).toContain("question R01");
+    expect(summary.text).toContain("answer R02");
+
+    // A fresh replay (the rebuild): the note plus the 16 kept messages.
+    const transcript = ten.map((m) => ({ role: m.role, text: m.text }));
+    const { turnText } = buildTurnContext({
+      text: "send",
+      transcript,
+      rewound: false,
+      fresh: true,
+      replaysNatively: false,
+      keepExchanges: 8,
+      contextPolicy: "hybrid",
+      summaryNote: summary.text,
+      summaryCoveredMessages: summary.coveredMessages,
+    });
+    expect(turnText).toContain("question R01");
+
+    // The dispatch converts Hybrid (8) into the ACP turn cap: 16 turns.
+    // The note is not one of them — it rides outside the count — so the
+    // final prompt still carries all four excerpts it saved.
+    const finalPrompt = acpFinalPrompt(turnText, 16);
+    expect(finalPrompt).toContain("question R01");
+    expect(finalPrompt).toContain("answer R01");
+    expect(finalPrompt).toContain("question R02");
+    expect(finalPrompt).toContain("answer R02");
+    expect(finalPrompt).toContain("question R03");
+    expect(finalPrompt).toContain("detail-Ra10");
+  });
+
+  it("byte-limit loss beyond the note's coverage is marked in both builders", () => {
+    const big = "x".repeat(70 * 1024);
+    const early = exchanges("B", 2);
+    const transcript: Array<{ role: "user" | "assistant"; text: string }> = [
+      ...early.map((m) => ({ role: m.role, text: m.text })),
+      { role: "user", text: big },
+      { role: "assistant", text: big },
+    ];
+    const note = buildExtractiveHistoryNote(
+      early.map((m) => m.text),
+      early.length,
+    );
+
+    const ctx = buildTurnContext({
+      text: "send",
+      transcript,
+      rewound: false,
+      fresh: true,
+      replaysNatively: false,
+      keepExchanges: undefined,
+      contextPolicy: "hybrid",
+      summaryNote: note,
+      summaryCoveredMessages: 4,
+    });
+    // The reply survives the 128 KiB cap; its prompt does not — and the
+    // notice says so instead of presenting the note as full coverage.
+    expect(ctx.turnText.split(big).length - 1).toBe(1);
+    expect(ctx.turnText).toContain("earlier turns omitted");
+    expect(ctx.turnText).toContain(OMITTED_HISTORY);
+
+    const bounded = boundNativeTranscript(transcript, {
+      keepExchanges: undefined,
+      policy: "hybrid",
+      summaryNote: note,
+      summaryCoveredMessages: 4,
+    });
+    expect(bounded.filter((m) => m.text === big)).toHaveLength(1);
+    expect(bounded[0]?.text).toContain("earlier turns omitted");
+    expect(bounded[0]?.text).toContain(OMITTED_HISTORY);
+
+    // Control: the same note with everything fitting keeps the note
+    // alone — the marker appears only for loss beyond the coverage.
+    const small: Array<{ role: "user" | "assistant"; text: string }> = [
+      ...early.map((m) => ({ role: m.role, text: m.text })),
+      { role: "user", text: "small question" },
+      { role: "assistant", text: "small answer" },
+    ];
+    const fitsCtx = buildTurnContext({
+      text: "send",
+      transcript: small,
+      rewound: false,
+      fresh: true,
+      replaysNatively: false,
+      keepExchanges: undefined,
+      contextPolicy: "hybrid",
+      summaryNote: note,
+      summaryCoveredMessages: 4,
+    });
+    expect(fitsCtx.turnText).toContain("earlier turns omitted");
+    expect(fitsCtx.turnText).not.toContain(OMITTED_HISTORY);
+    const fitsBounded = boundNativeTranscript(small, {
+      keepExchanges: undefined,
+      policy: "hybrid",
+      summaryNote: note,
+      summaryCoveredMessages: 4,
+    });
+    expect(fitsBounded[0]?.text).toContain("earlier turns omitted");
+    expect(fitsBounded[0]?.text).not.toContain(OMITTED_HISTORY);
   });
 });

@@ -293,33 +293,48 @@ export function boundNativeTranscript(
   }
 
   const sliceDropped = transcript.length - working.length;
-  const noticeText =
-    options?.policy !== "cutoff" && options?.summaryNote
-      ? options.summaryCoveredMessages !== undefined && sliceDropped > options.summaryCoveredMessages
-        ? `${options.summaryNote}\n${OMITTED_HISTORY}`
-        : options.summaryNote
-      : OMITTED_HISTORY;
-  // Leave space for the notice and message framing in the provider payload.
-  const contentBudget = MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64;
-  const kept: typeof transcript = [];
-  let bytes = 0;
-  let omitted = droppedByExchange;
-  for (let i = working.length - 1; i >= 0; i--) {
-    const entry = working[i];
-    const entryBytes = Buffer.byteLength(entry.text, "utf8");
-    if (bytes + entryBytes > contentBudget) {
-      omitted = true;
-      if (kept.length === 0) {
-        kept.unshift({ ...entry, text: clipUtf8(entry.text, contentBudget) });
+  const summaryNoteText = options?.summaryNote;
+  const noteApplies = options?.policy !== "cutoff" && !!summaryNoteText;
+  const comboNotice = noteApplies ? `${summaryNoteText}\n${OMITTED_HISTORY}` : OMITTED_HISTORY;
+  // The notice is picked before the byte pass because the pass budgets
+  // around it, but byte loss is only known after the pass — so the pass
+  // runs as a unit and re-runs once with the combo notice when the byte
+  // cap dropped history the note alone would have claimed to cover (the
+  // covered prefix is already gone by then, so byte loss is never inside
+  // what the note covers).
+  let noticeText = noteApplies
+    ? options?.summaryCoveredMessages !== undefined && sliceDropped > options.summaryCoveredMessages
+      ? comboNotice
+      : (summaryNoteText as string)
+    : OMITTED_HISTORY;
+  const accumulate = (budget: number) => {
+    const keptAcc: typeof transcript = [];
+    let accBytes = 0;
+    let accByteDropped = false;
+    for (let i = working.length - 1; i >= 0; i--) {
+      const entry = working[i];
+      const entryBytes = Buffer.byteLength(entry.text, "utf8");
+      if (accBytes + entryBytes > budget) {
+        accByteDropped = true;
+        if (keptAcc.length === 0) {
+          keptAcc.unshift({ ...entry, text: clipUtf8(entry.text, budget) });
+        }
+        break;
       }
-      break;
+      keptAcc.unshift(entry);
+      accBytes += entryBytes;
     }
-    kept.unshift(entry);
-    bytes += entryBytes;
+    return { kept: keptAcc, byteDropped: accByteDropped };
+  };
+  // Leave space for the notice and message framing in the provider payload.
+  let acc = accumulate(MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64);
+  if (acc.byteDropped && noteApplies && noticeText !== comboNotice) {
+    noticeText = comboNotice;
+    acc = accumulate(MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64);
   }
-  if (!omitted) return working;
-  kept.unshift({ role: "user", text: noticeText });
-  return kept;
+  if (!droppedByExchange && !acc.byteDropped) return working;
+  acc.kept.unshift({ role: "user", text: noticeText });
+  return acc.kept;
 }
 
 /** Room turns send recent messages as one prompt.  Keep the newest message
@@ -407,11 +422,13 @@ export function buildTurnContext(input: TurnContextInput): {
 
   const lines: string[] = [];
   let bytes = 0;
+  let byteDropped = false;
   for (let i = working.length - 1; i >= 0; i--) {
     const entry = `${working[i].role === "user" ? "User" : "Assistant"}: ${working[i].text}`;
     const entryBytes = Buffer.byteLength(entry, "utf8");
     if (bytes + entryBytes > MAX_REPLAY_BYTES) {
       truncated = true;
+      byteDropped = true;
       if (lines.length === 0) {
         // The newest entry alone is over budget — a single pasted message or a
         // long generated output.  Clip it instead of replaying it whole, so one
@@ -427,9 +444,15 @@ export function buildTurnContext(input: TurnContextInput): {
 
   const preamble = rewound ? REWOUND_PREAMBLE : FRESH_PREAMBLE;
   const sliceDropped = transcript.length - working.length;
+  // The omission marker pairs with the note whenever history was lost
+  // beyond what the note covers:  the slice/window dropping more than
+  // the covered count, or the byte cap dropping a kept message — byte
+  // loss happens after the covered prefix was already removed, so it is
+  // never inside what the note covers, and presenting the note alone
+  // would claim coverage the payload does not have.
   const noticeLine =
     contextPolicy !== "cutoff" && summaryNote
-      ? summaryCoveredMessages !== undefined && sliceDropped > summaryCoveredMessages
+      ? byteDropped || (summaryCoveredMessages !== undefined && sliceDropped > summaryCoveredMessages)
         ? `${summaryNote}\n${OMITTED_HISTORY}`
         : summaryNote
       : OMITTED_HISTORY;
