@@ -1426,8 +1426,7 @@ describe("BF-2444 cursor-write origins, displaced summaries, empty-session inval
     const msgsB = exchanges("B", 10);
     const taskA: TaskState = { threadId: "thread-A", resumeCursors: { "inst-1": "cursor-A-old" }, lastInstanceId: "inst-1" };
     const taskB: TaskState = { threadId: "thread-B", resumeCursors: { "inst-1": "cursor-B-old" }, lastInstanceId: "inst-1" };
-    const tasks: Record<string, TaskState> = { "thread-A": taskA, "thread-B": taskB };
-    const taskFor = (threadId: string) => tasks[threadId]!;
+    const taskFor = (threadId: string) => (threadId === "thread-A" ? taskA : taskB);
     const bot: BotState = {
       threadId: "thread-A",
       contextPolicy: "hybrid",
