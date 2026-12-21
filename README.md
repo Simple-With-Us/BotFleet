@@ -39,6 +39,14 @@ These are features this fork layered on after OpenMausBot.  **All of them are in
 - **System Auto default** — first visit follows this computer's light or dark look (Studio in light, Midnight in dark).  User Auto follows the same computer look with the light and dark themes you pick.  Manual theme rows stay available.  Code fences follow the painted theme so they stay readable.
 - **Always-on harness attach** — the desktop app attaches to an already-running BotFleet harness instead of forking a second one.
 
+### Recent Mac And iPhone Changes
+
+- **Conversations:** Start a new conversation from the Mac composer, press Up Arrow to edit the last prompt, and reply to a specific message in supported rooms. Searchable conversation steps and timing are back on Mac.
+- **Paired Files And Media:** Send a text file with a paired iPhone message, preview text documents in the conversation, and save the original attached image from a Mac or iPhone preview.
+- **Routine History:** Cancel one selected run from the Mac history instead of canceling the routine.
+
+These changes are in the public source; paired features require a compatible host and app build. The [native Mac beta](https://github.com/Simple-With-Us/BotFleet/releases/latest) and [product page](https://simplewithus.com/botfleet/) describe current availability.
+
 ### Engines, failover, and telemetry
 
 - **Native DeepSeek driver** — DeepSeek models join the engine list via a native driver plus the dsh bot, with in-app rates and token pricing.
