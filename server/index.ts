@@ -3584,6 +3584,10 @@ type BotRecordForCompaction = NonNullable<ReturnType<typeof store.bot>>;
 function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
   const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
   const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+  // The bot holds ONE summary: an effective compaction on this thread
+  // displaces the summary a different thread was compacted under.
+  const displacedSummaryThreadId =
+    bot.contextSummary && bot.contextSummary.threadId !== bot.threadId ? bot.contextSummary.threadId : undefined;
   const activeMessages = store.activePath(bot.threadId);
   const settled = activeMessages.filter((m) => m.kind === "text" && m.text && !m.command);
   const transcript = settled.map((m) => ({
@@ -3636,6 +3640,16 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
   // a retry whose rebuilt session never reported a replacement cursor
   // has nothing stale left to resume.
   store.requestContextRebuild(bot.id, bot.threadId);
+  // The displaced thread's sessions are stale the same way: they were
+  // built under a summary this write just replaced, so the history
+  // they hold is no longer the history a replay would build — the
+  // watermark is gone, and a fresh engine replays the full retained
+  // history.  Requesting its rebuild invalidates the cursors its task
+  // saved under the displaced summary, so no engine resumes the
+  // compacted history while another replays it whole.
+  if (displacedSummaryThreadId !== undefined) {
+    store.requestContextRebuild(bot.id, displacedSummaryThreadId);
+  }
   const settledBot = store.bot(bot.id) ?? updated;
   if (settledBot) broadcast({ kind: "bot", bot: wireBot(settledBot) });
   return { compacted: true };
@@ -5972,7 +5986,14 @@ bus.subscribe((event: RuntimeEvent) => {
         childSessionIds.note(event.threadId, event.providerInstanceId, event.sessionId, event.turnId);
       }
       if (bot && event.sessionId && event.providerInstanceId) {
-        store.setResumeCursor(bot.id, event.providerInstanceId, event.sessionId, event.threadId);
+        // The write names the rebuild sequence the originating turn was
+        // claimed under: a compact or a revert that landed after the
+        // claim superseded the history this session was built under,
+        // and its delayed start must not resurrect the cursor that
+        // request invalidated.  An event no live owner answers for
+        // names no origin and keeps the unconditional write.
+        const origin = activeTurnOwners.forEvent(event.threadId, event.providerInstanceId);
+        store.setResumeCursor(bot.id, event.providerInstanceId, event.sessionId, event.threadId, origin?.contextRebuildSeq);
       }
       break;
     case "session.invalidated":
@@ -8309,6 +8330,9 @@ async function startTurn(
     computerInputs: turnComputerInputs(bot, opts?.runOn),
     automationSource: opts?.automationSource,
     routineRunId: opts?.routineRunId,
+    // The history state this turn's sessions are built under, stamped
+    // for the cursor writes their session.started events will make.
+    contextRebuildSeq: bot.contextRebuildSeq ?? 0,
   });
   turnUsage.delete(threadId);
   turnStats.begin(threadId);

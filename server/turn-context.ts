@@ -290,6 +290,27 @@ export function consumeContextRebuild(ledger: ContextRebuildLedger, threadId: st
   return true;
 }
 
+/** The rebuild sequence a ledger has issued up to now. A dispatch reads
+ * this as its origin stamp: it names the history state every session
+ * the dispatch starts was built under. */
+export function contextRebuildOrigin(ledger: ContextRebuildLedger): number {
+  return ledger.contextRebuildSeq ?? 0;
+}
+
+/** Whether a resume-cursor write whose session originated at
+ * `originSeq` still belongs to the current history state. Requesting a
+ * rebuild invalidates the thread's stored cursors, but a session that
+ * started before the request can still report its start late — its
+ * event arriving after the invalidation must not write the cursor
+ * back, or a retry would resume the superseded session the rebuild
+ * exists to replace. The check is the bot-wide sequence, not the
+ * thread's pending entry: a request for any of the bot's threads
+ * supersedes the state a session was built under, and dropping such a
+ * write only ever costs a fresh replay, never a wrong resume. */
+export function cursorWriteIsCurrent(ledger: ContextRebuildLedger, originSeq: number): boolean {
+  return contextRebuildOrigin(ledger) <= originSeq;
+}
+
 /** Chat-completions drivers resend this history on every request and tool round.
  * Keep its newest complete turns within a byte budget; one oversized newest
  * turn is clipped so a single paste cannot defeat the limit. */

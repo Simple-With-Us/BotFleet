@@ -13,6 +13,8 @@ import {
   buildTurnContext,
   compactionCoverageFor,
   consumeContextRebuild,
+  contextRebuildOrigin,
+  cursorWriteIsCurrent,
   dropCoveredMessages,
   engineIsFresh,
   OMITTED_HISTORY,
@@ -1183,5 +1185,310 @@ describe("BF-2444 rebuild revisions and cursor invalidation (Codex seq 685)", ()
     const resumed = driverInputFor(ten, bot, task);
     expect(resumed.resume).toBe(true);
     expect(resumed.resumeCursor).toBe("cursor-new");
+  });
+});
+
+describe("BF-2444 cursor-write origins, displaced summaries, empty-session invalidation (Codex seq 686)", () => {
+  interface Msg {
+    id: string;
+    role: "user" | "assistant";
+    kind: "text";
+    text: string;
+    command?: boolean;
+  }
+
+  const msg = (id: string, role: "user" | "assistant", text: string): Msg => ({ id, role, kind: "text", text });
+
+  function exchanges(prefix: string, count: number): Msg[] {
+    const out: Msg[] = [];
+    for (let i = 1; i <= count; i++) {
+      const n = String(i).padStart(2, "0");
+      out.push(msg(`${prefix}u${n}`, "user", `question ${prefix}${n}\ndetail-${prefix}q${n}`));
+      out.push(msg(`${prefix}a${n}`, "assistant", `answer ${prefix}${n}\ndetail-${prefix}a${n}`));
+    }
+    return out;
+  }
+
+  interface BotState {
+    threadId: string;
+    contextPolicy?: "hybrid" | "summarize" | "cutoff";
+    contextBudgetKind?: "exchanges" | "tokens" | "off";
+    contextBudgetValue?: number;
+    contextSummary?: {
+      threadId: string;
+      text?: string;
+      coveredMessages: number;
+      coveredMessageIds?: string[];
+      coveredPrefixHash?: string;
+      method: string;
+      manual: boolean;
+    };
+    contextRebuilds?: Record<string, number>;
+    contextRebuildSeq?: number;
+    resumeCursors: Record<string, string>;
+  }
+
+  interface TaskState {
+    threadId: string;
+    lastInstanceId?: string;
+    resumeCursors: Record<string, string>;
+  }
+
+  // Store.requestContextRebuild, composed as production runs it.
+  function requestRebuild(bot: BotState, task: TaskState, threadId: string) {
+    requestContextRebuild(bot, threadId);
+    task.resumeCursors = {};
+    if (bot.threadId === threadId) bot.resumeCursors = {};
+  }
+
+  // applyBotCompaction's writes: the summary lands for the visible
+  // thread and its rebuild is requested — and so is the rebuild of a
+  // DIFFERENT thread whose summary the write displaces, since that
+  // thread's sessions were built under a watermark that no longer
+  // exists.
+  function endpointCompactNow(messages: Msg[], bot: BotState, taskFor: (threadId: string) => TaskState) {
+    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
+    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
+    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
+    const { dropped } = sliceTailExchanges(transcript, keep);
+    if (dropped.length === 0) return { compacted: false };
+    const displacedSummaryThreadId =
+      bot.contextSummary && bot.contextSummary.threadId !== bot.threadId ? bot.contextSummary.threadId : undefined;
+    const summaryNote =
+      contextPolicy === "cutoff"
+        ? undefined
+        : buildExtractiveHistoryNote(
+            dropped.map((m) => m.text),
+            dropped.length,
+          );
+    const coverage = compactionCoverageFor(
+      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
+    );
+    bot.contextSummary = {
+      threadId: bot.threadId,
+      text: summaryNote,
+      coveredMessages: dropped.length,
+      coveredMessageIds: coverage.coveredMessageIds,
+      coveredPrefixHash: coverage.coveredPrefixHash,
+      method: contextPolicy,
+      manual: true,
+    };
+    requestRebuild(bot, taskFor(bot.threadId), bot.threadId);
+    if (displacedSummaryThreadId !== undefined) {
+      requestRebuild(bot, taskFor(displacedSummaryThreadId), displacedSummaryThreadId);
+    }
+    return { compacted: true };
+  }
+
+  // POST /compact/clear's writes, as in the seq 685 suite.
+  function endpointRevert(bot: BotState, taskFor: (threadId: string) => TaskState) {
+    const summaryThreadId = bot.contextSummary?.threadId;
+    bot.contextSummary = undefined;
+    if (summaryThreadId !== undefined) requestRebuild(bot, taskFor(summaryThreadId), summaryThreadId);
+  }
+
+  // sendTurn's driver input for a named thread, as in the seq 685
+  // suite, plus the rebuild origin the dispatch claims with: the
+  // bot's rebuild sequence as it stands when the turn is claimed.
+  function driverInputFor(messages: Msg[], bot: BotState, task: TaskState, threadId: string, instanceId = "inst-1") {
+    const mappedEntries = messages
+      .filter((m) => m.kind === "text" && m.text && !m.command)
+      .map((m) => ({ id: m.id, rawText: m.text, role: m.role, text: m.text }));
+    const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
+    const rebuildRevision = threadId === bot.threadId ? pendingContextRebuild(bot, threadId) : undefined;
+    const contextRebuild = rebuildRevision !== undefined;
+    const fresh = engineIsFresh({
+      instanceId,
+      lastInstanceId: task.lastInstanceId,
+      resumeCursors: task.resumeCursors,
+      transcript: mappedTranscript,
+    });
+    const compaction = resolveBotCompactionSettings(bot);
+    const summary = bot.contextSummary?.threadId === threadId ? bot.contextSummary : undefined;
+    const covered = summary
+      ? validateCompactionCoverage(
+          summary,
+          mappedEntries.map(({ id, rawText }) => ({ id, text: rawText })),
+        )
+      : undefined;
+    const { turnText, resume } = buildTurnContext({
+      text: "send",
+      transcript: mappedTranscript,
+      rewound: false,
+      fresh: fresh || contextRebuild,
+      replaysNatively: false,
+      keepExchanges: compaction.keepExchanges,
+      contextPolicy: compaction.contextPolicy,
+      summaryNote: covered !== undefined ? summary?.text : undefined,
+      summaryCoveredMessages: covered,
+      windowMessages: 40,
+    });
+    return {
+      turnText,
+      resume,
+      resumeCursor: resume ? task.resumeCursors[instanceId] : undefined,
+      rebuildRevision,
+      originSeq: contextRebuildOrigin(bot),
+    };
+  }
+
+  // Store.setResumeCursor with the origin the session.started event
+  // names: a write whose originating turn predates the newest rebuild
+  // request is refused, so a delayed start cannot resurrect a cursor
+  // the request invalidated.
+  function sessionStarted(
+    bot: BotState,
+    task: TaskState,
+    instanceId: string,
+    cursor: string,
+    threadId: string,
+    originSeq?: number,
+  ) {
+    if (originSeq !== undefined && !cursorWriteIsCurrent(bot, originSeq)) return;
+    task.resumeCursors[instanceId] = cursor;
+    if (bot.threadId === threadId) bot.resumeCursors[instanceId] = cursor;
+  }
+
+  // The session.invalidated handler's write: Store.clearResumeCursor
+  // drops the cursor only while it still equals the named one.
+  function sessionInvalidated(bot: BotState, task: TaskState, instanceId: string, cursor: string, threadId: string) {
+    if (task.resumeCursors[instanceId] === cursor) delete task.resumeCursors[instanceId];
+    if (bot.threadId === threadId && bot.resumeCursors[instanceId] === cursor) delete bot.resumeCursors[instanceId];
+  }
+
+  function completeDispatch(bot: BotState, task: TaskState, threadId: string, rebuildRevision: number | undefined, instanceId = "inst-1") {
+    if (rebuildRevision !== undefined) consumeContextRebuild(bot, threadId, rebuildRevision);
+    task.lastInstanceId = instanceId;
+  }
+
+  it("a delayed session.started after Clear does not resurrect the compacted session's cursor", () => {
+    const ten = exchanges("L", 10);
+    const task: TaskState = { threadId: "thread-1", resumeCursors: { "inst-1": "cursor-old" }, lastInstanceId: "inst-1" };
+    const bot: BotState = {
+      threadId: "thread-1",
+      contextPolicy: "hybrid",
+      contextBudgetKind: "off",
+      resumeCursors: { "inst-1": "cursor-old" },
+    };
+    const taskFor = () => task;
+
+    // Compact: revision 1, cursors wiped, summary persisted.
+    expect(endpointCompactNow(ten, bot, taskFor).compacted).toBe(true);
+    expect(task.resumeCursors).toEqual({});
+
+    // The rebuild turn is claimed at origin 1; its session starts and
+    // the write is current, so the rebuilt cursor stands.
+    const d1 = driverInputFor(ten, bot, task, "thread-1");
+    expect(d1.rebuildRevision).toBe(1);
+    expect(d1.originSeq).toBe(1);
+    sessionStarted(bot, task, "inst-1", "sess-compacted", "thread-1", d1.originSeq);
+    completeDispatch(bot, task, "thread-1", d1.rebuildRevision);
+    expect(task.resumeCursors).toEqual({ "inst-1": "sess-compacted" });
+
+    // Clear: the summary goes, revision 2 is requested, cursors wiped.
+    endpointRevert(bot, taskFor);
+    expect(bot.contextSummary).toBeUndefined();
+    expect(task.resumeCursors).toEqual({});
+
+    // The compacted turn's DELAYED session.started arrives now, still
+    // naming origin 1: a rebuild was requested after its turn was
+    // claimed, so the write is refused — nothing is resurrected.
+    sessionStarted(bot, task, "inst-1", "sess-compacted", "thread-1", d1.originSeq);
+    expect(task.resumeCursors).toEqual({});
+    expect(bot.resumeCursors).toEqual({});
+
+    // The rebuild the Clear owed dispatches (origin 2) but the driver
+    // starts no replacement session; the revision is spent.
+    const d2 = driverInputFor(ten, bot, task, "thread-1");
+    expect(d2.rebuildRevision).toBe(2);
+    expect(d2.originSeq).toBe(2);
+    completeDispatch(bot, task, "thread-1", d2.rebuildRevision);
+
+    // The retry has nothing stale to resume: it replays the full
+    // history the revert restored.
+    const retry = driverInputFor(ten, bot, task, "thread-1");
+    expect(retry.resume).toBe(false);
+    expect(retry.resumeCursor).toBeUndefined();
+    expect(retry.turnText).toContain("detail-Lq01");
+
+    // And the guard is not a blanket refusal: the next session that
+    // starts under the current origin writes its cursor normally.
+    sessionStarted(bot, task, "inst-1", "sess-rebuilt", "thread-1", retry.originSeq);
+    expect(task.resumeCursors).toEqual({ "inst-1": "sess-rebuilt" });
+    const resumed = driverInputFor(ten, bot, task, "thread-1");
+    expect(resumed.resume).toBe(true);
+    expect(resumed.resumeCursor).toBe("sess-rebuilt");
+  });
+
+  it("compacting thread B invalidates the cursor thread A rebuilt under its displaced summary", () => {
+    const msgsA = exchanges("A", 10);
+    const msgsB = exchanges("B", 10);
+    const taskA: TaskState = { threadId: "thread-A", resumeCursors: { "inst-1": "cursor-A-old" }, lastInstanceId: "inst-1" };
+    const taskB: TaskState = { threadId: "thread-B", resumeCursors: { "inst-1": "cursor-B-old" }, lastInstanceId: "inst-1" };
+    const tasks: Record<string, TaskState> = { "thread-A": taskA, "thread-B": taskB };
+    const taskFor = (threadId: string) => tasks[threadId]!;
+    const bot: BotState = {
+      threadId: "thread-A",
+      contextPolicy: "hybrid",
+      contextBudgetKind: "off",
+      resumeCursors: { "inst-1": "cursor-A-old" },
+    };
+
+    // Compact A (visible), rebuild, and save A's rebuilt cursor.
+    expect(endpointCompactNow(msgsA, bot, taskFor).compacted).toBe(true);
+    const dA = driverInputFor(msgsA, bot, taskA, "thread-A");
+    sessionStarted(bot, taskA, "inst-1", "sess-A-compacted", "thread-A", dA.originSeq);
+    completeDispatch(bot, taskA, "thread-A", dA.rebuildRevision);
+    expect(taskA.resumeCursors).toEqual({ "inst-1": "sess-A-compacted" });
+
+    // Switch to B and compact B: B's summary displaces A's, and A's
+    // task is invalidated along with B's — its rebuilt cursor was
+    // built under a watermark that no longer exists.
+    bot.threadId = "thread-B";
+    bot.resumeCursors = { ...taskB.resumeCursors };
+    expect(endpointCompactNow(msgsB, bot, taskFor).compacted).toBe(true);
+    expect(bot.contextSummary?.threadId).toBe("thread-B");
+    expect(taskB.resumeCursors).toEqual({});
+    expect(taskA.resumeCursors).toEqual({});
+    expect(pendingContextRebuild(bot, "thread-A")).toBeDefined();
+
+    // Back on A, every engine agrees: no cursor to resume, no summary
+    // to apply — the full retained history replays.
+    bot.threadId = "thread-A";
+    const onCursorEngine = driverInputFor(msgsA, bot, taskA, "thread-A", "inst-1");
+    expect(onCursorEngine.resume).toBe(false);
+    expect(onCursorEngine.resumeCursor).toBeUndefined();
+    expect(onCursorEngine.turnText).toContain("detail-Aq01");
+    const onFreshEngine = driverInputFor(msgsA, bot, taskA, "thread-A", "inst-2");
+    expect(onFreshEngine.turnText).toContain("detail-Aq01");
+  });
+
+  it("a refused first turn's empty session is invalidated, so the next turn replays instead of resuming it", () => {
+    const ten = exchanges("P", 10);
+    const task: TaskState = { threadId: "thread-1", resumeCursors: {}, lastInstanceId: undefined };
+    const bot: BotState = { threadId: "thread-1", contextPolicy: "hybrid", contextBudgetKind: "off", resumeCursors: {} };
+
+    // The driver records the new session (session.started) and then
+    // refuses the prompt locally, before anything was sent.
+    sessionStarted(bot, task, "inst-1", "sess-empty", "thread-1");
+    task.lastInstanceId = "inst-1";
+    expect(task.resumeCursors).toEqual({ "inst-1": "sess-empty" });
+
+    // The refusal invalidates that session: exactly its cursor goes.
+    sessionInvalidated(bot, task, "inst-1", "sess-empty", "thread-1");
+    expect(task.resumeCursors).toEqual({});
+    expect(bot.resumeCursors).toEqual({});
+
+    // The next turn owes — and gets — the replay the refused turn
+    // never delivered.
+    const next = driverInputFor(ten, bot, task, "thread-1");
+    expect(next.resume).toBe(false);
+    expect(next.turnText).toContain("detail-Pq01");
+
+    // A stale invalidation never drops a newer session's cursor.
+    sessionStarted(bot, task, "inst-1", "sess-newer", "thread-1");
+    sessionInvalidated(bot, task, "inst-1", "sess-empty", "thread-1");
+    expect(task.resumeCursors).toEqual({ "inst-1": "sess-newer" });
   });
 });

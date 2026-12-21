@@ -18,6 +18,7 @@ import { interpretRecordList, loadGuarded, logRefusedSave } from "./store-guard.
 import { workspaceDir } from "./workspace.ts";
 import {
   consumeContextRebuild as spendContextRebuildEntry,
+  cursorWriteIsCurrent,
   requestContextRebuild as issueContextRebuildEntry,
 } from "./turn-context.ts";
 import { newId, type CloudBackend, type ModelSelection, type ThreadId, type TurnBillingMode } from "./contracts.ts";
@@ -2900,7 +2901,7 @@ export class Store {
     this.dropResumeCursor(botId, instanceId, threadId, (saved) => saved === cursor);
   }
 
-  setResumeCursor(botId: string, instanceId: string, cursor: unknown, threadId?: string) {
+  setResumeCursor(botId: string, instanceId: string, cursor: unknown, threadId?: string, originRebuildSeq?: number) {
     // An undefined/null cursor deletes the continuation unconditionally.
     if (cursor === undefined || cursor === null) {
       this.dropResumeCursor(botId, instanceId, threadId);
@@ -2908,6 +2909,15 @@ export class Store {
     }
     const bot = this.bot(botId);
     if (!bot) return;
+    // A write that names the rebuild sequence its session originated
+    // under is refused once a newer rebuild has been requested: the
+    // session was built under the superseded history state, and its
+    // start event arriving after the invalidation (a delayed
+    // session.started) must not resurrect the cursor the rebuild
+    // request already dropped — a retry would resume the very session
+    // the rebuild replaced.  Writes that name no origin keep the
+    // unconditional behavior they have always had.
+    if (originRebuildSeq !== undefined && !cursorWriteIsCurrent(bot, originRebuildSeq)) return;
     // the cursor belongs to the task that produced it, not to the bot
     const task = threadId ? this.taskByThread(botId, threadId) : this.activeTask(botId);
     if (task) task.resumeCursors[instanceId] = cursor;

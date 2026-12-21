@@ -555,6 +555,27 @@ describe("ACP turns (fake CLI)", () => {
     expect(methods).not.toContain("session/prompt");
   });
 
+  it("invalidates a brand-new session's recorded cursor when its prompt is refused before sending", async () => {
+    const dump = join(scratch, "ceiling-invalidate-rpc.json");
+    process.env.FAKE_ACP_RPC_DUMP = dump;
+    await create(GrokAgentDriver, "echo-gated", { promptBudgetBytes: 512 });
+    await instance.adapter.sendTurn({ threadId: "t-ceiling-invalidate", text: `HUGE ${"z".repeat(2000)}`, system: "SYS" });
+    const done = await recorder.until((event) => event.type === "turn.completed");
+    expect(done).toMatchObject({ ok: false, stopReason: "prompt_too_large" });
+    // session.started recorded the new session's resume cursor before
+    // the refusal; the session is empty (nothing was ever sent to it),
+    // so the refusal must also invalidate it — a later turn resuming
+    // that cursor would continue an empty conversation and silently
+    // drop the history this turn owed.
+    const started = recorder.events.find((event) => event.type === "session.started");
+    expect(started).toMatchObject({ sessionId: "fake-acp-session" });
+    const invalidated = recorder.events.find((event) => event.type === "session.invalidated");
+    expect(invalidated).toMatchObject({ sessionId: "fake-acp-session" });
+    expect(recorder.events.indexOf(invalidated!)).toBeGreaterThan(recorder.events.indexOf(started!));
+    const methods = JSON.parse(readFileSync(dump, "utf8")) as string[];
+    expect(methods).not.toContain("session/prompt");
+  });
+
   it("derives the prompt budget from contextCapTokens when no byte budget is set", async () => {
     expect(GrokAgentDriver.decodeConfig({ contextCapTokens: 524288 }).contextCapTokens).toBe(524288);
     expect(GrokAgentDriver.decodeConfig({ contextCapTokens: "big" }).contextCapTokens).toBeUndefined();

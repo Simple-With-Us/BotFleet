@@ -89,11 +89,17 @@ export interface BotPatchQueue {
    * once the lane settles: the saved bot after a successful PATCH, or —
    * after a rejection — the reconciled bot (which carries the committed
    * values when the response was merely lost, and the pre-edit values
-   * when the save truly failed).  Null when nothing authoritative is
-   * known (the lane was cancelled, or no save ever drained).  Callers
-   * that act on the assumption a setting persisted — Compact Now above
-   * all — must gate on this, never on `flush` alone: draining is not
-   * confirmation. */
+   * when the save truly failed).  With a lane running, that drain is
+   * the confirmation, scoped to the edit it carried.  With NO lane
+   * running there is no edit to confirm, and the queue's cache — the
+   * last save THIS queue drained — is not evidence about the server:
+   * another client's save since then is invisible to it, so the
+   * current server bot is read instead, and the cache answers only
+   * when that read fails.  Null when nothing authoritative is known
+   * (the lane was cancelled, or no save ever drained and the read
+   * found nothing).  Callers that act on the assumption a setting
+   * persisted — Compact Now above all — must gate on this, never on
+   * `flush` alone: draining is not confirmation. */
   flushConfirmed: (botId: string) => Promise<BotAnnouncement | null>;
   overlayFor: (botId: string) => BotUpdatePatch;
   cancel: (botId: string) => void;
@@ -233,6 +239,27 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
     return idle;
   };
 
+  /** Confirmation with no lane running: read the bot the server
+   * currently holds (the same re-read a rejection reconciles through)
+   * and cache it as the newest authoritative bot.  The cache answers
+   * only when the read itself fails or finds nothing — it is the last
+   * save this queue drained, and a save another client made since
+   * then must not be masked by it. */
+  const currentAuthoritative = async (botId: string): Promise<BotAnnouncement | null> => {
+    if (!disposed) {
+      try {
+        const bot = await options.reconcile(botId, new AbortController().signal);
+        if (bot) {
+          authoritative.set(botId, bot);
+          return bot;
+        }
+      } catch {
+        // The cache below is the best answer left.
+      }
+    }
+    return authoritative.get(botId) ?? null;
+  };
+
   return {
     enqueue(botId, patch, fallback) {
       if (disposed || !hasFields(patch)) return;
@@ -257,7 +284,12 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
     },
 
     flushConfirmed(botId) {
-      return waitForIdle(botId);
+      // A running lane confirms through its own drain — the PATCH
+      // response is the server state the pending edit produced.  An
+      // idle queue has no edit to confirm, so it reads the server's
+      // current bot instead of answering from its cache.
+      if (entries.has(botId)) return waitForIdle(botId);
+      return currentAuthoritative(botId);
     },
 
     overlayFor(botId) {

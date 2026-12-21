@@ -2894,6 +2894,16 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                   retry.compressionSettled = true;
                   announceCompression("not sent: prompt too large", 0, refusal.message);
                 }
+                if (openedNewSession && sessionStarted && sessionId) {
+                  // session.started already recorded this brand-new
+                  // session's resume cursor, but the prompt was refused
+                  // before anything was sent, so the session is empty.
+                  // Leaving the cursor in place would let the next turn
+                  // resume that empty session and silently drop the
+                  // history this turn owed it; invalidate the cursor so
+                  // the replay stays owed.
+                  emit({ ...base(threadId, turnId), type: "session.invalidated", sessionId, reason: "prompt_too_large" });
+                }
                 // Last resort: protected text alone is far past the budget.  Say
                 // so in the transcript instead of sending a prompt that size.
                 emit({ ...base(threadId, turnId), type: "runtime.error", message: refusal.message });
