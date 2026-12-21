@@ -2101,6 +2101,7 @@
     {"path":"src/lib/xai-transcription.ts","category":"ui-build","reason":"Import from src/lib/call-stt.ts"},
     {"path":"src/main.tsx","category":"ui-build","reason":"Linux entry point"},
     {"path":"src/state/bot-patch-queue.ts","category":"ui-build","reason":"Import from src/components/VoiceSettingsVisualFixture.tsx"},
+    {"path":"src/state/compaction-actions.ts","category":"ui-build","reason":"Import from src/components/SettingsPanel.tsx"},
     {"path":"src/state/store.tsx","category":"ui-build","reason":"Import from src/App.tsx"},
     {"path":"src/styles.css","category":"ui-build","reason":"Import from src/main.tsx"},
     {"path":"tsconfig.json","category":"install","reason":"Reviewed Linux delivery or build input"},
