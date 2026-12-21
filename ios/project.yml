@@ -29,10 +29,10 @@ packages:
     path: .
   Sentry:
     url: https://github.com/getsentry/sentry-cocoa.git
-    from: 9.36.1
+    from: 9.37.0
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle.git
-    exactVersion: 2.10.1
+    exactVersion: 2.11.0
 targets:
   BotFleet:
     type: application
