@@ -3618,7 +3618,8 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
   const updated = store.patchBot(bot.id, {
     contextSummary: {
       threadId: bot.threadId,
-      ...(summaryNote ? { text: summaryNote } : {}),
+      // Undefined under cutoff:  coverage persists without a note.
+      text: summaryNote,
       coveredMessages: dropped.length,
       coveredMessageIds: coverage.coveredMessageIds,
       coveredPrefixHash: coverage.coveredPrefixHash,

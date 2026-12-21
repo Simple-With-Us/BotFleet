@@ -361,9 +361,10 @@ describe("BF-2444 watermark provenance, windowing order, cutoff coverage (Codex 
     const coverage = compactionCoverageFor(
       settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
     );
-    const summary: PersistedSummary = {
+    const summary = {
       threadId: "thread-1",
-      ...(summaryNote ? { text: summaryNote } : {}),
+      // Undefined under cutoff:  coverage persists without a note.
+      text: summaryNote,
       coveredMessages: dropped.length,
       coveredMessageIds: coverage.coveredMessageIds,
       coveredPrefixHash: coverage.coveredPrefixHash,

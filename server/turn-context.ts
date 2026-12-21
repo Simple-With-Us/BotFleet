@@ -171,7 +171,7 @@ export function dropCoveredMessages<T extends { role: "user" | "assistant" }>(
 export function windowTailMessages<T extends { role: "user" | "assistant" }>(
   transcript: T[],
   windowMessages: number,
-): { kept: T[]; droppedCount: number } {
+) {
   if (windowMessages <= 0 || transcript.length <= windowMessages) {
     return { kept: transcript, droppedCount: 0 };
   }
@@ -215,7 +215,7 @@ function compactionPrefixHash(entries: ReadonlyArray<{ id: string; text: string 
  *  order they were dropped (the transcript's leading prefix). */
 export function compactionCoverageFor(
   dropped: ReadonlyArray<{ id: string; text: string }>,
-): CompactionCoverage {
+) {
   return {
     coveredMessageIds: dropped.map((m) => m.id),
     coveredPrefixHash: compactionPrefixHash(dropped),
