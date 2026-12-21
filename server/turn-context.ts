@@ -249,6 +249,47 @@ export function validateCompactionCoverage(
   return ids.length;
 }
 
+/** The rebuild bookkeeping a bot record carries: the threads whose engine
+ * sessions must rebuild once before they may resume, each named with the
+ * revision of the request that marked it, and the counter that issues
+ * those revisions. A single marker field cannot express this: a request
+ * for one thread must not disturb another thread's pending rebuild, and a
+ * repeated request for the same thread must supersede — never erase — the
+ * rebuild it already owed. */
+export interface ContextRebuildLedger {
+  contextRebuilds?: Record<string, number>;
+  contextRebuildSeq?: number;
+}
+
+/** Record that `threadId`'s engine sessions must rebuild before resuming,
+ * and return the revision identifying this request. Issuing a request is
+ * also what invalidates the thread's pre-existing resume cursors — that is
+ * the store's half of the operation (see Store.requestContextRebuild);
+ * cursors saved after the request belong to sessions built under the new
+ * state and are never touched by it. */
+export function requestContextRebuild(ledger: ContextRebuildLedger, threadId: string): number {
+  const revision = (ledger.contextRebuildSeq ?? 0) + 1;
+  ledger.contextRebuildSeq = revision;
+  (ledger.contextRebuilds ??= {})[threadId] = revision;
+  return revision;
+}
+
+/** The revision of the rebuild `threadId` still owes, if any. A dispatch
+ * reads this when it starts and spends exactly the revision it read. */
+export function pendingContextRebuild(ledger: ContextRebuildLedger, threadId: string): number | undefined {
+  return ledger.contextRebuilds?.[threadId];
+}
+
+/** Spend the rebuild a dispatch captured. Only the matching revision
+ * spends: if a newer compact or clear landed after the dispatch began,
+ * the entry now names that newer revision and the rebuild it owes
+ * survives this spend. Returns whether the entry was spent. */
+export function consumeContextRebuild(ledger: ContextRebuildLedger, threadId: string, revision: number): boolean {
+  if (ledger.contextRebuilds?.[threadId] !== revision) return false;
+  delete ledger.contextRebuilds[threadId];
+  return true;
+}
+
 /** Chat-completions drivers resend this history on every request and tool round.
  * Keep its newest complete turns within a byte budget; one oversized newest
  * turn is clipped so a single paste cannot defeat the limit. */

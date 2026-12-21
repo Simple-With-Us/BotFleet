@@ -16,6 +16,10 @@ import * as mdb from "./message-db.ts";
 import type { JsonValue } from "./schema.ts";
 import { interpretRecordList, loadGuarded, logRefusedSave } from "./store-guard.ts";
 import { workspaceDir } from "./workspace.ts";
+import {
+  consumeContextRebuild as spendContextRebuildEntry,
+  requestContextRebuild as issueContextRebuildEntry,
+} from "./turn-context.ts";
 import { newId, type CloudBackend, type ModelSelection, type ThreadId, type TurnBillingMode } from "./contracts.ts";
 import type { StoredMcpServer } from "./mcp-registry.ts";
 import { pickBotName } from "./names.ts";
@@ -863,16 +867,28 @@ export interface BotRecord {
    * provider sessions still hold the abandoned branch, so the next turn
    * must start fresh (drop cursors) and replay the surviving path. */
   rewound?: boolean;
-  /** The thread whose engine sessions must rebuild once before resuming:
-   * set when a compaction takes effect on the thread (directly or when a
-   * staged request settles) and when one is reverted — a live session
-   * still holds the pre-compaction history, or lacks the history a
-   * revert restored, so the next turn on the thread starts fresh and
-   * replays under the new state, exactly as after a rewind.  Spent, with
-   * the thread's cursors, once a turn is actually dispatched on the
-   * rebuilt state; every other instance then rebuilds on its own next
-   * turn because its cursor is gone. */
-  contextRebuildThreadId?: string;
+  /** The threads whose engine sessions must rebuild once before
+   * resuming, each named with the revision of the request that marked
+   * it: a request lands when a compaction takes effect on the thread
+   * (directly or when a staged request settles) and when one is
+   * reverted — a live session still holds the pre-compaction history,
+   * or lacks the history a revert restored, so the next turn on the
+   * thread starts fresh and replays under the new state, exactly as
+   * after a rewind.  The dispatch that performs the rebuild spends
+   * exactly the revision it captured, so a compact or a revert that
+   * lands after the dispatch began — or one naming another thread —
+   * leaves the rebuild it owes untouched, and a repeated request
+   * supersedes rather than erases.  Requesting the rebuild is also
+   * what invalidates the thread's stored cursors (Store
+   * .requestContextRebuild), so no engine — the one that rebuilds, a
+   * retry of it, or a sibling — can resume a session built under the
+   * old state, while cursors a rebuilt session saves afterwards stand.
+   * See requestContextRebuild / consumeContextRebuild in
+   * turn-context.ts. */
+  contextRebuilds?: Record<string, number>;
+  /** Issues contextRebuilds revisions; only ever increases, so a spend
+   * can tell the request it captured from a newer one. */
+  contextRebuildSeq?: number;
   pinned?: boolean;
   hidden?: boolean;
   /** The bot's On/Off switch (shared/bot-power.ts).  Absent or false = on.
@@ -2925,6 +2941,48 @@ export class Store {
     // window — the next turn would otherwise resume the rejected thread.
     this.flushBotsNow();
     this.emit({ type: "bot", botId });
+  }
+
+  /** Record that a compaction took effect on `threadId` (or a summary on
+   *  it was reverted): the thread's engine sessions must rebuild before
+   *  they may resume, and every cursor the thread's task already holds is
+   *  invalidated — all instances, the task's own map and, when the thread
+   *  is the one visible in chat, the bot's legacy mirror.  Invalidating
+   *  here, at request time rather than when the rebuild is spent, is what
+   *  closes the stale-resume window: a rebuild whose session never
+   *  reports a replacement cursor leaves nothing behind to resume, on
+   *  the rebuilding engine or on any sibling.  Cursors saved after this
+   *  call belong to sessions built under the new state and are never
+   *  touched by it.  Returns the rebuild revision the request issued. */
+  requestContextRebuild(botId: string, threadId: string): number | undefined {
+    const bot = this.bot(botId);
+    if (!bot) return undefined;
+    const revision = issueContextRebuildEntry(bot, threadId);
+    const task = this.taskByThread(botId, threadId);
+    if (task) task.resumeCursors = {};
+    if (bot.threadId === threadId) bot.resumeCursors = {};
+    this.saveBots();
+    // The invalidation must survive a restart in the roster debounce
+    // window — the next turn would otherwise resume the rejected history.
+    this.flushBotsNow();
+    this.emit({ type: "bot", botId });
+    return revision;
+  }
+
+  /** Spend the rebuild revision a dispatch captured for `threadId`.
+   *  Only the matching revision spends: a compact or a clear that landed
+   *  after the dispatch began issued a newer revision, and that rebuild
+   *  is still owed.  No cursors are touched here — the rebuilt session's
+   *  own cursor, saved when it started, is the one the next turn must
+   *  resume, and clearing maps at spend time was what let a retry fall
+   *  back to whatever the task still held. */
+  consumeContextRebuild(botId: string, threadId: string, revision: number): boolean {
+    const bot = this.bot(botId);
+    if (!bot) return false;
+    if (!spendContextRebuildEntry(bot, threadId, revision)) return false;
+    this.saveBots();
+    this.emit({ type: "bot", botId });
+    return true;
   }
 
   /** Record which instance just took a turn on this task. Called at

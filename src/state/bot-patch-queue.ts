@@ -67,7 +67,7 @@ interface BotPatchQueueEntry {
   running: boolean;
   controller: AbortController | null;
   cancelled: boolean;
-  idleWaiters: Array<() => void>;
+  idleWaiters: Array<(bot: BotAnnouncement | null) => void>;
 }
 
 export interface BotPatchQueueOptions {
@@ -85,6 +85,16 @@ export interface BotPatchQueueOptions {
 export interface BotPatchQueue {
   enqueue: (botId: string, patch: BotUpdatePatch, fallback: BotAnnouncement) => void;
   flush: (botId: string) => Promise<void>;
+  /** Flush like `flush`, and report the bot the server actually holds
+   * once the lane settles: the saved bot after a successful PATCH, or —
+   * after a rejection — the reconciled bot (which carries the committed
+   * values when the response was merely lost, and the pre-edit values
+   * when the save truly failed).  Null when nothing authoritative is
+   * known (the lane was cancelled, or no save ever drained).  Callers
+   * that act on the assumption a setting persisted — Compact Now above
+   * all — must gate on this, never on `flush` alone: draining is not
+   * confirmation. */
+  flushConfirmed: (botId: string) => Promise<BotAnnouncement | null>;
   overlayFor: (botId: string) => BotUpdatePatch;
   cancel: (botId: string) => void;
   /** Undo a dispose. Exists for React StrictMode, whose dev-mode mount probe
@@ -132,13 +142,19 @@ export function applyBotPatch<T extends { voices?: BotVoices | null }>(bot: T, p
  */
 export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueue {
   const entries = new Map<string, BotPatchQueueEntry>();
+  /** The newest bot the server is known to hold, per bot: set from a
+   * successful PATCH response and from the bot a rejection reconciles
+   * to.  Survives the entry itself so a `flushConfirmed` that arrives
+   * after the lane drained still reports what persisted. */
+  const authoritative = new Map<string, BotAnnouncement>();
   const delayMs = options.delayMs ?? 400;
   let disposed = false;
 
   const settleIfIdle = (entry: BotPatchQueueEntry) => {
     if (entry.running || entry.timer !== null || hasFields(entry.pending)) return;
     entries.delete(entry.botId);
-    for (const resolve of entry.idleWaiters.splice(0)) resolve();
+    const bot = authoritative.get(entry.botId) ?? entry.fallback ?? null;
+    for (const resolve of entry.idleWaiters.splice(0)) resolve(bot);
   };
 
   const drain = async (entry: BotPatchQueueEntry): Promise<void> => {
@@ -154,6 +170,7 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
       const bot = await options.send(entry.botId, patch, controller.signal);
       if (disposed || entry.cancelled) return;
       entry.fallback = bot;
+      authoritative.set(entry.botId, bot);
       options.onAuthoritative(bot, stateOverlay(entry.pending));
     } catch (caught) {
       if (!disposed && !entry.cancelled) {
@@ -163,7 +180,14 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
         let bot: BotAnnouncement | null = entry.fallback;
         try {
           bot = await options.reconcile(entry.botId, controller.signal);
-          if (bot) entry.fallback = bot;
+          if (bot) {
+            entry.fallback = bot;
+            // The reconciled bot is what the server holds — the values
+            // it committed despite the lost response, or the pre-edit
+            // values when the save truly failed.  Either way it is the
+            // confirmation a flush reports.
+            authoritative.set(entry.botId, bot);
+          }
         } catch {
           // The captured pre-edit bot is safer than leaving rejected input in
           // state when the reconciliation request is unavailable too.
@@ -193,6 +217,22 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
     }, delayMs);
   };
 
+  /** Drain the bot's lane now and settle with the bot the server is
+   * known to hold (see `flushConfirmed`).  With no lane entry, the last
+   * authoritative bot — or null, when no save ever drained — answers. */
+  const waitForIdle = (botId: string): Promise<BotAnnouncement | null> => {
+    const entry = entries.get(botId);
+    if (!entry) return Promise.resolve(authoritative.get(botId) ?? null);
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const idle = new Promise<BotAnnouncement | null>((resolve) => entry.idleWaiters.push(resolve));
+    void drain(entry);
+    settleIfIdle(entry);
+    return idle;
+  };
+
   return {
     enqueue(botId, patch, fallback) {
       if (disposed || !hasFields(patch)) return;
@@ -213,16 +253,11 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
     },
 
     flush(botId) {
-      const entry = entries.get(botId);
-      if (!entry) return Promise.resolve();
-      if (entry.timer !== null) {
-        clearTimeout(entry.timer);
-        entry.timer = null;
-      }
-      const idle = new Promise<void>((resolve) => entry.idleWaiters.push(resolve));
-      void drain(entry);
-      settleIfIdle(entry);
-      return idle;
+      return waitForIdle(botId).then(() => undefined);
+    },
+
+    flushConfirmed(botId) {
+      return waitForIdle(botId);
     },
 
     overlayFor(botId) {
@@ -237,7 +272,8 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
       if (entry.timer !== null) clearTimeout(entry.timer);
       entry.controller?.abort();
       entries.delete(botId);
-      for (const resolve of entry.idleWaiters.splice(0)) resolve();
+      const bot = authoritative.get(botId) ?? null;
+      for (const resolve of entry.idleWaiters.splice(0)) resolve(bot);
     },
 
     revive() {
@@ -250,7 +286,8 @@ export function createBotPatchQueue(options: BotPatchQueueOptions): BotPatchQueu
         entry.cancelled = true;
         if (entry.timer !== null) clearTimeout(entry.timer);
         entry.controller?.abort();
-        for (const resolve of entry.idleWaiters.splice(0)) resolve();
+        const bot = authoritative.get(entry.botId) ?? null;
+        for (const resolve of entry.idleWaiters.splice(0)) resolve(bot);
       }
       entries.clear();
     },

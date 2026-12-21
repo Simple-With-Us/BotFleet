@@ -359,7 +359,7 @@ function MemoryCard({ bot }: { bot: Bot }) {
 }
 
 export function SettingsPanel({ bot }: { bot: Bot }) {
-  const { state, dispatch, flushBotPatches } = useStore();
+  const { state, dispatch, flushBotPatches, confirmBotPatches } = useStore();
   const { capabilities } = useDesktopCapabilities();
   const providerSupportsLocal = instanceSupportsLocalComputer(state.instances, bot);
   const localSelectable = localComputerSelectable({ capabilities, providerSupportsLocal });
@@ -789,8 +789,31 @@ export function SettingsPanel({ bot }: { bot: Bot }) {
                   // still inside the patch queue's debounce — posting
                   // first would compact under the old settings and
                   // persist coverage for a configuration the user just
-                  // replaced.  Flush the queue so the save lands first.
-                  await flushBotPatches(bot.id);
+                  // replaced.  Flush the queue so the save lands first —
+                  // and gate the POST on confirmation that it landed:
+                  // the queue draining is not confirmation.  A rejected
+                  // save leaves the server on the old settings (the
+                  // queue's error path has already surfaced that and
+                  // rolled the panel back), so compacting then would
+                  // persist a summary under settings the user replaced
+                  // and the server never accepted.  The reconciled bot
+                  // answers for the lost-response case too: when the
+                  // PATCH committed despite its response being lost,
+                  // the saved values match and the POST proceeds.
+                  if (confirmBotPatches) {
+                    const saved = await confirmBotPatches(bot.id);
+                    const persisted =
+                      saved !== null &&
+                      (saved.contextPolicy ?? undefined) === (bot.contextPolicy ?? undefined) &&
+                      (saved.contextBudgetKind ?? undefined) === (bot.contextBudgetKind ?? undefined) &&
+                      (saved.contextBudgetValue ?? undefined) === (bot.contextBudgetValue ?? undefined);
+                    if (!persisted) {
+                      console.warn("[history-compaction] Compact Now skipped: the settings change did not persist");
+                      return;
+                    }
+                  } else {
+                    await flushBotPatches(bot.id);
+                  }
                   await api(`/api/bots/${encodeURIComponent(bot.id)}/compact`, { method: "POST" });
                 })().catch((error: Error) => {
                   console.warn("[history-compaction] the Compact Now request failed", error.message);

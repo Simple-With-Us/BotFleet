@@ -615,7 +615,7 @@ import { deterministicSpokenText, summarizeForVoiceDetailed, voiceSummaryWorthSt
 import { isWrittenScript, MessageAudio, type SummarizedSpeech } from "./tts/message-audio.ts";
 import { narrateTool, toUtterances } from "./tts/speech-text.ts";
 import { fitListToBudget, serializedPreview } from "./serialized-preview.ts";
-import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, compactionCoverageFor, engineIsFresh, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, sliceTailExchanges, validateCompactionCoverage } from "./turn-context.ts";
+import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, compactionCoverageFor, engineIsFresh, pendingContextRebuild, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, sliceTailExchanges, validateCompactionCoverage } from "./turn-context.ts";
 import { TurnWatchdog } from "./turn-watchdog.ts";
 import {
   ensureWorkspace,
@@ -3628,12 +3628,16 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
       manual,
     },
     pendingManualCompaction: undefined,
-    // The compaction takes effect with this write — directly or as a
-    // staged request settling — so every live session on the thread is
-    // stale from here:  the next turn rebuilds instead of resuming.
-    contextRebuildThreadId: bot.threadId,
   });
-  if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
+  // The compaction takes effect with this write — directly or as a
+  // staged request settling — so every live session on the thread is
+  // stale from here:  requesting the rebuild invalidates the thread's
+  // stored cursors, so the next turn rebuilds instead of resuming, and
+  // a retry whose rebuilt session never reported a replacement cursor
+  // has nothing stale left to resume.
+  store.requestContextRebuild(bot.id, bot.threadId);
+  const settledBot = store.bot(bot.id) ?? updated;
+  if (settledBot) broadcast({ kind: "bot", bot: wireBot(settledBot) });
   return { compacted: true };
 }
 
@@ -8169,10 +8173,14 @@ async function startTurn(
   // sessions were built leaves them holding the wrong history — the
   // pre-compaction exchanges, or a replay missing what a revert
   // restored.  The next turn rebuilds once, exactly as after a rewind:
-  // fresh replay, no cursor.  The marker is spent below, beside the
-  // rewind's, only once that turn is actually dispatched.
-  const contextRebuild =
-    !opts?.ephemeralDispatch && threadId === bot.threadId && bot.contextRebuildThreadId === threadId;
+  // fresh replay, no cursor.  The dispatch captures the pending rebuild
+  // revision here and spends exactly that revision below, beside the
+  // rewind's, only once the turn is actually dispatched — a compact or
+  // a clear that lands in between issues a newer revision, and that
+  // rebuild survives this turn's spend.
+  const contextRebuildRevision =
+    !opts?.ephemeralDispatch && threadId === bot.threadId ? pendingContextRebuild(bot, threadId) : undefined;
+  const contextRebuild = contextRebuildRevision !== undefined;
   // The message with a reply's framing and quoted excerpt, and the turn the
   // model actually gets: the comments ride with the message, the quotes as
   // data inside a records block and the notes as the person's own words
@@ -9203,12 +9211,15 @@ async function startTurn(
       // dispatched: the rewind is spent, and the old cursors are dead
       if (!activeTurnOwners.isLatest(threadId, dispatchOwner.dispatchId)) return;
       if (rewound) store.patchBot(bot.id, { rewound: false, resumeCursors: {} });
-      // dispatched: the compaction rebuild is spent the same way — the
-      // rebuilt session is now the current one, and every other instance
-      // rebuilds on its own next turn because its cursor is gone.  A
-      // command turn never replays, so it does not spend the marker.
+      // dispatched: the compaction rebuild is spent — only the revision
+      // this dispatch captured, so a newer compact or clear that landed
+      // while the turn was in flight keeps the rebuild it is owed.  No
+      // cursor maps are cleared here:  requesting the rebuild already
+      // invalidated the thread's old cursors, and the cursor the rebuilt
+      // session saved when it started is the one the next turn resumes.
+      // A command turn never replays, so it does not spend the rebuild.
       if (contextRebuild && !opts?.command) {
-        store.patchBot(bot.id, { contextRebuildThreadId: undefined, resumeCursors: {} });
+        store.consumeContextRebuild(bot.id, threadId, contextRebuildRevision!);
       }
       // and this engine now owns the thread's most recent turn
       store.markTaskDispatched(bot.id, threadId, instanceId);
@@ -18823,17 +18834,22 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "POST") {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
+      // Reverting a summary that was in effect restores the full
+      // history, which a live session built under the compaction does
+      // not hold:  the summary's own thread owes a rebuild, requested
+      // under a fresh revision — a second Clear, or a Clear on another
+      // thread, supersedes or leaves standing the rebuild already owed
+      // instead of erasing it.  A staged request that never took
+      // effect needs no rebuild.
+      const summaryThreadId = bot.contextSummary?.threadId;
       const updated = store.patchBot(bot.id, {
         contextSummary: undefined,
         pendingManualCompaction: undefined,
-        // Reverting a summary that was in effect restores the full
-        // history, which a live session built under the compaction does
-        // not hold:  the next turn rebuilds instead of resuming.  A
-        // staged request that never took effect needs no rebuild.
-        contextRebuildThreadId: bot.contextSummary !== undefined ? bot.threadId : undefined,
       });
-      if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
-      return json(res, 200, { ok: true, bot: updated ? wireBot(updated) : wireBot(bot) });
+      if (summaryThreadId !== undefined) store.requestContextRebuild(bot.id, summaryThreadId);
+      const latest = store.bot(bot.id) ?? updated;
+      if (latest) broadcast({ kind: "bot", bot: wireBot(latest) });
+      return json(res, 200, { ok: true, bot: latest ? wireBot(latest) : wireBot(bot) });
     }
 
     // ── slash commands: the menu, and the structured way to run one ─────────

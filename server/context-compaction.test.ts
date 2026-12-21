@@ -12,9 +12,12 @@ import {
   boundNativeTranscript,
   buildTurnContext,
   compactionCoverageFor,
+  consumeContextRebuild,
   dropCoveredMessages,
   engineIsFresh,
   OMITTED_HISTORY,
+  pendingContextRebuild,
+  requestContextRebuild,
   resolveBotCompactionSettings,
   sliceTailExchanges,
   validateCompactionCoverage,
@@ -598,14 +601,18 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
     contextBudgetKind?: "exchanges" | "tokens" | "off";
     contextBudgetValue?: number;
     contextSummary?: PersistedSummary;
-    contextRebuildThreadId?: string;
+    contextRebuilds?: Record<string, number>;
+    contextRebuildSeq?: number;
+    resumeCursors?: Record<string, string>;
   }
 
-  // applyBotCompaction's write, composed from the same pieces production
-  // uses, including the session-rebuild marker the write now carries:
-  // a compaction taking effect leaves every live session on the thread
-  // holding the pre-compaction history.
-  function endpointCompactNow(messages: Msg[], bot: BotState) {
+  // applyBotCompaction's writes, composed from the same pieces
+  // production uses: the summary lands, and Store.requestContextRebuild
+  // records the rebuild the thread now owes and invalidates the cursors
+  // its task already holds — a compaction taking effect leaves every
+  // live session on the thread holding the pre-compaction history, and
+  // none of them may be resumed under the new state.
+  function endpointCompactNow(messages: Msg[], bot: BotState, task?: TaskState) {
     const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
     const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
     const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
@@ -631,17 +638,25 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
       method: contextPolicy,
       manual: true,
     };
-    bot.contextRebuildThreadId = "thread-1";
+    requestContextRebuild(bot, "thread-1");
+    if (task) task.resumeCursors = {};
+    bot.resumeCursors = {};
     return { compacted: true };
   }
 
-  // POST /compact/clear's write: the summary goes, and — because a
-  // summary was in effect — the rebuild marker is set, so the restored
-  // history reaches the driver instead of the compacted session resuming.
-  function endpointRevert(bot: BotState) {
+  // POST /compact/clear's writes: the summary goes, and — because a
+  // summary was in effect — a rebuild is requested for its thread under
+  // a fresh revision, invalidating the cursors its task holds, so the
+  // restored history reaches the driver instead of the compacted
+  // session resuming.
+  function endpointRevert(bot: BotState, task?: TaskState) {
     const hadSummary = bot.contextSummary !== undefined;
     bot.contextSummary = undefined;
-    if (hadSummary) bot.contextRebuildThreadId = "thread-1";
+    if (hadSummary) {
+      requestContextRebuild(bot, "thread-1");
+      if (task) task.resumeCursors = {};
+      bot.resumeCursors = {};
+    }
   }
 
   interface TaskState {
@@ -659,7 +674,8 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
       .map((m) => ({ id: m.id, rawText: m.text, role: m.role, text: m.text }));
     const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
     const rewound = false;
-    const contextRebuild = bot.contextRebuildThreadId === "thread-1";
+    const rebuildRevision = pendingContextRebuild(bot, "thread-1");
+    const contextRebuild = rebuildRevision !== undefined;
     const fresh = engineIsFresh({
       instanceId,
       lastInstanceId: task.lastInstanceId,
@@ -694,20 +710,31 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
       summaryCoveredMessages: activeSummaryCovered,
       windowMessages: 40,
     });
-    return { turnText, bounded, resume, resumeCursor: resume ? task.resumeCursors[instanceId] : undefined };
+    return { turnText, bounded, resume, resumeCursor: resume ? task.resumeCursors[instanceId] : undefined, rebuildRevision };
   }
 
-  // The dispatched-turn bookkeeping: the marker is spent with the
-  // thread's cursors, and the rebuilt session stores its own cursor.
-  function completeDispatch(bot: BotState, task: TaskState, instanceId = "inst-1") {
-    bot.contextRebuildThreadId = undefined;
-    task.resumeCursors = { [instanceId]: "cursor-new" };
+  // The dispatched-turn bookkeeping, in production's shape: the spend
+  // consumes exactly the rebuild revision the dispatch captured (a
+  // newer request survives it), the dispatch stamps the task's last
+  // instance, and a rebuilt session that reported its start stores the
+  // fresh cursor it produced.  No cursor map is cleared here —
+  // requesting the rebuild already invalidated the old cursors, and
+  // the fresh cursor is the one the next turn must resume.
+  function completeDispatch(
+    bot: BotState,
+    task: TaskState,
+    rebuildRevision: number | undefined,
+    instanceId = "inst-1",
+    newCursor?: string,
+  ) {
+    if (rebuildRevision !== undefined) consumeContextRebuild(bot, "thread-1", rebuildRevision);
     task.lastInstanceId = instanceId;
+    if (newCursor !== undefined) task.resumeCursors[instanceId] = newCursor;
   }
 
   it("Compact and Revert each rebuild the live session once, then it resumes", () => {
     const ten = exchanges("R", 10);
-    const bot: BotState = { contextPolicy: "hybrid", contextBudgetKind: "off" };
+    const bot: BotState = { contextPolicy: "hybrid", contextBudgetKind: "off", resumeCursors: { "inst-1": "cursor-old" } };
     const task: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old" } };
 
     // Before any compaction the same-engine send resumes as always.
@@ -716,7 +743,7 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
     expect(before.resumeCursor).toBe("cursor-old");
     expect(before.turnText).toBe("send");
 
-    expect(endpointCompactNow(ten, bot).compacted).toBe(true);
+    expect(endpointCompactNow(ten, bot, task).compacted).toBe(true);
     expect(bot.contextSummary?.coveredMessages).toBe(4);
 
     // The next send does NOT resume the stale session: no cursor, and
@@ -733,7 +760,7 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
 
     // The rebuild is spent once: the following send resumes the NEW
     // session's cursor.
-    completeDispatch(bot, task);
+    completeDispatch(bot, task, rebuilt.rebuildRevision, "inst-1", "cursor-new");
     const resumed = driverInputFor(ten, bot, task);
     expect(resumed.resume).toBe(true);
     expect(resumed.resumeCursor).toBe("cursor-new");
@@ -742,7 +769,7 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
     // Revert restores the full history, and the live session — built
     // under the compaction — does not hold it: one more rebuild, whose
     // replay carries everything again.
-    endpointRevert(bot);
+    endpointRevert(bot, task);
     const restored = driverInputFor(ten, bot, task);
     expect(restored.resume).toBe(false);
     expect(restored.resumeCursor).toBeUndefined();
@@ -750,7 +777,7 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
     expect(restored.turnText).toContain("detail-Ra10");
     expect(restored.turnText).not.toContain("earlier turns omitted");
 
-    completeDispatch(bot, task);
+    completeDispatch(bot, task, restored.rebuildRevision, "inst-1", "cursor-new");
     const afterRevert = driverInputFor(ten, bot, task);
     expect(afterRevert.resume).toBe(true);
     expect(afterRevert.resumeCursor).toBe("cursor-new");
@@ -883,5 +910,279 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
     });
     expect(fitsBounded[0]?.text).toContain("earlier turns omitted");
     expect(fitsBounded[0]?.text).not.toContain(OMITTED_HISTORY);
+  });
+});
+
+describe("BF-2444 rebuild revisions and cursor invalidation (Codex seq 685)", () => {
+  interface Msg {
+    id: string;
+    role: "user" | "assistant";
+    kind: "text";
+    text: string;
+    command?: boolean;
+  }
+
+  const msg = (id: string, role: "user" | "assistant", text: string): Msg => ({ id, role, kind: "text", text });
+
+  function exchanges(prefix: string, count: number): Msg[] {
+    const out: Msg[] = [];
+    for (let i = 1; i <= count; i++) {
+      const n = String(i).padStart(2, "0");
+      out.push(msg(`${prefix}u${n}`, "user", `question ${prefix}${n}\ndetail-${prefix}q${n}`));
+      out.push(msg(`${prefix}a${n}`, "assistant", `answer ${prefix}${n}\ndetail-${prefix}a${n}`));
+    }
+    return out;
+  }
+
+  interface BotState {
+    threadId: string;
+    contextPolicy?: "hybrid" | "summarize" | "cutoff";
+    contextBudgetKind?: "exchanges" | "tokens" | "off";
+    contextBudgetValue?: number;
+    contextSummary?: {
+      threadId: string;
+      text?: string;
+      coveredMessages: number;
+      coveredMessageIds?: string[];
+      coveredPrefixHash?: string;
+      method: string;
+      manual: boolean;
+    };
+    contextRebuilds?: Record<string, number>;
+    contextRebuildSeq?: number;
+    resumeCursors: Record<string, string>;
+  }
+
+  interface TaskState {
+    lastInstanceId?: string;
+    resumeCursors: Record<string, string>;
+  }
+
+  // Store.requestContextRebuild, composed as production runs it: the
+  // request records the thread's rebuild revision and invalidates the
+  // cursors that thread's task already holds (all instances), plus the
+  // bot's legacy mirror when the thread is the visible one.
+  function requestRebuild(bot: BotState, task: TaskState, threadId: string) {
+    requestContextRebuild(bot, threadId);
+    task.resumeCursors = {};
+    if (bot.threadId === threadId) bot.resumeCursors = {};
+  }
+
+  // applyBotCompaction's writes: summary, then the rebuild request.
+  function endpointCompactNow(messages: Msg[], bot: BotState, task: TaskState) {
+    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
+    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
+    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
+    const { dropped } = sliceTailExchanges(transcript, keep);
+    if (dropped.length === 0) return { compacted: false };
+    const summaryNote =
+      contextPolicy === "cutoff"
+        ? undefined
+        : buildExtractiveHistoryNote(
+            dropped.map((m) => m.text),
+            dropped.length,
+          );
+    const coverage = compactionCoverageFor(
+      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
+    );
+    bot.contextSummary = {
+      threadId: bot.threadId,
+      text: summaryNote,
+      coveredMessages: dropped.length,
+      coveredMessageIds: coverage.coveredMessageIds,
+      coveredPrefixHash: coverage.coveredPrefixHash,
+      method: contextPolicy,
+      manual: true,
+    };
+    requestRebuild(bot, task, bot.threadId);
+    return { compacted: true };
+  }
+
+  // POST /compact/clear's writes: the summary goes, and the rebuild is
+  // requested for the summary's OWN thread — which is not necessarily
+  // the thread on screen when the route runs.
+  function endpointRevert(bot: BotState, taskFor: (threadId: string) => TaskState) {
+    const summaryThreadId = bot.contextSummary?.threadId;
+    bot.contextSummary = undefined;
+    if (summaryThreadId !== undefined) requestRebuild(bot, taskFor(summaryThreadId), summaryThreadId);
+  }
+
+  // sendTurn's driver input for the bot's visible thread: the pending
+  // rebuild revision is captured with the input, freshness comes from
+  // the task's cursor state, and the cursor handed over is the task's.
+  function driverInputFor(messages: Msg[], bot: BotState, task: TaskState, instanceId = "inst-1") {
+    const threadId = bot.threadId;
+    const mappedEntries = messages
+      .filter((m) => m.kind === "text" && m.text && !m.command)
+      .map((m) => ({ id: m.id, rawText: m.text, role: m.role, text: m.text }));
+    const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
+    const rebuildRevision = pendingContextRebuild(bot, threadId);
+    const contextRebuild = rebuildRevision !== undefined;
+    const fresh = engineIsFresh({
+      instanceId,
+      lastInstanceId: task.lastInstanceId,
+      resumeCursors: task.resumeCursors,
+      transcript: mappedTranscript,
+    });
+    const compaction = resolveBotCompactionSettings(bot);
+    const summary = bot.contextSummary?.threadId === threadId ? bot.contextSummary : undefined;
+    const covered = summary
+      ? validateCompactionCoverage(
+          summary,
+          mappedEntries.map(({ id, rawText }) => ({ id, text: rawText })),
+        )
+      : undefined;
+    const { turnText, resume } = buildTurnContext({
+      text: "send",
+      transcript: mappedTranscript,
+      rewound: false,
+      fresh: fresh || contextRebuild,
+      replaysNatively: false,
+      keepExchanges: compaction.keepExchanges,
+      contextPolicy: compaction.contextPolicy,
+      summaryNote: covered !== undefined ? summary?.text : undefined,
+      summaryCoveredMessages: covered,
+      windowMessages: 40,
+    });
+    return { turnText, resume, resumeCursor: resume ? task.resumeCursors[instanceId] : undefined, rebuildRevision };
+  }
+
+  // The dispatched turn's bookkeeping: spend exactly the captured
+  // revision, stamp the task's last instance, and store the fresh
+  // cursor only when the rebuilt session actually reported its start.
+  function completeDispatch(
+    bot: BotState,
+    task: TaskState,
+    rebuildRevision: number | undefined,
+    instanceId = "inst-1",
+    newCursor?: string,
+  ) {
+    if (rebuildRevision !== undefined) consumeContextRebuild(bot, bot.threadId, rebuildRevision);
+    task.lastInstanceId = instanceId;
+    if (newCursor !== undefined) task.resumeCursors[instanceId] = newCursor;
+  }
+
+  const freshBot = (): BotState => ({
+    threadId: "thread-1",
+    contextPolicy: "hybrid",
+    contextBudgetKind: "off",
+    resumeCursors: { "inst-1": "cursor-old" },
+  });
+
+  it("a retry after a rebuild that never reported a session start cannot resume the old session", () => {
+    const ten = exchanges("R", 10);
+    const bot = freshBot();
+    const task: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old" } };
+    expect(endpointCompactNow(ten, bot, task).compacted).toBe(true);
+
+    const rebuilt = driverInputFor(ten, bot, task);
+    expect(rebuilt.resume).toBe(false);
+    // The rebuild is accepted and spent, but no replacement
+    // session.started arrives, so no fresh cursor is saved.
+    completeDispatch(bot, task, rebuilt.rebuildRevision);
+
+    const retry = driverInputFor(ten, bot, task);
+    expect(retry.resume).toBe(false);
+    expect(retry.resumeCursor).toBeUndefined();
+  });
+
+  it("a sibling engine cannot resume its pre-compaction session after the rebuild", () => {
+    const ten = exchanges("S", 10);
+    const bot = freshBot();
+    bot.resumeCursors = { "inst-1": "cursor-a", "inst-2": "cursor-b" };
+    // inst-2 ran the last pre-compaction turn.
+    const task: TaskState = {
+      lastInstanceId: "inst-2",
+      resumeCursors: { "inst-1": "cursor-a", "inst-2": "cursor-b" },
+    };
+    expect(endpointCompactNow(ten, bot, task).compacted).toBe(true);
+
+    // The rebuild turn goes to inst-1 and is spent; no session.started.
+    const rebuilt = driverInputFor(ten, bot, task, "inst-1");
+    expect(rebuilt.resume).toBe(false);
+    completeDispatch(bot, task, rebuilt.rebuildRevision, "inst-1");
+
+    // The sibling's cursor was invalidated with the request, so its
+    // next send rebuilds too instead of resuming the compacted session.
+    const sibling = driverInputFor(ten, bot, task, "inst-2");
+    expect(sibling.resume).toBe(false);
+    expect(sibling.resumeCursor).toBeUndefined();
+  });
+
+  it("a second Clear before replay preserves the rebuild the first one owed", () => {
+    const ten = exchanges("D", 10);
+    const bot = freshBot();
+    const task: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old" } };
+    expect(endpointCompactNow(ten, bot, task).compacted).toBe(true);
+    const rebuilt = driverInputFor(ten, bot, task);
+    completeDispatch(bot, task, rebuilt.rebuildRevision, "inst-1", "cursor-compacted");
+
+    endpointRevert(bot, () => task);
+    endpointRevert(bot, () => task);
+    // The second Clear found no summary in effect and requested
+    // nothing; the first Clear's rebuild is still owed, so the
+    // restored history reaches the driver via a fresh replay.
+    const after = driverInputFor(ten, bot, task);
+    expect(after.resume).toBe(false);
+    expect(after.resumeCursor).toBeUndefined();
+    expect(after.turnText).toContain("detail-Dq01");
+  });
+
+  it("a Clear on thread B after compacting thread A preserves A's rebuild", () => {
+    const tenA = exchanges("A", 10);
+    const bot = freshBot();
+    const taskA: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old-a" } };
+    const taskB: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old-b" } };
+    const tasks: Record<string, TaskState> = { "thread-1": taskA, "thread-2": taskB };
+    expect(endpointCompactNow(tenA, bot, taskA).compacted).toBe(true);
+    const rebuilt = driverInputFor(tenA, bot, taskA);
+    completeDispatch(bot, taskA, rebuilt.rebuildRevision, "inst-1", "cursor-compacted-a");
+
+    // Switch to thread B and Clear there: the summary being reverted
+    // is A's, so the rebuild is requested for A — B's own state and
+    // cursors are untouched.
+    bot.threadId = "thread-2";
+    endpointRevert(bot, (threadId) => tasks[threadId]);
+    expect(pendingContextRebuild(bot, "thread-2")).toBeUndefined();
+    expect(taskB.resumeCursors).toEqual({ "inst-1": "cursor-old-b" });
+
+    // Back on A, the send rebuilds instead of resuming the session
+    // that was built under the compaction.
+    bot.threadId = "thread-1";
+    const back = driverInputFor(tenA, bot, taskA);
+    expect(back.resume).toBe(false);
+    expect(back.resumeCursor).toBeUndefined();
+  });
+
+  it("a late dispatch spends only its captured revision, and the spend keeps the rebuilt session's fresh cursor", () => {
+    const ten = exchanges("L", 10);
+    const bot = freshBot();
+    const task: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old" } };
+    expect(endpointCompactNow(ten, bot, task).compacted).toBe(true);
+
+    // A dispatch captures revision 1 and starts its rebuild…
+    const first = driverInputFor(ten, bot, task);
+    expect(first.rebuildRevision).toBe(1);
+    // …but a second compaction lands before the first dispatch's spend
+    // runs, issuing revision 2.
+    expect(endpointCompactNow(ten, bot, task).compacted).toBe(true);
+    expect(pendingContextRebuild(bot, "thread-1")).toBe(2);
+
+    // The late spend of revision 1 must not consume revision 2's
+    // rebuild: the next send still rebuilds.
+    completeDispatch(bot, task, first.rebuildRevision);
+    const second = driverInputFor(ten, bot, task);
+    expect(second.resume).toBe(false);
+    expect(second.rebuildRevision).toBe(2);
+
+    // That rebuild's session reports its start and saves a fresh
+    // cursor; spending revision 2 leaves the fresh cursor standing,
+    // and the following send resumes it.
+    completeDispatch(bot, task, second.rebuildRevision, "inst-1", "cursor-new");
+    expect(task.resumeCursors).toEqual({ "inst-1": "cursor-new" });
+    const resumed = driverInputFor(ten, bot, task);
+    expect(resumed.resume).toBe(true);
+    expect(resumed.resumeCursor).toBe("cursor-new");
   });
 });

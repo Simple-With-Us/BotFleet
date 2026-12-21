@@ -314,7 +314,12 @@ describe("Compact Now waits for the settings save (Codex seq 684)", () => {
       send: async (_botId, patch) => {
         order.push("PATCH");
         Object.assign(serverBot, applyBotPatch(serverBot, patch));
-        return bot();
+        // The real PATCH route answers with the bot it persisted.
+        return bot({
+          contextPolicy: serverBot.contextPolicy,
+          contextBudgetKind: serverBot.contextBudgetKind,
+          contextBudgetValue: serverBot.contextBudgetValue,
+        });
       },
       reconcile: async () => bot(),
       onAuthoritative: vi.fn(),
@@ -359,12 +364,19 @@ describe("Compact Now waits for the settings save (Codex seq 684)", () => {
       };
     };
 
-    // The panel's Compact Now handler: flush the bot's queued patches,
-    // then post. The settings save for Minimal (1) — cutoff, one
-    // exchange — is enqueued in the same tick, still inside its
-    // debounce window when the click lands.
+    // The panel's Compact Now handler: confirm the bot's queued
+    // patches persisted, then post. The settings save for Minimal
+    // (1) — cutoff, one exchange — is enqueued in the same tick,
+    // still inside its debounce window when the click lands.
+    const selected = { contextPolicy: "cutoff", contextBudgetKind: "exchanges", contextBudgetValue: 1 } as const;
     const onCompactNow = async () => {
-      await queue.flush("bot-1");
+      const saved = await queue.flushConfirmed("bot-1");
+      const persisted =
+        saved !== null &&
+        (saved.contextPolicy ?? undefined) === selected.contextPolicy &&
+        (saved.contextBudgetKind ?? undefined) === selected.contextBudgetKind &&
+        (saved.contextBudgetValue ?? undefined) === selected.contextBudgetValue;
+      if (!persisted) return undefined;
       order.push("POST /compact");
       return endpointCompactNow();
     };
@@ -375,6 +387,151 @@ describe("Compact Now waits for the settings save (Codex seq 684)", () => {
     );
     const compacted = await onCompactNow();
 
+    expect(order).toEqual(["PATCH", "POST /compact"]);
+    expect(compacted?.method).toBe("cutoff");
+    expect(compacted?.coveredMessages).toBe(18);
+  });
+});
+
+describe("Compact Now is gated on the settings having persisted (Codex seq 685)", () => {
+  const messages = Array.from({ length: 10 }, (_, i) => {
+    const n = String(i + 1).padStart(2, "0");
+    return [
+      { id: `u${n}`, role: "user" as const, kind: "text" as const, text: `question ${n}` },
+      { id: `a${n}`, role: "assistant" as const, kind: "text" as const, text: `answer ${n}` },
+    ];
+  }).flat();
+
+  const selected = { contextPolicy: "cutoff", contextBudgetKind: "exchanges", contextBudgetValue: 1 } as const;
+  const settingsOf = (b: Bot) => ({
+    contextPolicy: b.contextPolicy ?? undefined,
+    contextBudgetKind: b.contextBudgetKind ?? undefined,
+    contextBudgetValue: b.contextBudgetValue ?? undefined,
+  });
+
+  // The compact endpoint's write, composed from the same pieces
+  // applyBotCompaction uses, against the server's stored settings.
+  const endpointCompactNow = (serverBot: Bot) => {
+    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings({
+      contextPolicy: serverBot.contextPolicy ?? undefined,
+      contextBudgetKind: serverBot.contextBudgetKind ?? undefined,
+      contextBudgetValue: serverBot.contextBudgetValue ?? undefined,
+    });
+    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+    const { dropped } = sliceTailExchanges(
+      messages.map((m) => ({ role: m.role, text: m.text })),
+      keep,
+    );
+    if (dropped.length === 0) return undefined;
+    const coverage = compactionCoverageFor(
+      messages.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
+    );
+    return {
+      method: contextPolicy,
+      coveredMessages: dropped.length,
+      coveredMessageIds: coverage.coveredMessageIds,
+      note:
+        contextPolicy === "cutoff"
+          ? undefined
+          : buildExtractiveHistoryNote(
+              dropped.map((m) => m.text),
+              dropped.length,
+            ),
+    };
+  };
+
+  it("a rejected save blocks the compact POST; a later successful save compacts under the new settings", async () => {
+    // The server's stored bot: Hybrid (8). While `failSave` holds, the
+    // PATCH is rejected and the server keeps Hybrid (8).
+    const serverBot = bot({ contextPolicy: "hybrid", contextBudgetKind: "exchanges", contextBudgetValue: 8 });
+    let failSave = true;
+    const order: string[] = [];
+    const errors: Error[] = [];
+    const queue = createBotPatchQueue({
+      send: async (_botId, patch) => {
+        order.push("PATCH");
+        if (failSave) throw new Error("save rejected");
+        Object.assign(serverBot, applyBotPatch(serverBot, patch));
+        return bot(settingsOf(serverBot));
+      },
+      reconcile: async () => {
+        order.push("RECONCILE");
+        return bot(settingsOf(serverBot));
+      },
+      onAuthoritative: vi.fn(),
+      onError: (error) => {
+        errors.push(error);
+        order.push("onError");
+      },
+    });
+
+    // The panel's handler, composed as SettingsPanel composes it:
+    // confirm the save, compare against the selected settings, and
+    // only then post.
+    const onCompactNow = async () => {
+      const saved = await queue.flushConfirmed("bot-1");
+      const persisted =
+        saved !== null &&
+        (saved.contextPolicy ?? undefined) === selected.contextPolicy &&
+        (saved.contextBudgetKind ?? undefined) === selected.contextBudgetKind &&
+        (saved.contextBudgetValue ?? undefined) === selected.contextBudgetValue;
+      if (!persisted) return undefined;
+      order.push("POST /compact");
+      return endpointCompactNow(serverBot);
+    };
+
+    queue.enqueue("bot-1", { ...selected }, bot());
+    const rejected = await onCompactNow();
+
+    // PATCH → reconcile → onError, and NO post: nothing was compacted
+    // under settings the server never accepted. (Under the pre-fix
+    // flush-only gate this same sequence posted and persisted a Hybrid
+    // summary covering 4 messages.)
+    expect(errors).toHaveLength(1);
+    expect(order).toEqual(["PATCH", "RECONCILE", "onError"]);
+    expect(rejected).toBeUndefined();
+    expect(serverBot.contextPolicy).toBe("hybrid");
+
+    // The user re-selects Minimal (1) and this save lands: the POST
+    // proceeds and the server compacts under Cutoff, covering 18.
+    failSave = false;
+    queue.enqueue("bot-1", { ...selected }, bot(settingsOf(serverBot)));
+    const saved = await onCompactNow();
+    expect(order).toEqual(["PATCH", "RECONCILE", "onError", "PATCH", "POST /compact"]);
+    expect(saved?.method).toBe("cutoff");
+    expect(saved?.coveredMessages).toBe(18);
+  });
+
+  it("a lost PATCH response that still committed lets the POST proceed on the reconciled values", async () => {
+    // The server commits the save but the response is lost, so the
+    // queue sees a rejection; reconciliation reads back the committed
+    // (new) values, which is exactly the confirmation the gate needs.
+    const serverBot = bot({ contextPolicy: "hybrid", contextBudgetKind: "exchanges", contextBudgetValue: 8 });
+    const order: string[] = [];
+    const queue = createBotPatchQueue({
+      send: async (_botId, patch) => {
+        order.push("PATCH");
+        Object.assign(serverBot, applyBotPatch(serverBot, patch));
+        throw new Error("response lost");
+      },
+      reconcile: async () => bot(settingsOf(serverBot)),
+      onAuthoritative: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    queue.enqueue("bot-1", { ...selected }, bot());
+    const saved = await queue.flushConfirmed("bot-1");
+    expect(saved?.contextPolicy).toBe("cutoff");
+    expect(saved?.contextBudgetValue).toBe(1);
+
+    const persisted =
+      saved !== null &&
+      (saved.contextPolicy ?? undefined) === selected.contextPolicy &&
+      (saved.contextBudgetKind ?? undefined) === selected.contextBudgetKind &&
+      (saved.contextBudgetValue ?? undefined) === selected.contextBudgetValue;
+    expect(persisted).toBe(true);
+    order.push("POST /compact");
+    const compacted = endpointCompactNow(serverBot);
     expect(order).toEqual(["PATCH", "POST /compact"]);
     expect(compacted?.method).toBe("cutoff");
     expect(compacted?.coveredMessages).toBe(18);
