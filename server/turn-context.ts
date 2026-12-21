@@ -294,19 +294,20 @@ export function boundNativeTranscript(
 
   const sliceDropped = transcript.length - working.length;
   const summaryNoteText = options?.summaryNote;
-  const noteApplies = options?.policy !== "cutoff" && !!summaryNoteText;
-  const comboNotice = noteApplies ? `${summaryNoteText}\n${OMITTED_HISTORY}` : OMITTED_HISTORY;
+  const coveredCount = options?.summaryCoveredMessages;
   // The notice is picked before the byte pass because the pass budgets
   // around it, but byte loss is only known after the pass — so the pass
   // runs as a unit and re-runs once with the combo notice when the byte
   // cap dropped history the note alone would have claimed to cover (the
   // covered prefix is already gone by then, so byte loss is never inside
   // what the note covers).
-  let noticeText = noteApplies
-    ? options?.summaryCoveredMessages !== undefined && sliceDropped > options.summaryCoveredMessages
-      ? comboNotice
-      : (summaryNoteText as string)
-    : OMITTED_HISTORY;
+  let noticeText = OMITTED_HISTORY;
+  if (options?.policy !== "cutoff" && summaryNoteText) {
+    noticeText =
+      coveredCount !== undefined && sliceDropped > coveredCount
+        ? `${summaryNoteText}\n${OMITTED_HISTORY}`
+        : summaryNoteText;
+  }
   const accumulate = (budget: number) => {
     const keptAcc: typeof transcript = [];
     let accBytes = 0;
@@ -328,9 +329,12 @@ export function boundNativeTranscript(
   };
   // Leave space for the notice and message framing in the provider payload.
   let acc = accumulate(MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64);
-  if (acc.byteDropped && noteApplies && noticeText !== comboNotice) {
-    noticeText = comboNotice;
-    acc = accumulate(MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64);
+  if (acc.byteDropped && options?.policy !== "cutoff" && summaryNoteText) {
+    const comboNotice = `${summaryNoteText}\n${OMITTED_HISTORY}`;
+    if (noticeText !== comboNotice) {
+      noticeText = comboNotice;
+      acc = accumulate(MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64);
+    }
   }
   if (!droppedByExchange && !acc.byteDropped) return working;
   acc.kept.unshift({ role: "user", text: noticeText });

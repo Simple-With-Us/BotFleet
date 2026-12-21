@@ -18830,7 +18830,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         // history, which a live session built under the compaction does
         // not hold:  the next turn rebuilds instead of resuming.  A
         // staged request that never took effect needs no rebuild.
-        ...(bot.contextSummary !== undefined ? { contextRebuildThreadId: bot.threadId } : {}),
+        contextRebuildThreadId: bot.contextSummary !== undefined ? bot.threadId : undefined,
       });
       if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
       return json(res, 200, { ok: true, bot: updated ? wireBot(updated) : wireBot(bot) });

@@ -307,17 +307,13 @@ describe("per-device voice patches", () => {
 
 describe("Compact Now waits for the settings save (Codex seq 684)", () => {
   it("flushes the queued patch before posting, so compaction uses the new settings", async () => {
-    // The server's stored settings: Hybrid (8) until the PATCH lands.
-    const serverSettings: { contextPolicy: string; contextBudgetKind: string; contextBudgetValue?: number } = {
-      contextPolicy: "hybrid",
-      contextBudgetKind: "exchanges",
-      contextBudgetValue: 8,
-    };
+    // The server's stored bot: Hybrid (8) until the PATCH lands.
+    const serverBot = bot({ contextPolicy: "hybrid", contextBudgetKind: "exchanges", contextBudgetValue: 8 });
     const order: string[] = [];
     const queue = createBotPatchQueue({
       send: async (_botId, patch) => {
         order.push("PATCH");
-        Object.assign(serverSettings, patch);
+        Object.assign(serverBot, applyBotPatch(serverBot, patch));
         return bot();
       },
       reconcile: async () => bot(),
@@ -336,9 +332,12 @@ describe("Compact Now waits for the settings save (Codex seq 684)", () => {
     // The compact endpoint's write, composed from the same pieces
     // applyBotCompaction uses, against the server's stored settings.
     const endpointCompactNow = () => {
-      const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(
-        serverSettings as Parameters<typeof resolveBotCompactionSettings>[0],
-      );
+      const { contextPolicy, keepExchanges } = resolveBotCompactionSettings({
+        contextPolicy: serverBot.contextPolicy ?? undefined,
+        contextBudgetKind: serverBot.contextBudgetKind ?? undefined,
+        contextBudgetValue: serverBot.contextBudgetValue ?? undefined,
+        maxHistoryTurns: serverBot.maxHistoryTurns ?? undefined,
+      });
       const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
       const transcript = messages.map((m) => ({ role: m.role, text: m.text }));
       const { dropped } = sliceTailExchanges(transcript, keep);
@@ -371,7 +370,7 @@ describe("Compact Now waits for the settings save (Codex seq 684)", () => {
     };
     queue.enqueue(
       "bot-1",
-      { contextPolicy: "cutoff", contextBudgetKind: "exchanges", contextBudgetValue: 1 } as BotUpdatePatch,
+      { contextPolicy: "cutoff", contextBudgetKind: "exchanges", contextBudgetValue: 1 },
       bot(),
     );
     const compacted = await onCompactNow();
