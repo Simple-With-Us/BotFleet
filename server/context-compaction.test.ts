@@ -1134,7 +1134,6 @@ describe("BF-2444 rebuild revisions and cursor invalidation (Codex seq 685)", ()
     const bot = freshBot();
     const taskA: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old-a" } };
     const taskB: TaskState = { lastInstanceId: "inst-1", resumeCursors: { "inst-1": "cursor-old-b" } };
-    const tasks: Record<string, TaskState> = { "thread-1": taskA, "thread-2": taskB };
     expect(endpointCompactNow(tenA, bot, taskA).compacted).toBe(true);
     const rebuilt = driverInputFor(tenA, bot, taskA);
     completeDispatch(bot, taskA, rebuilt.rebuildRevision, "inst-1", "cursor-compacted-a");
@@ -1143,7 +1142,7 @@ describe("BF-2444 rebuild revisions and cursor invalidation (Codex seq 685)", ()
     // is A's, so the rebuild is requested for A — B's own state and
     // cursors are untouched.
     bot.threadId = "thread-2";
-    endpointRevert(bot, (threadId) => tasks[threadId]);
+    endpointRevert(bot, (threadId) => (threadId === "thread-1" ? taskA : taskB));
     expect(pendingContextRebuild(bot, "thread-2")).toBeUndefined();
     expect(taskB.resumeCursors).toEqual({ "inst-1": "cursor-old-b" });
 
