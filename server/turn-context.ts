@@ -80,6 +80,144 @@ export function resolveBotCompactionSettings(bot: CompactionProfile): {
   return { contextPolicy, keepExchanges };
 }
 
+/** The bot-record fields a compaction application reads besides the
+ *  profile:  which conversation is on screen, the summary the bot
+ *  already holds, and a staged manual request.  A bot record carries
+ *  them all; nothing else about the bot matters here. */
+export interface CompactionSubject {
+  /** The conversation the bot is currently showing. */
+  threadId: string;
+  contextSummary?: { threadId: string } | null | undefined;
+  /** A manual compaction staged while the bot was working, applied at
+   *  the next safe turn settle boundary. */
+  pendingManualCompaction?: boolean;
+  /** The conversation a staged manual compaction was requested on,
+   *  recorded with the request:  the bot may be showing a different
+   *  conversation by the time the staged request settles, and the
+   *  compaction belongs to the conversation it was pressed on. */
+  pendingManualCompactionThreadId?: string;
+}
+
+/** Which conversation a compaction applies to.  An immediate compaction
+ *  applies to the conversation on screen.  A staged one applies to the
+ *  conversation it was requested on — the target recorded with the
+ *  request — even when the bot has since switched conversations:
+ *  applying it to whichever conversation is current at the settle
+ *  would compact a conversation nobody asked to compact, and the
+ *  summary it persisted would displace the pressed conversation's.
+ *  A staged request recorded before targets were kept falls back to
+ *  the conversation on screen, as it did then. */
+export function compactionTargetThreadId(bot: CompactionSubject, manual: boolean): string {
+  if (manual && bot.pendingManualCompaction && bot.pendingManualCompactionThreadId) {
+    return bot.pendingManualCompactionThreadId;
+  }
+  return bot.threadId;
+}
+
+/** The summary a compaction persists, in the bot record's own shape. */
+export interface CompactionSummary {
+  threadId: string;
+  /** Undefined under cutoff:  coverage persists without a note. */
+  text?: string;
+  coveredMessages: number;
+  coveredMessageIds: string[];
+  coveredPrefixHash: string;
+  method: ContextPolicy;
+  updatedAt: number;
+  manual: boolean;
+}
+
+export interface CompactionPlan {
+  compacted: boolean;
+  /** The conversation the compaction was planned for. */
+  targetThreadId: string;
+  /** The summary to persist, when the compaction takes effect. */
+  summary?: CompactionSummary;
+  /** A different conversation whose summary this write displaces:
+   *  the bot holds ONE summary, so an effective compaction on one
+   *  conversation replaces the summary another conversation was
+   *  compacted under, and that conversation's sessions are stale the
+   *  same way the target's are. */
+  displacedSummaryThreadId?: string;
+}
+
+/** A message on a conversation's active path, as the store returns
+ *  them:  the compaction reads the settled text turns only. */
+export interface CompactionPathMessage {
+  id: string;
+  role: string;
+  kind: string;
+  text?: string | null;
+  command?: unknown;
+}
+
+/** Plan a compaction:  the whole decision the Compact Now endpoint and
+ *  the staged settle sites apply — which conversation (see
+ *  compactionTargetThreadId), what its settled transcript drops under
+ *  the bot's resolved budget, the note the policy builds, and the
+ *  coverage provenance the dispatch will validate.  It lives here,
+ *  beside the settings resolution and the payload builders, so the
+ *  endpoint's write and the tests drive this one function instead of
+ *  copies of it.  The caller performs the plan's effects:  persist
+ *  `summary`, clear the staged request, and request a rebuild for the
+ *  target conversation — and for the displaced one, when named. */
+export function planBotCompaction(input: {
+  bot: CompactionProfile & CompactionSubject;
+  manual: boolean;
+  /** The active path of the conversation it is given, oldest first. */
+  activeMessages: (threadId: string) => ReadonlyArray<CompactionPathMessage>;
+  buildNote: (droppedTexts: string[], droppedCount: number) => string;
+  now: number;
+}): CompactionPlan {
+  const { bot, manual } = input;
+  const targetThreadId = compactionTargetThreadId(bot, manual);
+  const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
+  const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+  const displacedSummaryThreadId =
+    bot.contextSummary && bot.contextSummary.threadId !== targetThreadId ? bot.contextSummary.threadId : undefined;
+  const activeMessages = input.activeMessages(targetThreadId);
+  const settled = activeMessages.filter((m) => m.kind === "text" && m.text && !m.command);
+  const transcript = settled.map((m) => ({
+    role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
+    text: m.text ?? "",
+  }));
+  const { dropped } = sliceTailExchanges(transcript, keep);
+  if (dropped.length === 0) return { compacted: false, targetThreadId };
+  const summaryNote =
+    contextPolicy === "cutoff"
+      ? undefined
+      : input.buildNote(
+          dropped.map((m) => m.text),
+          dropped.length,
+        );
+  // Coverage is persisted for every policy, with or without a note:
+  // under cutoff there is no summary text, but the covered prefix must
+  // still drop at replay or the compaction changed nothing while
+  // reporting success.  The dropped slice is the transcript's leading
+  // prefix, so its provenance is the same-length prefix of the settled
+  // messages — the dispatch validates it against the active replay
+  // prefix before applying either the note or the count.
+  const coverage = compactionCoverageFor(
+    settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text ?? "" })),
+  );
+  return {
+    compacted: true,
+    targetThreadId,
+    displacedSummaryThreadId,
+    summary: {
+      threadId: targetThreadId,
+      // Undefined under cutoff:  coverage persists without a note.
+      text: summaryNote,
+      coveredMessages: dropped.length,
+      coveredMessageIds: coverage.coveredMessageIds,
+      coveredPrefixHash: coverage.coveredPrefixHash,
+      method: contextPolicy,
+      updatedAt: input.now,
+      manual,
+    },
+  };
+}
+
 /** Does this engine need the thread replayed to it? True when a DIFFERENT
  * instance ran the last turn here — a cursor of our own is not enough,
  * because it only proves we once had a session covering some prefix of the
@@ -201,7 +339,6 @@ function compactionPrefixHash(entries: ReadonlyArray<{ id: string; text: string 
       hash ^= value.charCodeAt(i);
       hash = Math.imul(hash, 0x01000193);
     }
-    hash ^= 0;
     hash = Math.imul(hash, 0x01000193);
   };
   for (const entry of entries) {

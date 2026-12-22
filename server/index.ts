@@ -615,7 +615,7 @@ import { deterministicSpokenText, summarizeForVoiceDetailed, voiceSummaryWorthSt
 import { isWrittenScript, MessageAudio, type SummarizedSpeech } from "./tts/message-audio.ts";
 import { narrateTool, toUtterances } from "./tts/speech-text.ts";
 import { fitListToBudget, serializedPreview } from "./serialized-preview.ts";
-import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, compactionCoverageFor, engineIsFresh, pendingContextRebuild, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, sliceTailExchanges, validateCompactionCoverage } from "./turn-context.ts";
+import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, pendingContextRebuild, planBotCompaction, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, validateCompactionCoverage } from "./turn-context.ts";
 import { TurnWatchdog } from "./turn-watchdog.ts";
 import {
   ensureWorkspace,
@@ -3582,56 +3582,32 @@ const botMcpServersBodySchema = z
 type BotRecordForCompaction = NonNullable<ReturnType<typeof store.bot>>;
 
 function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
-  const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
-  const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
-  // The bot holds ONE summary: an effective compaction on this thread
-  // displaces the summary a different thread was compacted under.
-  const displacedSummaryThreadId =
-    bot.contextSummary && bot.contextSummary.threadId !== bot.threadId ? bot.contextSummary.threadId : undefined;
-  const activeMessages = store.activePath(bot.threadId);
-  const settled = activeMessages.filter((m) => m.kind === "text" && m.text && !m.command);
-  const transcript = settled.map((m) => ({
-    role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
-    text: m.text ?? "",
-  }));
-  const { dropped } = sliceTailExchanges(transcript, keep);
-  if (dropped.length === 0) {
+  // The whole decision — which conversation, what its settled
+  // transcript drops, the note, the coverage — is planBotCompaction's
+  // (server/turn-context.ts), so the endpoint, the staged settle
+  // sites, and the tests all run the same function.  This performs
+  // the plan's effects against the store.
+  const plan = planBotCompaction({
+    bot,
+    manual,
+    activeMessages: (threadId) => store.activePath(threadId),
+    buildNote: buildExtractiveHistoryNote,
+    now: Date.now(),
+  });
+  if (!plan.compacted || !plan.summary) {
     if (bot.pendingManualCompaction) {
-      const cleared = store.patchBot(bot.id, { pendingManualCompaction: undefined });
+      const cleared = store.patchBot(bot.id, {
+        pendingManualCompaction: undefined,
+        pendingManualCompactionThreadId: undefined,
+      });
       if (cleared) broadcast({ kind: "bot", bot: wireBot(cleared) });
     }
     return { compacted: false };
   }
-  const summaryNote =
-    contextPolicy === "cutoff"
-      ? undefined
-      : buildExtractiveHistoryNote(
-          dropped.map((m) => m.text),
-          dropped.length,
-        );
-  // Coverage is persisted for every policy, with or without a note:
-  // under cutoff there is no summary text, but the covered prefix must
-  // still drop at replay or the compaction changed nothing while
-  // reporting success.  The dropped slice is the transcript's leading
-  // prefix, so its provenance is the same-length prefix of the settled
-  // messages — the dispatch validates it against the active replay
-  // prefix before applying either the note or the count.
-  const coverage = compactionCoverageFor(
-    settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text ?? "" })),
-  );
   const updated = store.patchBot(bot.id, {
-    contextSummary: {
-      threadId: bot.threadId,
-      // Undefined under cutoff:  coverage persists without a note.
-      text: summaryNote,
-      coveredMessages: dropped.length,
-      coveredMessageIds: coverage.coveredMessageIds,
-      coveredPrefixHash: coverage.coveredPrefixHash,
-      method: contextPolicy,
-      updatedAt: Date.now(),
-      manual,
-    },
+    contextSummary: plan.summary,
     pendingManualCompaction: undefined,
+    pendingManualCompactionThreadId: undefined,
   });
   // The compaction takes effect with this write — directly or as a
   // staged request settling — so every live session on the thread is
@@ -3639,7 +3615,7 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
   // stored cursors, so the next turn rebuilds instead of resuming, and
   // a retry whose rebuilt session never reported a replacement cursor
   // has nothing stale left to resume.
-  store.requestContextRebuild(bot.id, bot.threadId);
+  store.requestContextRebuild(bot.id, plan.targetThreadId);
   // The displaced thread's sessions are stale the same way: they were
   // built under a summary this write just replaced, so the history
   // they hold is no longer the history a replay would build — the
@@ -3647,8 +3623,8 @@ function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
   // history.  Requesting its rebuild invalidates the cursors its task
   // saved under the displaced summary, so no engine resumes the
   // compacted history while another replays it whole.
-  if (displacedSummaryThreadId !== undefined) {
-    store.requestContextRebuild(bot.id, displacedSummaryThreadId);
+  if (plan.displacedSummaryThreadId !== undefined) {
+    store.requestContextRebuild(bot.id, plan.displacedSummaryThreadId);
   }
   const settledBot = store.bot(bot.id) ?? updated;
   if (settledBot) broadcast({ kind: "bot", bot: wireBot(settledBot) });
@@ -8986,7 +8962,14 @@ async function startTurn(
           historySettings.maxHistoryTurns = savedMaxHistoryTurns.data;
         }
       }
-      if (bot.historySummaryModel === true) historySettings.historySummaryModel = true;
+      // The Summarize policy asks for the same model-written summary as
+      // the bot's own toggle:  the policy the screen names is the
+      // behaviour the budgeted prompt runs, with the extractive note
+      // as the fallback the driver already carries when no model
+      // summary comes back.
+      if (bot.historySummaryModel === true || compaction.contextPolicy === "summarize") {
+        historySettings.historySummaryModel = true;
+      }
       // The advisor this turn runs under.  The property is absent when the
       // bot has none, so a turn without an advisor carries no advisor key.
       const turnAdvisor: Pick<ModelSelection, "advisorModel"> = {};
@@ -11529,7 +11512,9 @@ async function runGroupMemberTurn(
           roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
         }
       }
-      if (bot.historySummaryModel === true) roomHistorySettings.historySummaryModel = true;
+      if (bot.historySummaryModel === true || roomCompaction.contextPolicy === "summarize") {
+        roomHistorySettings.historySummaryModel = true;
+      }
       attemptLocation = turnAttemptLocation(instance.driverKind, roomDispatch.localVm);
       fallbackReceipt?.recordLocation(attemptLocation);
       return instance.adapter.sendTurn({
@@ -18845,8 +18830,31 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "POST") {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
+      // A client may name the conversation it is showing:  acting on a
+      // press meant for a conversation the bot has since left would
+      // compact — or stage a compaction of — the wrong history, so a
+      // named conversation that is no longer current is refused the
+      // way the commands routes refuse it.  A body naming none keeps
+      // the route's original shape.
+      const body = await readBody(req).catch(() => null);
+      if (body !== null && typeof body !== "object") {
+        return json(res, 400, { error: "The body must be a JSON object.", code: "invalid_body" });
+      }
+      const bodyThreadId = (body as { threadId?: unknown } | null)?.threadId;
+      if (bodyThreadId !== undefined && typeof bodyThreadId !== "string") {
+        return json(res, 400, { error: "threadId must be a string.", code: "invalid_body" });
+      }
+      if (bodyThreadId !== undefined && bodyThreadId !== bot.threadId) {
+        return json(res, 409, { error: "The bot switched conversations.  Reload and try again.", code: "thread_mismatch" });
+      }
       if (bot.activity === "working") {
-        const updated = store.patchBot(bot.id, { pendingManualCompaction: true });
+        // The staged request records the conversation it was pressed
+        // on:  the bot may be showing a different one when the turn
+        // settles, and the settle compacts the recorded conversation.
+        const updated = store.patchBot(bot.id, {
+          pendingManualCompaction: true,
+          pendingManualCompactionThreadId: bot.threadId,
+        });
         if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
         return json(res, 202, { ok: true, staged: true, bot: updated ? wireBot(updated) : wireBot(bot) });
       }
@@ -18858,6 +18866,20 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "POST") {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
+      // The same conversation guard as the compact route:  a Clear
+      // meant for a conversation the bot has since left must not
+      // revert the summary of the one it is showing now.
+      const body = await readBody(req).catch(() => null);
+      if (body !== null && typeof body !== "object") {
+        return json(res, 400, { error: "The body must be a JSON object.", code: "invalid_body" });
+      }
+      const bodyThreadId = (body as { threadId?: unknown } | null)?.threadId;
+      if (bodyThreadId !== undefined && typeof bodyThreadId !== "string") {
+        return json(res, 400, { error: "threadId must be a string.", code: "invalid_body" });
+      }
+      if (bodyThreadId !== undefined && bodyThreadId !== bot.threadId) {
+        return json(res, 409, { error: "The bot switched conversations.  Reload and try again.", code: "thread_mismatch" });
+      }
       // Reverting a summary that was in effect restores the full
       // history, which a live session built under the compaction does
       // not hold:  the summary's own thread owes a rebuild, requested
@@ -18869,6 +18891,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const updated = store.patchBot(bot.id, {
         contextSummary: undefined,
         pendingManualCompaction: undefined,
+        pendingManualCompactionThreadId: undefined,
       });
       if (summaryThreadId !== undefined) store.requestContextRebuild(bot.id, summaryThreadId);
       const latest = store.bot(bot.id) ?? updated;

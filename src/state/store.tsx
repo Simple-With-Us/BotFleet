@@ -460,6 +460,8 @@ export interface Bot {
     manual: boolean;
   } | null;
   pendingManualCompaction?: boolean;
+  /** the conversation a staged manual compaction was requested on */
+  pendingManualCompactionThreadId?: string;
   /** speak this bot's replies aloud as they settle */
   speakReplies?: boolean;
   speechDevices?: Array<"mac" | "iphone">;

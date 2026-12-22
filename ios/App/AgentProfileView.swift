@@ -809,7 +809,7 @@ struct AgentProfileView: View {
             modelSelection: newModelSelection == baseline.modelSelection ? nil : newModelSelection,
             maxToolRounds: maxToolRoundsPatch,
             contextPolicy: contextPolicy == baseline.contextPolicy ? nil : contextPolicy,
-            contextBudgetKind: contextBudgetKind == baseline.contextBudgetKind ? nil : contextBudgetKind,
+            contextBudgetKind: contextBudgetKindPatch,
             contextBudgetValue: contextBudgetValuePatch,
             autoApprove: autoApprove == baseline.autoApprove ? nil : autoApprove,
             autoReview: autoReview == baseline.autoReview ? nil : autoReview,
@@ -1370,6 +1370,21 @@ struct AgentProfileView: View {
         return val
     }
 
+    /// The budget type a save sends.  A changed type is sent as before.
+    /// A value-only edit on a bot with no type stored must send the
+    /// type the form displays too:  the form and the baseline both
+    /// default it to "exchanges", so the plain comparison above reads
+    /// "unchanged" and sends nothing, and the server resolves no
+    /// budget from a value with no type — the edit silently did
+    /// nothing.  Sending the displayed type makes the value land.
+    private var contextBudgetKindPatch: String? {
+        if contextBudgetKind != baseline.contextBudgetKind { return contextBudgetKind }
+        if contextBudgetValuePatch != nil && baseline.storedContextBudgetKind == nil {
+            return contextBudgetKind
+        }
+        return nil
+    }
+
     @ViewBuilder
     private var contextCompactionSection: some View {
         Section {
@@ -1737,6 +1752,13 @@ private struct ProfileFormSnapshot {
     var maxToolRoundsText: String
     var contextPolicy: String
     var contextBudgetKind: String
+    /// The budget type exactly as stored, with no display default:  the
+    /// form shows "exchanges" for a bot that has none saved, and a save
+    /// that changes only the value must still send that displayed type
+    /// or the server drops the value (it resolves no budget without a
+    /// type).  Knowing whether a type was ever stored is what tells
+    /// the patch builder the type has to ride along.
+    var storedContextBudgetKind: String?
     var contextBudgetValueText: String
     var isOff: Bool
     var computers: Set<String>
@@ -1760,6 +1782,7 @@ private struct ProfileFormSnapshot {
         maxToolRoundsText = bot.maxToolRounds.map(String.init) ?? ""
         contextPolicy = bot.contextPolicy ?? "hybrid"
         contextBudgetKind = bot.contextBudgetKind ?? "exchanges"
+        storedContextBudgetKind = bot.contextBudgetKind
         contextBudgetValueText = String(bot.contextBudgetValue ?? 8)
         isOff = bot.isOff
         computers = Set(bot.computers ?? [])

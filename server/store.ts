@@ -848,6 +848,11 @@ export interface BotRecord {
   /** Staged manual compaction requested while the bot is busy; applied at
    * the next safe turn settle boundary. */
   pendingManualCompaction?: boolean;
+  /** The conversation a staged manual compaction was requested on,
+   * recorded with the request:  the bot may be showing a different
+   * conversation when the staged request settles, and the compaction
+   * applies to the conversation it was pressed on. */
+  pendingManualCompactionThreadId?: string;
   /** Speak this bot's replies aloud as they settle, without being asked.
    * Off by default: a hosted voice costs money per character, so speaking
    * is something you turn on, never something that happens to you. */

@@ -12,6 +12,7 @@ import {
   boundNativeTranscript,
   buildTurnContext,
   compactionCoverageFor,
+  compactionTargetThreadId,
   consumeContextRebuild,
   contextRebuildOrigin,
   cursorWriteIsCurrent,
@@ -19,6 +20,7 @@ import {
   engineIsFresh,
   OMITTED_HISTORY,
   pendingContextRebuild,
+  planBotCompaction,
   requestContextRebuild,
   resolveBotCompactionSettings,
   sliceTailExchanges,
@@ -208,30 +210,22 @@ describe("BF-2444 manual compaction watermark (Hybrid + Off)", () => {
     expect(dropCoveredMessages(three, 99)).toEqual({ kept: [], droppedCount: 6 });
   });
 
-  // The Compact Now endpoint's write, composed from the same pieces
-  // applyBotCompaction uses:  resolve the bot's settings, fall back to the
-  // hybrid default to construct the note, persist the watermark.
+  // The Compact Now endpoint's write:  planBotCompaction, the function
+  // applyBotCompaction performs — the plan resolves the bot's settings,
+  // falls back to the hybrid default to construct the note, and returns
+  // the watermark the endpoint persists.
   function compactNow() {
-    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings({
-      contextPolicy: "hybrid",
-      contextBudgetKind: "off",
+    const settings = { contextPolicy: "hybrid" as const, contextBudgetKind: "off" as const };
+    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(settings);
+    const plan = planBotCompaction({
+      bot: { ...settings, threadId: "thread-1" },
+      manual: true,
+      activeMessages: () =>
+        tenExchanges.map((m, i) => ({ id: `m${i + 1}`, role: m.role, kind: "text" as const, text: m.text })),
+      buildNote: buildExtractiveHistoryNote,
+      now: 0,
     });
-    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
-    const { dropped } = sliceTailExchanges(tenExchanges, keep);
-    return {
-      contextPolicy,
-      keepExchanges,
-      summary:
-        dropped.length === 0
-          ? undefined
-          : {
-              text: buildExtractiveHistoryNote(
-                dropped.map((m) => m.text),
-                dropped.length,
-              ),
-              coveredMessages: dropped.length,
-            },
-    };
+    return { contextPolicy, keepExchanges, summary: plan.summary };
   }
 
   it("Compact Now under Off holds at the next constructed payload until Revert", () => {
@@ -345,39 +339,20 @@ describe("BF-2444 watermark provenance, windowing order, cutoff coverage (Codex 
     manual: boolean;
   }
 
-  // The Compact Now endpoint's write (applyBotCompaction), composed from
-  // the same pieces production uses, in production's order:  resolve,
+  // The Compact Now endpoint's write (applyBotCompaction):  the plan
+  // production performs, over this suite's fixed conversation — resolve,
   // slice the settled path, build the note (hybrid/summarize only), and
   // persist coverage — ids + fingerprint of the dropped prefix — for
   // every policy.
   function endpointCompactNow(messages: Msg[], bot: Parameters<typeof resolveBotCompactionSettings>[0]) {
-    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
-    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
-    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
-    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
-    const { dropped } = sliceTailExchanges(transcript, keep);
-    if (dropped.length === 0) return { compacted: false, summary: undefined as PersistedSummary | undefined };
-    const summaryNote =
-      contextPolicy === "cutoff"
-        ? undefined
-        : buildExtractiveHistoryNote(
-            dropped.map((m) => m.text),
-            dropped.length,
-          );
-    const coverage = compactionCoverageFor(
-      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
-    );
-    const summary = {
-      threadId: "thread-1",
-      // Undefined under cutoff:  coverage persists without a note.
-      text: summaryNote,
-      coveredMessages: dropped.length,
-      coveredMessageIds: coverage.coveredMessageIds,
-      coveredPrefixHash: coverage.coveredPrefixHash,
-      method: contextPolicy,
+    const plan = planBotCompaction({
+      bot: { ...bot, threadId: "thread-1" },
       manual: true,
-    };
-    return { compacted: true, summary };
+      activeMessages: () => messages,
+      buildNote: buildExtractiveHistoryNote,
+      now: 0,
+    });
+    return { compacted: plan.compacted, summary: plan.summary };
   }
 
   // The dispatch's payload construction (sendTurn), composed the same
@@ -608,38 +583,22 @@ describe("BF-2444 session rebuild, ACP note protection, byte-loss marker (Codex 
     resumeCursors?: Record<string, string>;
   }
 
-  // applyBotCompaction's writes, composed from the same pieces
-  // production uses: the summary lands, and Store.requestContextRebuild
+  // applyBotCompaction's writes, performing the plan production
+  // computes: the summary lands, and Store.requestContextRebuild
   // records the rebuild the thread now owes and invalidates the cursors
   // its task already holds — a compaction taking effect leaves every
   // live session on the thread holding the pre-compaction history, and
   // none of them may be resumed under the new state.
   function endpointCompactNow(messages: Msg[], bot: BotState, task?: TaskState) {
-    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
-    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
-    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
-    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
-    const { dropped } = sliceTailExchanges(transcript, keep);
-    if (dropped.length === 0) return { compacted: false };
-    const summaryNote =
-      contextPolicy === "cutoff"
-        ? undefined
-        : buildExtractiveHistoryNote(
-            dropped.map((m) => m.text),
-            dropped.length,
-          );
-    const coverage = compactionCoverageFor(
-      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
-    );
-    bot.contextSummary = {
-      threadId: "thread-1",
-      text: summaryNote,
-      coveredMessages: dropped.length,
-      coveredMessageIds: coverage.coveredMessageIds,
-      coveredPrefixHash: coverage.coveredPrefixHash,
-      method: contextPolicy,
+    const plan = planBotCompaction({
+      bot: { ...bot, threadId: "thread-1" },
       manual: true,
-    };
+      activeMessages: () => messages,
+      buildNote: buildExtractiveHistoryNote,
+      now: 0,
+    });
+    if (!plan.compacted || !plan.summary) return { compacted: false };
+    bot.contextSummary = plan.summary;
     requestContextRebuild(bot, "thread-1");
     if (task) task.resumeCursors = {};
     bot.resumeCursors = {};
@@ -970,34 +929,19 @@ describe("BF-2444 rebuild revisions and cursor invalidation (Codex seq 685)", ()
     if (bot.threadId === threadId) bot.resumeCursors = {};
   }
 
-  // applyBotCompaction's writes: summary, then the rebuild request.
+  // applyBotCompaction's writes: the plan's summary, then the rebuild
+  // request for the plan's target.
   function endpointCompactNow(messages: Msg[], bot: BotState, task: TaskState) {
-    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
-    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
-    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
-    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
-    const { dropped } = sliceTailExchanges(transcript, keep);
-    if (dropped.length === 0) return { compacted: false };
-    const summaryNote =
-      contextPolicy === "cutoff"
-        ? undefined
-        : buildExtractiveHistoryNote(
-            dropped.map((m) => m.text),
-            dropped.length,
-          );
-    const coverage = compactionCoverageFor(
-      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
-    );
-    bot.contextSummary = {
-      threadId: bot.threadId,
-      text: summaryNote,
-      coveredMessages: dropped.length,
-      coveredMessageIds: coverage.coveredMessageIds,
-      coveredPrefixHash: coverage.coveredPrefixHash,
-      method: contextPolicy,
+    const plan = planBotCompaction({
+      bot,
       manual: true,
-    };
-    requestRebuild(bot, task, bot.threadId);
+      activeMessages: () => messages,
+      buildNote: buildExtractiveHistoryNote,
+      now: 0,
+    });
+    if (!plan.compacted || !plan.summary) return { compacted: false };
+    bot.contextSummary = plan.summary;
+    requestRebuild(bot, task, plan.targetThreadId);
     return { compacted: true };
   }
 
@@ -1241,42 +1185,24 @@ describe("BF-2444 cursor-write origins, displaced summaries, empty-session inval
     if (bot.threadId === threadId) bot.resumeCursors = {};
   }
 
-  // applyBotCompaction's writes: the summary lands for the visible
-  // thread and its rebuild is requested — and so is the rebuild of a
-  // DIFFERENT thread whose summary the write displaces, since that
+  // applyBotCompaction's writes: the plan's summary lands for the
+  // plan's target and its rebuild is requested — and so is the rebuild
+  // of a DIFFERENT thread whose summary the write displaces, since that
   // thread's sessions were built under a watermark that no longer
   // exists.
   function endpointCompactNow(messages: Msg[], bot: BotState, taskFor: (threadId: string) => TaskState) {
-    const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
-    const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
-    const settled = messages.filter((m) => m.kind === "text" && m.text && !m.command);
-    const transcript = settled.map((m) => ({ role: m.role, text: m.text }));
-    const { dropped } = sliceTailExchanges(transcript, keep);
-    if (dropped.length === 0) return { compacted: false };
-    const displacedSummaryThreadId =
-      bot.contextSummary && bot.contextSummary.threadId !== bot.threadId ? bot.contextSummary.threadId : undefined;
-    const summaryNote =
-      contextPolicy === "cutoff"
-        ? undefined
-        : buildExtractiveHistoryNote(
-            dropped.map((m) => m.text),
-            dropped.length,
-          );
-    const coverage = compactionCoverageFor(
-      settled.slice(0, dropped.length).map((m) => ({ id: m.id, text: m.text })),
-    );
-    bot.contextSummary = {
-      threadId: bot.threadId,
-      text: summaryNote,
-      coveredMessages: dropped.length,
-      coveredMessageIds: coverage.coveredMessageIds,
-      coveredPrefixHash: coverage.coveredPrefixHash,
-      method: contextPolicy,
+    const plan = planBotCompaction({
+      bot,
       manual: true,
-    };
-    requestRebuild(bot, taskFor(bot.threadId), bot.threadId);
-    if (displacedSummaryThreadId !== undefined) {
-      requestRebuild(bot, taskFor(displacedSummaryThreadId), displacedSummaryThreadId);
+      activeMessages: () => messages,
+      buildNote: buildExtractiveHistoryNote,
+      now: 0,
+    });
+    if (!plan.compacted || !plan.summary) return { compacted: false };
+    bot.contextSummary = plan.summary;
+    requestRebuild(bot, taskFor(plan.targetThreadId), plan.targetThreadId);
+    if (plan.displacedSummaryThreadId !== undefined) {
+      requestRebuild(bot, taskFor(plan.displacedSummaryThreadId), plan.displacedSummaryThreadId);
     }
     return { compacted: true };
   }
@@ -1489,5 +1415,262 @@ describe("BF-2444 cursor-write origins, displaced summaries, empty-session inval
     sessionStarted(bot, task, "inst-1", "sess-newer", "thread-1");
     sessionInvalidated(bot, task, "inst-1", "sess-empty", "thread-1");
     expect(task.resumeCursors).toEqual({ "inst-1": "sess-newer" });
+  });
+});
+
+describe("BF-2444 staged compaction targets its recorded conversation (Claude seq 701)", () => {
+  interface Msg {
+    id: string;
+    role: "user" | "assistant";
+    kind: "text";
+    text: string;
+    command?: boolean;
+  }
+
+  const msg = (id: string, role: "user" | "assistant", text: string): Msg => ({ id, role, kind: "text", text });
+
+  function exchanges(prefix: string, count: number): Msg[] {
+    const out: Msg[] = [];
+    for (let i = 1; i <= count; i++) {
+      const n = String(i).padStart(2, "0");
+      out.push(msg(`${prefix}u${n}`, "user", `question ${prefix}${n}\ndetail-${prefix}q${n}`));
+      out.push(msg(`${prefix}a${n}`, "assistant", `answer ${prefix}${n}\ndetail-${prefix}a${n}`));
+    }
+    return out;
+  }
+
+  interface BotState {
+    threadId: string;
+    contextPolicy?: "hybrid" | "summarize" | "cutoff";
+    contextBudgetKind?: "exchanges" | "tokens" | "off";
+    contextBudgetValue?: number;
+    contextSummary?: {
+      threadId: string;
+      text?: string;
+      coveredMessages: number;
+      coveredMessageIds?: string[];
+      coveredPrefixHash?: string;
+      method: string;
+      manual: boolean;
+    };
+    pendingManualCompaction?: boolean;
+    pendingManualCompactionThreadId?: string;
+    contextRebuilds?: Record<string, number>;
+    contextRebuildSeq?: number;
+    resumeCursors: Record<string, string>;
+  }
+
+  interface TaskState {
+    threadId: string;
+    lastInstanceId?: string;
+    resumeCursors: Record<string, string>;
+  }
+
+  // Store.requestContextRebuild, composed as production runs it.
+  function requestRebuild(bot: BotState, task: TaskState, threadId: string) {
+    requestContextRebuild(bot, threadId);
+    task.resumeCursors = {};
+    if (bot.threadId === threadId) bot.resumeCursors = {};
+  }
+
+  // POST /compact's staging write, exactly as the route performs it
+  // while the bot is working: the flag, and the conversation the press
+  // was made on.
+  function stageCompactNow(bot: BotState) {
+    bot.pendingManualCompaction = true;
+    bot.pendingManualCompactionThreadId = bot.threadId;
+  }
+
+  // A turn settle boundary performing applyBotCompaction: the real
+  // plan over the bot's recorded state, then the plan's effects — the
+  // summary persists, the staged request clears, and rebuilds are
+  // requested for the target and for any summary it displaces.
+  function settleCompaction(bot: BotState, paths: Record<string, Msg[]>, taskFor: (threadId: string) => TaskState) {
+    const plan = planBotCompaction({
+      bot,
+      manual: true,
+      activeMessages: (threadId) => paths[threadId] ?? [],
+      buildNote: buildExtractiveHistoryNote,
+      now: 0,
+    });
+    if (!plan.compacted || !plan.summary) {
+      if (bot.pendingManualCompaction) {
+        bot.pendingManualCompaction = undefined;
+        bot.pendingManualCompactionThreadId = undefined;
+      }
+      return { compacted: false };
+    }
+    bot.contextSummary = plan.summary;
+    bot.pendingManualCompaction = undefined;
+    bot.pendingManualCompactionThreadId = undefined;
+    requestRebuild(bot, taskFor(plan.targetThreadId), plan.targetThreadId);
+    if (plan.displacedSummaryThreadId !== undefined) {
+      requestRebuild(bot, taskFor(plan.displacedSummaryThreadId), plan.displacedSummaryThreadId);
+    }
+    return { compacted: true };
+  }
+
+  // sendTurn's driver input for a named thread, as in the seq 686
+  // suite.
+  function driverInputFor(messages: Msg[], bot: BotState, task: TaskState, threadId: string, instanceId = "inst-1") {
+    const mappedEntries = messages
+      .filter((m) => m.kind === "text" && m.text && !m.command)
+      .map((m) => ({ id: m.id, rawText: m.text, role: m.role, text: m.text }));
+    const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
+    const rebuildRevision = threadId === bot.threadId ? pendingContextRebuild(bot, threadId) : undefined;
+    const contextRebuild = rebuildRevision !== undefined;
+    const fresh = engineIsFresh({
+      instanceId,
+      lastInstanceId: task.lastInstanceId,
+      resumeCursors: task.resumeCursors,
+      transcript: mappedTranscript,
+    });
+    const compaction = resolveBotCompactionSettings(bot);
+    const summary = bot.contextSummary?.threadId === threadId ? bot.contextSummary : undefined;
+    const covered = summary
+      ? validateCompactionCoverage(
+          summary,
+          mappedEntries.map(({ id, rawText }) => ({ id, text: rawText })),
+        )
+      : undefined;
+    const { turnText, resume } = buildTurnContext({
+      text: "send",
+      transcript: mappedTranscript,
+      rewound: false,
+      fresh: fresh || contextRebuild,
+      replaysNatively: false,
+      keepExchanges: compaction.keepExchanges,
+      contextPolicy: compaction.contextPolicy,
+      summaryNote: covered !== undefined ? summary?.text : undefined,
+      summaryCoveredMessages: covered,
+      windowMessages: 40,
+    });
+    return { turnText, resume, resumeCursor: resume ? task.resumeCursors[instanceId] : undefined, rebuildRevision };
+  }
+
+  it("compactionTargetThreadId follows the recorded target only for a staged manual request", () => {
+    // An immediate compaction applies to the conversation on screen.
+    expect(
+      compactionTargetThreadId(
+        { threadId: "thread-B", pendingManualCompaction: true, pendingManualCompactionThreadId: "thread-A" },
+        false,
+      ),
+    ).toBe("thread-B");
+    // A staged one applies to the conversation it was requested on.
+    expect(
+      compactionTargetThreadId(
+        { threadId: "thread-B", pendingManualCompaction: true, pendingManualCompactionThreadId: "thread-A" },
+        true,
+      ),
+    ).toBe("thread-A");
+    // A staged request recorded before targets were kept falls back to
+    // the conversation on screen.
+    expect(compactionTargetThreadId({ threadId: "thread-B", pendingManualCompaction: true }, true)).toBe("thread-B");
+    // A recorded target with no staged request is not a target at all.
+    expect(compactionTargetThreadId({ threadId: "thread-B", pendingManualCompactionThreadId: "thread-A" }, true)).toBe(
+      "thread-B",
+    );
+  });
+
+  it("a staged Compact Now pressed on A still compacts A after the bot switches to B", () => {
+    const msgsA = exchanges("A", 10);
+    const msgsB = exchanges("B", 10);
+    const paths = { "thread-A": msgsA, "thread-B": msgsB };
+    const taskA: TaskState = { threadId: "thread-A", resumeCursors: { "inst-1": "cursor-A" }, lastInstanceId: "inst-1" };
+    const taskB: TaskState = { threadId: "thread-B", resumeCursors: { "inst-1": "cursor-B" }, lastInstanceId: "inst-1" };
+    const taskFor = (threadId: string) => (threadId === "thread-A" ? taskA : taskB);
+    const bot: BotState = {
+      threadId: "thread-A",
+      contextPolicy: "hybrid",
+      contextBudgetKind: "off",
+      resumeCursors: { "inst-1": "cursor-A" },
+    };
+
+    // The press lands while the bot works on A; the bot then switches
+    // to B before the turn settles.
+    stageCompactNow(bot);
+    expect(bot.pendingManualCompactionThreadId).toBe("thread-A");
+    bot.threadId = "thread-B";
+    bot.resumeCursors = { "inst-1": "cursor-B" };
+
+    expect(settleCompaction(bot, paths, taskFor).compacted).toBe(true);
+
+    // The summary is A's, covering A's oldest exchanges — before this
+    // fix the same sequence persisted B's summary with B's coverage.
+    expect(bot.contextSummary?.threadId).toBe("thread-A");
+    expect(bot.contextSummary?.coveredMessageIds).toEqual(["Au01", "Aa01", "Au02", "Aa02"]);
+    expect(bot.pendingManualCompaction).toBeUndefined();
+    expect(bot.pendingManualCompactionThreadId).toBeUndefined();
+
+    // The rebuild is owed by A alone: A's cursors are invalidated,
+    // B's are untouched.
+    expect(pendingContextRebuild(bot, "thread-A")).toBeDefined();
+    expect(pendingContextRebuild(bot, "thread-B")).toBeUndefined();
+    expect(taskA.resumeCursors).toEqual({});
+    expect(taskB.resumeCursors).toEqual({ "inst-1": "cursor-B" });
+
+    // B's next dispatch applies no summary and replays B in full.
+    const onB = driverInputFor(msgsB, bot, taskB, "thread-B", "inst-2");
+    expect(onB.turnText).toContain("detail-Bq01");
+    expect(onB.turnText).not.toContain("earlier turns omitted");
+
+    // A's next dispatch applies the summary: the covered exchanges are
+    // replaced by the note, the kept tail replays.
+    bot.threadId = "thread-A";
+    const onA = driverInputFor(msgsA, bot, taskA, "thread-A", "inst-2");
+    expect(onA.turnText).toContain("earlier turns omitted");
+    expect(onA.turnText).not.toContain("detail-Aq01");
+    expect(onA.turnText).toContain("detail-Aq03");
+  });
+
+  it("a staged compaction that settles on its target displaces the other conversation's summary", () => {
+    const msgsA = exchanges("A", 10);
+    const msgsB = exchanges("B", 10);
+    const paths = { "thread-A": msgsA, "thread-B": msgsB };
+    const taskA: TaskState = { threadId: "thread-A", resumeCursors: { "inst-1": "cursor-A" }, lastInstanceId: "inst-1" };
+    const taskB: TaskState = { threadId: "thread-B", resumeCursors: { "inst-1": "cursor-B" }, lastInstanceId: "inst-1" };
+    const taskFor = (threadId: string) => (threadId === "thread-A" ? taskA : taskB);
+    const bot: BotState = {
+      threadId: "thread-A",
+      contextPolicy: "hybrid",
+      contextBudgetKind: "off",
+      resumeCursors: { "inst-1": "cursor-A" },
+    };
+
+    // Compact A immediately: the summary is A's, and A's task holds a
+    // cursor again under it.
+    expect(settleCompaction(bot, paths, taskFor).compacted).toBe(true);
+    expect(bot.contextSummary?.threadId).toBe("thread-A");
+    taskA.resumeCursors = { "inst-1": "cursor-A-rebuilt" };
+
+    // Stage a compact on B, then switch back to A before the settle.
+    bot.threadId = "thread-B";
+    stageCompactNow(bot);
+    bot.threadId = "thread-A";
+
+    expect(settleCompaction(bot, paths, taskFor).compacted).toBe(true);
+
+    // B is compacted, A's summary is displaced, and both conversations
+    // owe a rebuild with their cursors invalidated.
+    expect(bot.contextSummary?.threadId).toBe("thread-B");
+    expect(bot.contextSummary?.coveredMessageIds).toEqual(["Bu01", "Ba01", "Bu02", "Ba02"]);
+    expect(pendingContextRebuild(bot, "thread-B")).toBeDefined();
+    expect(pendingContextRebuild(bot, "thread-A")).toBeDefined();
+    expect(taskB.resumeCursors).toEqual({});
+    expect(taskA.resumeCursors).toEqual({});
+  });
+
+  it("the coverage fingerprint is unchanged by the prefix-hash cleanup", () => {
+    // Recorded against the head before the dead `hash ^= 0` step was
+    // removed from compactionCoverageFor's mix: the cleanup must leave
+    // every persisted fingerprint validating exactly as before.
+    const coverage = compactionCoverageFor([
+      { id: "Au01", text: "question A01\ndetail-Aq01" },
+      { id: "Aa01", text: "answer A01\ndetail-Aa01" },
+      { id: "Au02", text: "question A02\ndetail-Aq02" },
+      { id: "Aa02", text: "answer A02\ndetail-Aa02" },
+    ]);
+    expect(coverage.coveredMessageIds).toEqual(["Au01", "Aa01", "Au02", "Aa02"]);
+    expect(coverage.coveredPrefixHash).toBe("95be4c35");
   });
 });
