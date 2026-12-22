@@ -210,7 +210,6 @@ import { effectiveFallbackTiers } from "./model-fallback.ts";
 import { resolvePlaybookInstall } from "./playbook-install.ts";
 import { spendCeilingDecision } from "./rolling-spend.ts";
 import {
-  DEFAULT_HYBRID_EXCHANGES,
   MAX_HISTORY_TURNS,
   effectiveToolRounds,
   toolBudgetPrompt,
@@ -18837,13 +18836,15 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // way the commands routes refuse it.  A body naming none keeps
       // the route's original shape.
       const body = await readBody(req).catch(() => null);
-      if (body !== null && typeof body !== "object") {
-        return json(res, 400, { error: "The body must be a JSON object.", code: "invalid_body" });
+      const parsedBody =
+        body === null ? undefined : z.object({ threadId: z.string().optional() }).safeParse(body);
+      if (parsedBody !== undefined && !parsedBody.success) {
+        return json(res, 400, {
+          error: "The body must be a JSON object with an optional threadId string.",
+          code: "invalid_body",
+        });
       }
-      const bodyThreadId = (body as { threadId?: unknown } | null)?.threadId;
-      if (bodyThreadId !== undefined && typeof bodyThreadId !== "string") {
-        return json(res, 400, { error: "threadId must be a string.", code: "invalid_body" });
-      }
+      const bodyThreadId = parsedBody?.data.threadId;
       if (bodyThreadId !== undefined && bodyThreadId !== bot.threadId) {
         return json(res, 409, { error: "The bot switched conversations.  Reload and try again.", code: "thread_mismatch" });
       }
@@ -18870,13 +18871,15 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // meant for a conversation the bot has since left must not
       // revert the summary of the one it is showing now.
       const body = await readBody(req).catch(() => null);
-      if (body !== null && typeof body !== "object") {
-        return json(res, 400, { error: "The body must be a JSON object.", code: "invalid_body" });
+      const parsedBody =
+        body === null ? undefined : z.object({ threadId: z.string().optional() }).safeParse(body);
+      if (parsedBody !== undefined && !parsedBody.success) {
+        return json(res, 400, {
+          error: "The body must be a JSON object with an optional threadId string.",
+          code: "invalid_body",
+        });
       }
-      const bodyThreadId = (body as { threadId?: unknown } | null)?.threadId;
-      if (bodyThreadId !== undefined && typeof bodyThreadId !== "string") {
-        return json(res, 400, { error: "threadId must be a string.", code: "invalid_body" });
-      }
+      const bodyThreadId = parsedBody?.data.threadId;
       if (bodyThreadId !== undefined && bodyThreadId !== bot.threadId) {
         return json(res, 409, { error: "The bot switched conversations.  Reload and try again.", code: "thread_mismatch" });
       }
