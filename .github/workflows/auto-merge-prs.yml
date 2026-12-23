@@ -134,7 +134,7 @@ jobs:
       max-parallel: 4
       matrix:
         pr: ${{ fromJSON(needs.sweep.outputs.prs || '[]') }}
-    uses: Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/auto-merge-reusable.yml@30a395351f26b72b57f1366e7767f0a078161f04
+    uses: Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/auto-merge-reusable.yml@bcd3670f483df8d08e4eacb0f1f8c0f0c7a57e57
     with:
       rearm_pr_number: ${{ matrix.pr }}
       expected_merge_actor: "swu-merge-automation[bot]"
