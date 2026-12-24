@@ -2448,7 +2448,7 @@ export function askBotAndWait(targetBotId: string, message: string, depth: numbe
   });
 }
 
-// default selection for new bots: first available instance, claude preferred
+// default selection for new bots: first available instance, Muse Code preferred
 const DEFAULT_SELECTION_DESCRIBE_MAX_AGE_MS = 15_000;
 
 async function defaultSelection(excludeInstanceId?: string) {
@@ -2463,14 +2463,22 @@ async function defaultSelection(excludeInstanceId?: string) {
   // spawn ENOENT — the single worst first-run experience, and the one every
   // user with no CLIs used to get. An empty selection is honest: the UI shows
   // the setup path instead of a bot that cannot answer.
-  const ordered = [
-    ...candidates.filter((d) => d.driverKind === "antigravityAgent"),
-    ...candidates.filter((d) => d.driverKind === "grokAgent"),
-    ...candidates.filter((d) => d.driverKind === "claudeAgent"),
-    ...candidates.filter(
-      (d) => d.driverKind !== "antigravityAgent" && d.driverKind !== "grokAgent" && d.driverKind !== "claudeAgent",
+  const rankByPriority = (list: typeof candidates) => [
+    ...list.filter((d) => d.driverKind === "museAgent"),
+    ...list.filter((d) => d.driverKind === "antigravityAgent"),
+    ...list.filter((d) => d.driverKind === "grokAgent"),
+    ...list.filter((d) => d.driverKind === "claudeAgent"),
+    ...list.filter(
+      (d) =>
+        d.driverKind !== "museAgent" &&
+        d.driverKind !== "antigravityAgent" &&
+        d.driverKind !== "grokAgent" &&
+        d.driverKind !== "claudeAgent",
     ),
   ];
+  const authenticated = candidates.filter((d) => d.snapshot.authenticated !== false);
+  const unauthenticated = candidates.filter((d) => d.snapshot.authenticated === false);
+  const ordered = [...rankByPriority(authenticated), ...rankByPriority(unauthenticated)];
 
   for (const pick of ordered) {
     const liveInstance = registry.get(pick.instanceId);
@@ -2566,7 +2574,7 @@ const skipCustomModels = customModelSkip(lineageContextForInstance, { skipUnload
 
 /** Reconcile saved selections against the engines' current catalogs.  The
  *  store posts one notice per bot it moved and emits the bot frames. */
-function reconcileModelLineage(opts: { botIds?: readonly string[]; ownerDirective?: boolean; skipBusy?: boolean } = {}) {
+function reconcileModelLineage(opts: { botIds?: readonly string[]; ownerDirective?: boolean; defaultPrimaryDirective?: boolean; skipBusy?: boolean } = {}) {
   try {
     store.reconcileModelLineage({
       contextFor: lineageContextForInstance,
@@ -5030,7 +5038,7 @@ watchdog.start();
 // the regular lineage pass, now that the registry has every engine's catalog
 // and the SSE broadcaster exists.  Later catalog refreshes and every
 // dispatch run the regular pass.
-reconcileModelLineage({ ownerDirective: true });
+reconcileModelLineage({ ownerDirective: true, defaultPrimaryDirective: true });
 // That pass cannot move anything on a Claude engine yet: no Claude CLI has
 // reported its version (server/model-lineage.ts, gateLineageByCliVersion).
 // The first describe, shared with the warm-up probe above, records them and
@@ -7914,6 +7922,10 @@ async function startTurn(
   }
 
   const downgradeInstance = registry.get(selection.instanceId);
+  const downgradeCliVersion =
+    downgradeInstance?.driverKind === "claudeAgent"
+      ? cliVersionByInstance.get(selection.instanceId)
+      : undefined;
   // Only continuations and delegated work inherit the bot's marked state;
   // a scheduled or manual run decides from its own automation source so a
   // webhook's leftover mark cannot downgrade it.  An explicit flag wins.
@@ -7921,6 +7933,7 @@ async function startTurn(
   if (!opts?.command) selection = unattendedModelDowngrade(selection, {
     unattended: inheritsUnattended,
     nonThinkingFlash: nonThinkingFlashSelection(selection.instanceId),
+    cliVersion: downgradeCliVersion,
     // A card continuation of a job's wake continues the wake, so it keeps
     // the bot's own model and effort too (ruling b).
     automationSource:

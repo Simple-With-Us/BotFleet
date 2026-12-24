@@ -35,9 +35,16 @@ const USER_OR_POLICY_STOPS = new Set([
   "host_control_policy",
 ]);
 
+const NON_WEDGE_ERROR_STOPS = new Set([
+  "error:invalid_credentials",
+  "error:inactive_subscription",
+]);
+
 export function isNoOutputWedgeStop(stopReason: string | null | undefined): boolean {
   if (!stopReason) return false;
   if (USER_OR_POLICY_STOPS.has(stopReason)) return false;
+  if (NON_WEDGE_ERROR_STOPS.has(stopReason)) return false;
+  if (stopReason.startsWith("error:")) return true;
   return NO_OUTPUT_STOPS.has(stopReason);
 }
 

@@ -278,7 +278,6 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
     },
     defaultModels: [
       { id: "grok-4.7", display: "Grok 4.7", ctxTokens: 500_000 },
-      { id: "grok-4.6", display: "Grok 4.6" },
       // The Grok Build (ACP) catalog id — see server/drivers/acp/grok.ts.
       { id: "grok-4.7-build-fast", display: "Grok 4.7 Build Fast" },
       // Composer 2.5 is Cursor's model, served through the Grok Build CLI on
@@ -347,7 +346,9 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
     },
     defaultModels: [
       { id: "cursor-default", display: "Cursor Default", ctxTokens: 200_000 },
-      { id: "claude-sonnet-4.5", display: "Claude Sonnet 4.5 (via Cursor)", ctxTokens: 200_000 },
+      { id: "claude-opus-5-6-high", display: "Claude Opus 5.6 High (via Cursor)", ctxTokens: 1_000_000 },
+      { id: "claude-sonnet-5-6-high", display: "Claude Sonnet 5.6 High (via Cursor)", ctxTokens: 1_000_000 },
+      { id: "gpt-6.2-sol-high", display: "GPT-6.2 Sol High (via Cursor)", ctxTokens: 1_000_000 },
       // Also listed under Grok (Grok Build serves Composer 2.5 too).  Shared
       // on purpose — see the Grok list.  server/drivers/acp/cursor.ts carries
       // this id in STATIC_CURSOR_MODELS.
@@ -400,9 +401,10 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
       ],
     },
     defaultModels: [
-      { id: "claude-opus-4", display: "Claude Opus 4", ctxTokens: 200_000 },
-      { id: "claude-sonnet-4.5", display: "Claude Sonnet 4.5", ctxTokens: 200_000 },
-      { id: "claude-haiku-4", display: "Claude Haiku 4", ctxTokens: 200_000 },
+      { id: "claude-fable-5-2", display: "Claude Fable 5.2", ctxTokens: 1_000_000 },
+      { id: "claude-opus-5-6", display: "Claude Opus 5.6", ctxTokens: 1_000_000 },
+      { id: "claude-sonnet-5-6", display: "Claude Sonnet 5.6", ctxTokens: 1_000_000 },
+      { id: "claude-haiku-5-5", display: "Claude Haiku 5.5", ctxTokens: 200_000 },
     ],
   },
 
@@ -453,8 +455,10 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
       ],
     },
     defaultModels: [
-      { id: "gpt-5-codex", display: "GPT-5 Codex", ctxTokens: 400_000 },
-      { id: "gpt-5", display: "GPT-5", ctxTokens: 400_000 },
+      { id: "gpt-6.3-astra", display: "GPT-6.3 Astra", ctxTokens: 400_000 },
+      { id: "gpt-6.2-sol", display: "GPT-6.2 Sol", ctxTokens: 400_000 },
+      { id: "gpt-6.1-terra", display: "GPT-6.1 Terra", ctxTokens: 400_000 },
+      { id: "gpt-6-luna", display: "GPT-6 Luna", ctxTokens: 400_000 },
     ],
   },
 
@@ -515,21 +519,17 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
       ],
     },
     defaultModels: [
-      { id: "gemini-3.8-flash-high", display: "Gemini 3.8 Flash (High)", ctxTokens: 1_000_000 },
-      { id: "gemini-4-hydrogen", display: "Gemini 4 Hydrogen", ctxTokens: 1_000_000 },
+      { id: "gemini-4-neon-xhigh", display: "Gemini 4 Neon (XHigh)", ctxTokens: 1_000_000 },
+      { id: "gemini-4-neon-high", display: "Gemini 4 Neon (High)", ctxTokens: 1_000_000 },
+      { id: "gemini-4-neon-medium", display: "Gemini 4 Neon (Medium)", ctxTokens: 1_000_000 },
+      { id: "gemini-4-neon-low", display: "Gemini 4 Neon (Low)", ctxTokens: 1_000_000 },
       { id: "gemini-4-hydrogen-xhigh", display: "Gemini 4 Hydrogen (XHigh)", ctxTokens: 1_000_000 },
       { id: "gemini-4-hydrogen-high", display: "Gemini 4 Hydrogen (High)", ctxTokens: 1_000_000 },
       { id: "gemini-4-hydrogen-medium", display: "Gemini 4 Hydrogen (Medium)", ctxTokens: 1_000_000 },
       { id: "gemini-4-hydrogen-low", display: "Gemini 4 Hydrogen (Low)", ctxTokens: 1_000_000 },
-      { id: "gemini-4-argon-high", display: "Gemini 4 Argon (High)", ctxTokens: 1_000_000 },
-      { id: "gemini-4-argon-medium", display: "Gemini 4 Argon (Medium)", ctxTokens: 1_000_000 },
-      { id: "gemini-4-argon-low", display: "Gemini 4 Argon (Low)", ctxTokens: 1_000_000 },
-      { id: "gemini-4-neon", display: "Gemini 4 Neon", ctxTokens: 1_000_000 },
-      { id: "gemini-3.1-pro-high", display: "Gemini 3.1 Pro (High)", ctxTokens: 1_000_000 },
-      { id: "gemini-3.1-pro-low", display: "Gemini 3.1 Pro (Low)", ctxTokens: 1_000_000 },
-      { id: "gemini-3.8-flash-medium", display: "Gemini 3.8 Flash (Medium)", ctxTokens: 1_000_000 },
-      { id: "gemini-3.8-flash-low", display: "Gemini 3.8 Flash (Low)", ctxTokens: 1_000_000 },
       { id: "gemini-2.5-flash-lite", display: "Gemini 2.5 Flash Lite", ctxTokens: 1_000_000 },
+      { id: "claude-opus-5-6-high", display: "Claude Opus 5.6 (High)", ctxTokens: 1_000_000 },
+      { id: "claude-sonnet-5-6-high", display: "Claude Sonnet 5.6 (High)", ctxTokens: 1_000_000 },
       // Retired 2.5 ids kept at the tail so legacy tasks banked under them still
       // attribute to Antigravity via uniqueModelToEngineId.
       { id: "gemini-2.5-pro", display: "Gemini 2.5 Pro", ctxTokens: 1_000_000 },
@@ -662,7 +662,6 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
       { id: "MiniMax-M3.1-Flash", display: "MiniMax M3.1 Flash (512K)", ctxTokens: 524_288 },
       { id: "MiniMax-M3.1-Flash-1M", display: "MiniMax M3.1 Flash (1M)", ctxTokens: 1_000_000 },
       { id: "MiniMax-M4", display: "MiniMax M4 (1M)", ctxTokens: 1_000_000 },
-      { id: "MiniMax-H3", display: "MiniMax H3", ctxTokens: 256_000 },
     ],
   },
 
@@ -798,22 +797,17 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
     whyThisEngine: {
       headline: "Meta's coding CLI, over a 1M-token window with no long-context premium.",
       prose: [
-        "Muse Code runs inside BotFleet through Meta's Muse Spark models.  Files, terminal, this computer, computer use, image attachments, and long context are available.",
-        "The model a turn runs is the one the picker names, whenever the session can switch:  BotFleet matches the picked id against the model options the adapter advertises and sends that option's own value, so the provider and profile inside it stay the account's own.  A turn that asks for a model the session cannot switch to is refused with the reason rather than run on a different model:  a session that advertises no model option — an adapter older than the one that added them — cannot switch at all, and a session that offers other models but not the one you picked is refused by name.  The matrix names Muse Spark 1.2 because that is the id this driver can point at.  Fleet accounts report muse-spark-1.3-contributor as their startup model.  Meta's docs verify the Contributor tier takes reasoning effort minimal, low, medium, high, and xhigh — never none, and not max, which is Standard-tier only (https://dev.meta.ai/docs/models, https://dev.meta.ai/docs/reasoning).  This driver exposes low through xhigh:  minimal is a docs-verified rung this build does not expose yet, because the shared effort union has no member for it.",
-        "Connected apps, cross-bot coordination, and rooms are available through the adapter.  Web access, live research, and voice chat are not available on this engine.",
-        "Voice chat is not available on this engine.  BotFleet drives Muse Code through a community ACP adapter, because Muse Code speaks its own session protocol rather than ACP.",
-        "Signing in needs an API key:  a browser session stored in the Mac keychain is not readable by the adapter, so a keychain-only account cannot run a turn.",
+        "Muse Code runs inside BotFleet through Meta's Muse Spark and Muse Wonder models.  Files, terminal, this computer, computer use, image attachments, and long context are available.",
+        "The default primary model is Muse Code Spark 1.3 Contributor (muse-spark-1.3-contributor).\u00A0 Contributor tier takes reasoning effort low through xhigh (not none, and not max, which is Standard-tier only).\u00A0 The model a turn runs is the one the picker names whenever the session can switch:  BotFleet prefers native muse acp when installed and falls back to muse-code-acp.",
+        "Connected apps, cross-bot coordination, and rooms are available.  Web access, live research, and voice chat are not available on this engine.",
+        "Signing in works with either an API key (META_API_KEY / muse auth set) or a browser session stored in the Mac keychain.",
       ],
     },
     defaultModels: [
-      // The CLI's own documented default, not the best model on the card:
-      // muse-spark-1.3 is "tuned for agentic workflows" and is the Model API
-      // default, but the CLI defaults to 1.2, and this catalog is static while
-      // the account's own catalog decides which ids the session advertises.
-      // Listing 1.3 would put a row in the picker a user can select and
-      // cannot get on an account that does not offer it.  See
-      // `server/drivers/acp/muse.ts`.
-      { id: "muse-spark-1.2", display: "Muse Spark 1.2", ctxTokens: 1_048_576 },
+      { id: "muse-spark-1.3-contributor", display: "Muse Code Spark 1.3 Contributor", ctxTokens: 1_048_576 },
+      { id: "muse-spark-1.3", display: "Muse Spark 1.3", ctxTokens: 1_048_576 },
+      { id: "muse-wonder-1.0-contributor", display: "Muse Wonder 1.0 Contributor", ctxTokens: 1_048_576 },
+      { id: "muse-wonder-1.0", display: "Muse Wonder 1.0", ctxTokens: 1_048_576 },
     ],
   },
 
@@ -985,11 +979,12 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
       ],
     },
     defaultModels: [
-      { id: "claude-opus-5", display: "Claude Opus 5" },
+      { id: "claude-opus-5-6", display: "Claude Opus 5.6" },
       { id: "auto", display: "Auto (Factory picks)" },
-      { id: "claude-sonnet-5", display: "Claude Sonnet 5" },
-      { id: "gpt-5.6-sol", display: "GPT-5.6 Sol" },
-      { id: "gemini-3.1-pro-preview", display: "Gemini 3.1 Pro" },
+      { id: "claude-sonnet-5-6", display: "Claude Sonnet 5.6" },
+      { id: "gpt-6.3-astra", display: "GPT-6.3 Astra" },
+      { id: "gpt-6.2-sol", display: "GPT-6.2 Sol" },
+      { id: "gemini-4-neon", display: "Gemini 4 Neon" },
     ],
   },
 

@@ -28,13 +28,15 @@
 // installer) and the adapter (`npm`).  `needsNode` is what lets the setup UI
 // say so instead of handing a user a `npm` line that cannot run.
 
-import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { promisify } from "node:util";
 
 import type { ModelCatalog } from "../../contracts.ts";
 import { z } from "zod";
-import { createAcpDriver, type AcpSupport } from "./core.ts";
+import { AcpModelRejectedError, createAcpDriver, type AcpSupport } from "./core.ts";
 
 /** Reasoning effort, narrowed to the rungs BotFleet's shared `EFFORT_LEVELS`
  *  union can carry AND that this engine's own catalog can actually serve.
@@ -95,20 +97,118 @@ export const MUSE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
  *  a different tier would be the same overclaim as the `max` effort rung, one
  *  level up. */
 export const STATIC_MUSE_MODELS: ModelCatalog = {
-  default: "muse-spark-1.2",
+  default: "muse-spark-1.3-contributor",
   options: [
     {
-      id: "muse-spark-1.2",
-      label: "Muse Spark 1.2",
-      // Fixed per model; the CLI has no context-window override and surfaces
-      // this as a percentage instead.
+      id: "muse-spark-1.3-contributor",
+      label: "Muse Code Spark 1.3 Contributor",
       contextWindow: 1_048_576,
       images: true,
+      effortLevels: ["low", "medium", "high", "xhigh"],
       badge: "1M Context",
-      badgeTitle: "Holds 1,048,576 tokens in one turn.  Meta bills no long-context premium, so a full window costs the same per token as an empty one.",
+      badgeTitle: "Holds 1,048,576 tokens in one turn.\u00A0 Meta bills no long-context premium, so a full window costs the same per token as an empty one.",
+    },
+    {
+      id: "muse-spark-1.3",
+      label: "Muse Spark 1.3",
+      contextWindow: 1_048_576,
+      images: true,
+      effortLevels: ["low", "medium", "high", "xhigh", "max"],
+      badge: "1M Context",
+      badgeTitle: "Holds 1,048,576 tokens in one turn.\u00A0 Meta bills no long-context premium, so a full window costs the same per token as an empty one.",
+    },
+    {
+      id: "muse-wonder-1.0-contributor",
+      label: "Muse Wonder 1.0 Contributor",
+      contextWindow: 1_048_576,
+      images: true,
+      effortLevels: ["low", "medium", "high", "xhigh"],
+      badge: "1M Context",
+      badgeTitle: "Holds 1,048,576 tokens in one turn.",
+    },
+    {
+      id: "muse-wonder-1.0",
+      label: "Muse Wonder 1.0",
+      contextWindow: 1_048_576,
+      images: true,
+      effortLevels: ["low", "medium", "high", "xhigh", "max"],
+      badge: "1M Context",
+      badgeTitle: "Holds 1,048,576 tokens in one turn.",
     },
   ],
 };
+
+const execFileAsync = promisify(execFile);
+
+interface NativeMuseAcpCacheEntry {
+  supported: boolean;
+  fingerprint: string;
+}
+
+const nativeMuseAcpCache = new Map<string, NativeMuseAcpCacheEntry>();
+const nativeMuseAcpInFlight = new Map<string, Promise<boolean>>();
+
+/** Reset cached `muse acp --help` probe results (for unit tests). */
+export function resetNativeMuseAcpCache(): void {
+  nativeMuseAcpCache.clear();
+  nativeMuseAcpInFlight.clear();
+}
+
+function museBinaryFingerprint(pathEnv: string): string {
+  const dirs = pathEnv.split(process.platform === "win32" ? ";" : ":").filter(Boolean);
+  const candidates = process.platform === "win32" ? ["muse.exe", "muse.cmd", "muse"] : ["muse"];
+  for (const dir of dirs) {
+    for (const name of candidates) {
+      const candidate = join(dir, name);
+      try {
+        const st = statSync(candidate);
+        if (st.isFile()) return `${candidate}:${st.size}:${st.mtimeMs}`;
+      } catch {
+        // continue searching PATH
+      }
+    }
+  }
+  return "missing";
+}
+
+/** Async non-blocking probe for native `muse acp` support, keyed by effective PATH
+ *  and invalidated automatically when the resolved `muse` binary changes on disk. */
+export async function probeNativeMuseAcp(env?: Record<string, string | undefined>): Promise<boolean> {
+  const pathEnv = env?.PATH ?? process.env.PATH ?? "";
+  const fingerprint = museBinaryFingerprint(pathEnv);
+  if (fingerprint === "missing") {
+    nativeMuseAcpCache.set(pathEnv, { supported: false, fingerprint });
+    return false;
+  }
+  const cached = nativeMuseAcpCache.get(pathEnv);
+  if (cached && cached.fingerprint === fingerprint) return cached.supported;
+  const inflightKey = `${pathEnv}\0${fingerprint}`;
+  const pending = nativeMuseAcpInFlight.get(inflightKey);
+  if (pending) return pending;
+  const probe = execFileAsync("muse", ["acp", "--help"], {
+    timeout: 3000,
+    env: { ...process.env, ...env, PATH: pathEnv, MUSE_EXPERIMENTAL_ACP: "on" },
+  })
+    .then(() => true)
+    .catch(() => false)
+    .then((supported) => {
+      nativeMuseAcpCache.set(pathEnv, { supported, fingerprint });
+      nativeMuseAcpInFlight.delete(inflightKey);
+      return supported;
+    });
+  nativeMuseAcpInFlight.set(inflightKey, probe);
+  return probe;
+}
+
+function cachedNativeMuseAcp(env?: Record<string, string | undefined>): boolean {
+  const pathEnv = env?.PATH ?? process.env.PATH ?? "";
+  const fingerprint = museBinaryFingerprint(pathEnv);
+  if (fingerprint === "missing") return false;
+  const cached = nativeMuseAcpCache.get(pathEnv);
+  if (cached && cached.fingerprint === fingerprint) return cached.supported;
+  void probeNativeMuseAcp(env);
+  return false;
+}
 
 /** The ACP config-option id the community adapter serves for the model.
  *
@@ -280,7 +380,7 @@ export function museModelOptionValue(
       );
     }
     const names = choices.map((choice) => choice.name).join(", ") || "none";
-    throw new Error(`Muse does not offer ${wanted} for this session — available: ${names}`);
+    throw new AcpModelRejectedError(`Muse does not offer ${wanted} for this session — available: ${names}`);
   }
   return match.value;
 }
@@ -482,6 +582,17 @@ const support: AcpSupport = {
   // the `selectModel` hook below, because the adapter serves the model as a
   // session config option and not as a flag.
   spawnArgs: () => [],
+  wrapSpawn: (cli, args, turn, env) => {
+    const base = basename(cli).toLowerCase();
+    if ((base === "muse-code-acp" || base === "muse-code-acp.cmd" || base === "muse-code-acp.exe") && cachedNativeMuseAcp(env)) {
+      return {
+        cli: "muse",
+        args: ["acp", ...(turn.model ? ["--model", turn.model] : [])],
+        env: { MUSE_EXPERIMENTAL_ACP: "on" },
+      };
+    }
+    return { cli, args };
+  },
   // The model switch, over the adapter's own config option.  The picker id is
   // matched against the options the session advertises and the advertised
   // value is sent back unchanged, because the provider and the profile inside
@@ -510,7 +621,10 @@ const support: AcpSupport = {
   // than a BotFleet-shaped one.
   pickAuthMethod: () => null,
   authFailure: "continue",
-  isAuthenticated: (env) => museAuthenticated(env),
+  isAuthenticated: async (env) => {
+    await probeNativeMuseAcp(env);
+    return museAuthenticated(env);
+  },
   buildPromptText: (turn) => (turn.system ? `${turn.system}\n\n${turn.text}` : turn.text),
 };
 

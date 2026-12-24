@@ -128,22 +128,35 @@ const CLAUDE: Family = {
   // so both move automatically; Sonnet 4.6 -> 5.5 is 33% cheaper and would
   // not, which is why the owner directive below floats every Sonnet anyway.
   prices: {
+    "fable@5.2": { input: 10, output: 50 },
     "fable@5.1": { input: 10, output: 50 },
     "fable@5": { input: 10, output: 50 },
+    "opus@5.6": { input: 4, output: 20 },
     "opus@5.5": { input: 4, output: 20 },
     "opus@5": { input: 5, output: 25 },
     "opus@4.8": { input: 5, output: 25 },
     "opus@4.7": { input: 5, output: 25 },
     "opus@4.6": { input: 5, output: 25 },
+    "sonnet@5.6": { input: 2, output: 10 },
     "sonnet@5.5": { input: 2, output: 10 },
     "sonnet@5": { input: 2, output: 10 },
     "sonnet@4.6": { input: 3, output: 15 },
+    "haiku@5.5": { input: 1, output: 5 },
     "haiku@4.5": { input: 1, output: 5 },
   },
   // Verified dead at the provider: every Deployer turn on it failed with
   // "There's an issue with the selected model (claude-3-7-sonnet)".
+  // Owner directive (2026-12-24): Opus 5.6 replaces all prior Opus versions.
   retired: {
     "claude-3-7-sonnet": "sonnet",
+    "claude-opus-5-5": "opus",
+    "claude-opus-5": "opus",
+    "claude-opus-4-8": "opus",
+    "claude-opus-4-7": "opus",
+    "claude-opus-4-6": "opus",
+    "claude-opus-4-5": "opus",
+    "claude-opus-4-1": "opus",
+    "claude-opus-4": "opus",
   },
 };
 
@@ -171,20 +184,59 @@ const GPT: Family = {
   // decides (see withinPriceBand).
 };
 
+// ── Muse (Meta Muse Code) ────────────────────────────────────────────────
+const MUSE_SPARK_CONTRIB = /^muse-spark-(\d+)(?:\.(\d+))?-contributor$/;
+const MUSE_SPARK = /^muse-spark-(\d+)(?:\.(\d+))?$/;
+const MUSE_WONDER_CONTRIB = /^muse-wonder-(\d+)(?:\.(\d+))?-contributor$/;
+const MUSE_WONDER = /^muse-wonder-(\d+)(?:\.(\d+))?$/;
+
+const MUSE: Family = {
+  id: "muse",
+  classes: [
+    { key: "spark-contributor", label: "Spark Contributor" },
+    { key: "spark", label: "Spark" },
+    { key: "wonder-contributor", label: "Wonder Contributor" },
+    { key: "wonder", label: "Wonder" },
+  ],
+  classify(id) {
+    let m = MUSE_SPARK_CONTRIB.exec(id);
+    if (m) return { classKey: "spark-contributor", rank: rankOf(num(m[1]), num(m[2])) };
+    m = MUSE_SPARK.exec(id);
+    if (m) return { classKey: "spark", rank: rankOf(num(m[1]), num(m[2])) };
+    m = MUSE_WONDER_CONTRIB.exec(id);
+    if (m) return { classKey: "wonder-contributor", rank: rankOf(num(m[1]), num(m[2])) };
+    m = MUSE_WONDER.exec(id);
+    if (m) return { classKey: "wonder", rank: rankOf(num(m[1]), num(m[2])) };
+    return null;
+  },
+  label(_id, c) {
+    if (c.classKey === "spark-contributor") return `Muse Code Spark ${versionText(c.rank)} Contributor`;
+    if (c.classKey === "spark") return `Muse Spark ${versionText(c.rank)}`;
+    if (c.classKey === "wonder-contributor") return `Muse Wonder ${versionText(c.rank)} Contributor`;
+    return `Muse Wonder ${versionText(c.rank)}`;
+  },
+  retired: {
+    "muse-spark-1.2": "spark-contributor",
+    "muse-spark-1.2-contributor": "spark-contributor",
+    "muse-spark-1.1": "spark-contributor",
+  },
+};
+
 // ── Cursor (picker slugs; effort is encoded in the id) ───────────────────
 // `cursor-agent models` lists `grok-4.7-high-fast` while ACP uses
 // parameterised ids.  Lineage groups on the base slug so effort variants
 // of the same model are not treated as superseded siblings.
-const CURSOR_EFFORT_SUFFIX = /^(.+)-(minimal|low|medium|high|xhigh|max)$/;
-const CURSOR_VERSION_TAIL = /^(.+?)-(\d+)(?:[.](\d+))?(?:-\d+)*$/;
+const CURSOR_EFFORT_SUFFIX = /^(.+)-(minimal|low|medium|high|xhigh|max|none|extra-high)$/;
+const CURSOR_VERSION_TAIL = /^(.+?)-(\d+)(?:[.\-p](\d+))?(?:-\d+)*$/;
 
-/** Strip Cursor's `-fast` suffix and reasoning-effort tail for lineage. */
+/** Strip Cursor's `-fast`, reasoning-effort, and `-thinking` tails for lineage. */
 export function cursorPickerBaseId(id: string): string {
   let slug = id.trim().toLowerCase();
   if (!slug || slug.includes("::")) return slug;
   if (slug.endsWith("-fast")) slug = slug.slice(0, -"-fast".length);
   const effort = CURSOR_EFFORT_SUFFIX.exec(slug);
-  if (effort) return effort[1]!;
+  if (effort) slug = effort[1]!;
+  if (slug.endsWith("-thinking")) slug = slug.slice(0, -"-thinking".length);
   return slug;
 }
 
@@ -194,17 +246,85 @@ const CURSOR: Family = {
     { key: "composer", label: "Composer" },
   ],
   classify(id) {
-    const base = cursorPickerBaseId(id);
+    const raw = id.trim().toLowerCase();
+    if (!raw || raw === "auto" || raw === "default" || raw.includes("::")) return null;
+    let base = raw;
+    if (base.endsWith("-fast")) base = base.slice(0, -"-fast".length);
+    const eff = CURSOR_EFFORT_SUFFIX.exec(base);
+    if (eff) base = eff[1]!;
+    if (base.endsWith("-thinking")) base = base.slice(0, -"-thinking".length);
     if (!base || base === "auto" || base === "default") return null;
+
+    // Retired Gemini Argon stays unclassified (hidden via retired check below).
+    if (base === "gemini-4-argon") return { classKey: "gemini-argon", rank: rankOf(4) };
+
+    // Composer
     const versioned = CURSOR_VERSION_TAIL.exec(base);
-    const rank = versioned ? rankOf(num(versioned[2]), num(versioned[3])) : rankOf(0, 0);
     if (versioned && versioned[1] === "composer") {
-      return { classKey: "composer", rank };
+      return { classKey: "composer", rank: rankOf(num(versioned[2]), num(versioned[3])) };
     }
+    // Claude (both claude-<class>-<ver> and claude-<ver>-<class>)
+    let m = /^claude-(fable|opus|sonnet|haiku)-(\d+)(?:[-.](\d{1,2}))?$/.exec(base);
+    if (m) return { classKey: `claude-${m[1]}`, rank: rankOf(num(m[2]), num(m[3])) };
+    m = /^claude-(\d+)(?:[-.](\d{1,2}))?-(fable|opus|sonnet|haiku)$/.exec(base);
+    if (m) return { classKey: `claude-${m[3]}`, rank: rankOf(num(m[1]), num(m[2])) };
+    // GPT
+    m = /^gpt-(\d+)(?:\.(\d+))?-(astra|sol|terra|luna|codex|mini|nano)$/.exec(base);
+    if (m) return { classKey: `gpt-${m[3]}`, rank: rankOf(num(m[1]), num(m[2])) };
+    m = /^gpt-(\d+)(?:\.(\d+))?$/.exec(base);
+    if (m) return { classKey: "gpt", rank: rankOf(num(m[1]), num(m[2])) };
+    // Grok (including cursor-grok-4.5 / cursor-grok-4.6)
+    m = /^(?:cursor-)?grok-(\d+)(?:\.(\d+))?$/.exec(base);
+    if (m) return { classKey: "grok", rank: rankOf(num(m[1]), num(m[2])) };
+    // Gemini
+    if (base === "gemini-4-hydrogen") return { classKey: "gemini-flash", rank: rankOf(4) };
+    if (base === "gemini-4-neon") return { classKey: "gemini-pro", rank: rankOf(4) };
+    m = /^gemini-(\d+)(?:\.(\d+))?-flash$/.exec(base);
+    if (m) return { classKey: "gemini-flash", rank: rankOf(num(m[1]), num(m[2])) };
+    m = /^gemini-(\d+)(?:\.(\d+))?-pro$/.exec(base);
+    if (m) return { classKey: "gemini-pro", rank: rankOf(num(m[1]), num(m[2])) };
+    // GLM
+    m = /^glm-(\d+)(?:[.\-p](\d+))?-flash$/.exec(base);
+    if (m) return { classKey: "glm-flash", rank: rankOf(num(m[1]), num(m[2])) };
+    m = /^glm-(\d+)(?:[.\-p](\d+))?$/.exec(base);
+    if (m) return { classKey: "glm", rank: rankOf(num(m[1]), num(m[2])) };
+    // Kimi
+    m = /^kimi-k(\d+)(?:\.(\d+))?$/.exec(base);
+    if (m) return { classKey: "kimi", rank: rankOf(num(m[1]), num(m[2])) };
+    // Muse
+    m = /^muse-(spark|wonder|ember)-(\d+)(?:\.(\d+))?(?:-contributor)?$/.exec(base);
+    if (m) return { classKey: `muse-${m[1]}`, rank: rankOf(num(m[2]), num(m[3])) };
+
+    const rank = versioned ? rankOf(num(versioned[2]), num(versioned[3])) : rankOf(0, 0);
     return { classKey: base, rank };
   },
   label(id, _c) {
     return id;
+  },
+  retired: {
+    "gemini-4-argon-low": null,
+    "gemini-4-argon-medium": null,
+    "gemini-4-argon-high": null,
+    "gemini-4-argon-xhigh": null,
+    "cursor-grok-4.5-low": "grok",
+    "cursor-grok-4.5-low-fast": "grok",
+    "cursor-grok-4.5-medium": "grok",
+    "cursor-grok-4.5-medium-fast": "grok",
+    "cursor-grok-4.5-high": "grok",
+    "cursor-grok-4.5-high-fast": "grok",
+    "cursor-grok-4.6-low": "grok",
+    "cursor-grok-4.6-low-fast": "grok",
+    "cursor-grok-4.6-medium": "grok",
+    "cursor-grok-4.6-medium-fast": "grok",
+    "cursor-grok-4.6-high": "grok",
+    "cursor-grok-4.6-high-fast": "grok",
+    "cursor-grok-4.6-xhigh": "grok",
+    "cursor-grok-4.6-xhigh-fast": "grok",
+    "muse-spark-1.2-low": "muse-spark",
+    "muse-spark-1.2-medium": "muse-spark",
+    "muse-spark-1.2-high": "muse-spark",
+    "muse-spark-1.2-xhigh": "muse-spark",
+    "muse-spark-1.2-max": "muse-spark",
   },
 };
 
@@ -335,6 +455,7 @@ const DRIVER_LINEAGE: Readonly<Record<string, DriverLineage>> = {
   grok: { families: [GROK], subscription: false },
   droidAgent: { families: [CLAUDE, GPT, GROK], subscription: true },
   cursorAgent: { families: [CURSOR], subscription: true },
+  museAgent: { families: [MUSE], subscription: true },
 };
 
 /** Owner-directed, one-time move (2026-09-30): every saved selection in
@@ -344,6 +465,14 @@ export const OWNER_DIRECTED_LATEST = {
   id: "2026-09-30-latest-sonnet-luna",
   classKeys: ["sonnet", "luna"] as readonly string[],
 };
+
+/** Owner-directed, one-time move (2026-12-24): set Muse Code Spark 1.3
+ *  Contributor as default primary for all existing bots. */
+export const OWNER_DIRECTED_DEFAULT_PRIMARY = {
+  id: "2026-12-24-default-primary-muse-spark-1-3-contributor",
+  instanceId: "muse",
+  model: "muse-spark-1.3-contributor",
+} as const;
 
 /** Automatic moves are allowed when the blended list price changes by at
  *  most this fraction. */

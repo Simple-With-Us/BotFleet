@@ -58,6 +58,37 @@ describe("readAntigravityModelCatalog", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it("drops retired prior Opus/Sonnet/Argon/Flash-3.8 rows while preserving claude-opus-5-6 variants", () => {
+    const home = mkdtempSync(join(tmpdir(), "omb-agy-exclude-"));
+    mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(
+      join(home, ".gemini", "antigravity-cli", "settings.json"),
+      JSON.stringify({
+        availableModels: [
+          "claude-opus-5-6-xhigh",
+          "claude-opus-5-5-high",
+          "claude-opus-5",
+          "claude-opus-4-6",
+          "claude-sonnet-5-5-high",
+          "gemini-4-argon-high",
+          "gemini-3.8-flash-high",
+        ],
+      }),
+    );
+    try {
+      const ids = readAntigravityModelCatalog({ HOME: home }).options.map((o) => o.id);
+      expect(ids).toContain("claude-opus-5-6-xhigh");
+      expect(ids).not.toContain("claude-opus-5-5-high");
+      expect(ids).not.toContain("claude-opus-5");
+      expect(ids).not.toContain("claude-opus-4-6");
+      expect(ids).not.toContain("claude-sonnet-5-5-high");
+      expect(ids).not.toContain("gemini-4-argon-high");
+      expect(ids).not.toContain("gemini-3.8-flash-high");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Antigravity decodeConfig", () => {

@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { decodeInjectId, hostApiKey, localHost, mergeLocalInject } from "../local-inject.ts";
-import { createAcpDriver, type AcpSupport } from "./core.ts";
+import { AcpModelRejectedError, createAcpDriver, type AcpSupport } from "./core.ts";
 
 // FACTORY_HOME_OVERRIDE replaces the HOME the CLI resolves, NOT the data root:
 // droid builds every path as <home>/.factory/… (verified against 0.196.0 —
@@ -183,10 +183,11 @@ async function applySetting(
   try {
     await request(method, params);
   } catch (e) {
-    throw new Error(
+    const message =
       `Droid rejected ${what} via ${method}: ${(e as Error).message}. ` +
-        `Check that \`droid\` is current (0.196.0+ supports it) and that this account can use that value.`,
-    );
+      `Check that \`droid\` is current (0.196.0+ supports it) and that this account can use that value.`;
+    if (method === "session/set_model") throw new AcpModelRejectedError(message);
+    throw new Error(message);
   }
 }
 
@@ -202,19 +203,19 @@ const MODE_FULL_AUTO = "auto-high";
 // `custom:` prefix, so they can't be enumerated statically; a bot can still be
 // switched onto one through the model picker (PATCH /api/bots/:id).
 const MODELS = {
-  default: "claude-opus-5",
+  default: "claude-opus-5-6",
   options: [
     { id: "auto", label: "Auto (Factory picks)" },
-    { id: "claude-opus-5", label: "Claude Opus 5" },
-    { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
-    { id: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5" },
-    { id: "gpt-5.6-sol", label: "GPT-5.6 Sol" },
-    { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" },
-    { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro" },
-    { id: "glm-5.2", label: "GLM 5.2" },
+    { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+    { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+    { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
+    { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
+    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+    { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+    { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+    { id: "glm-5.3", label: "GLM 5.3" },
     { id: "kimi-k3", label: "Kimi K3" },
     { id: "grok-4.7", label: "Grok 4.7" },
-    { id: "grok-4.6", label: "Grok 4.6" },
   ],
 };
 

@@ -61,7 +61,7 @@ public actor CodexAppServerRunner: EngineDriver {
     /// Reasoning-effort values Codex accepts.  The value is interpolated into a Codex `-c` config
     /// override, so it is validated against this set instead of being interpolated raw: a value with a
     /// quote could otherwise append extra override keys and turn off the sandbox and the approval prompt.
-    public static let allowedEfforts: Set<String> = ["minimal", "low", "medium", "high"]
+    public static let allowedEfforts: Set<String> = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
     /// Builds the verified spawn specification for Codex `app-server` over stdio.
     public static func buildSpawnSpec(executable: String = "codex", input: TurnInput) -> EngineSpawnSpec {

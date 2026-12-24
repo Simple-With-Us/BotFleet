@@ -23,12 +23,31 @@ export function runningLocalVm(guest: string | undefined, image: string | undefi
   return { guest: machineName(guest), imageId };
 }
 
-/** These ACP engines spawn their CLI on the harness host. Local VM computer
+/** These CLI/ACP engines spawn their CLI on the harness host. Local VM computer
  * tools are a separate process and do not move the engine into the guest. */
-const LOCAL_ACP_DRIVERS = new Set(["museAgent", "grokAgent", "dshAgent"]);
+const LOCAL_CLI_DRIVERS = new Set([
+  "antigravityAgent",
+  "claudeAgent",
+  "cli-wrapper",
+  "codex",
+  "cursorAgent",
+  "deepseekAgent",
+  "droidAgent",
+  "dshAgent",
+  "grokAgent",
+  "hermesAgent",
+  "kimiAgent",
+  "mcodeAgent",
+  "museAgent",
+  "opencodeGo",
+  "piAgent",
+  "qwenAgent",
+  "zcodeAcp",
+  "zcodeAgent",
+]);
 
 export function turnAttemptLocation(driverKind: string, guest?: RunningLocalVm, host = hostname()): string {
-  const executionHost = LOCAL_ACP_DRIVERS.has(driverKind) ? machineName(host) : "unknown";
+  const executionHost = LOCAL_CLI_DRIVERS.has(driverKind) ? machineName(host) : "unknown";
   const location = `Execution host: ${executionHost}`;
   return guest
     ? `${location} · Local VM computer: ${guest.guest} · Running image: ${guest.imageId}`

@@ -21,9 +21,9 @@ describe("uniqueModelToEngineId", () => {
     // would credit Cursor with legacy Claude usage, so it maps nowhere.
     expect(map.has("claude-sonnet-4.5")).toBe(false);
     // Unique ids still resolve: cursor-default only exists under Cursor,
-    // claude-opus-4 only under Claude.
+    // claude-fable-5-2 only under Claude.
     expect(map.get("cursor-default")).toBe("cursor");
-    expect(map.get("claude-opus-4")).toBe("claude");
+    expect(map.get("claude-fable-5-2")).toBe("claude");
   });
 });
 

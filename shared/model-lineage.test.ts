@@ -22,11 +22,15 @@ import {
 } from "./model-lineage.ts";
 
 const CLAUDE_IDS = [
+  "claude-fable-5-2",
   "claude-fable-5-1",
+  "claude-opus-5-6",
   "claude-opus-5-5",
   "claude-opus-5",
+  "claude-sonnet-5-6",
   "claude-sonnet-5-5",
   "claude-sonnet-5",
+  "claude-haiku-5-5",
   "claude-haiku-4-5",
 ];
 const CODEX_LIVE = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"];
@@ -48,15 +52,15 @@ describe("cursorPickerBaseId", () => {
 });
 
 describe("classifyModel", () => {
-  it("groups Cursor effort slugs on the same base id", () => {
+  it("groups Cursor effort slugs on the same versioned class", () => {
     expect(classifyModel("cursorAgent", "grok-4.7-high-fast")).toMatchObject({
-      classKey: "grok-4.7",
+      classKey: "grok",
       rank: [4, 7],
     });
-    expect(classifyModel("cursorAgent", "grok-4.7-medium")).toMatchObject({ classKey: "grok-4.7", rank: [4, 7] });
+    expect(classifyModel("cursorAgent", "grok-4.7-medium")).toMatchObject({ classKey: "grok", rank: [4, 7] });
     expect(classifyModel("cursorAgent", "gpt-5.3-codex-fast")).toMatchObject({
-      classKey: "gpt-5.3-codex",
-      rank: [0, 0],
+      classKey: "gpt-codex",
+      rank: [5, 3],
     });
   });
 
@@ -96,15 +100,18 @@ describe("classifyModel", () => {
 
 describe("newest member and hiding", () => {
   it("picks the newest member a catalog offers", () => {
-    expect(newestInClass("claudeAgent", "sonnet", CLAUDE_IDS)).toBe("claude-sonnet-5-5");
-    expect(newestInClass("claudeAgent", "opus", CLAUDE_IDS)).toBe("claude-opus-5-5");
+    expect(newestInClass("claudeAgent", "sonnet", CLAUDE_IDS)).toBe("claude-sonnet-5-6");
+    expect(newestInClass("claudeAgent", "opus", CLAUDE_IDS)).toBe("claude-opus-5-6");
     expect(newestInClass("codex", "luna", CODEX_LIVE)).toBe("gpt-5.6-luna");
     expect(newestInClass("codex", "luna", ["gpt-6-luna", "gpt-5.6-luna"])).toBe("gpt-6-luna");
     expect(newestInClass("grokAgent", "grok", GROK_IDS)).toBe("grok-4.7");
+    expect(newestInClass("museAgent", "spark-contributor", ["muse-spark-1.3-contributor", "muse-spark-1.2"])).toBe("muse-spark-1.3-contributor");
   });
 
   it("never resolves onto a retired id", () => {
     expect(newestInClass("grokAgent", "grok", ["grok-4.6", "grok-4.5"])).toBeUndefined();
+    expect(newestInClass("claudeAgent", "opus", ["claude-opus-5-5", "claude-opus-5"])).toBeUndefined();
+    expect(newestInClass("museAgent", "spark-contributor", ["muse-spark-1.2"])).toBeUndefined();
   });
 
   it("hides superseded and retired rows, keeps custom rows, and moves a hidden default", () => {
@@ -119,14 +126,14 @@ describe("newest member and hiding", () => {
     expect(grok.default).toBe("grok-4.7");
 
     const claude = presentCatalog("claudeAgent", {
-      default: "claude-sonnet-5-5",
+      default: "claude-sonnet-5-6",
       options: CLAUDE_IDS.map((id) => ({ id, label: id })),
     });
     expect(claude.options.map((o) => o.id)).toEqual([
-      "claude-fable-5-1",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "claude-haiku-4-5",
+      "claude-fable-5-2",
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
     ]);
   });
 
@@ -146,10 +153,10 @@ describe("newest member and hiding", () => {
   it("offers one Latest choice per class the catalog carries", () => {
     const rows = latestOptions("claudeAgent", CLAUDE_IDS.map((id) => ({ id })));
     expect(rows.map((r) => [r.label, r.resolvedId])).toEqual([
-      ["Latest Fable", "claude-fable-5-1"],
-      ["Latest Opus", "claude-opus-5-5"],
-      ["Latest Sonnet", "claude-sonnet-5-5"],
-      ["Latest Haiku", "claude-haiku-4-5"],
+      ["Latest Fable", "claude-fable-5-2"],
+      ["Latest Opus", "claude-opus-5-6"],
+      ["Latest Sonnet", "claude-sonnet-5-6"],
+      ["Latest Haiku", "claude-haiku-5-5"],
     ]);
     expect(latestOptions("codex", CODEX_LIVE.map((id) => ({ id }))).map((r) => r.label)).toEqual([
       "Latest Astra",
@@ -219,10 +226,10 @@ describe("reconcileEntry", () => {
   });
 
   it("drops a Latest flag when the model was explicitly moved to another class", () => {
-    const entry = { instanceId: "claude", model: "claude-opus-5-5", latest: "sonnet" };
+    const entry = { instanceId: "claude", model: "claude-opus-5-6", latest: "sonnet" };
     expect(reconcileEntry(entry, ctx("claudeAgent", CLAUDE_IDS)).entry).toEqual({
       instanceId: "claude",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
     });
   });
 
@@ -236,8 +243,12 @@ describe("reconcileEntry", () => {
 
   it("floats a retired id on its successor class", () => {
     const result = reconcileEntry({ instanceId: "claude", model: "claude-3-7-sonnet" }, ctx("claudeAgent", CLAUDE_IDS));
-    expect(result.entry).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" });
+    expect(result.entry).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" });
     expect(result.change?.reason).toBe("retired");
+
+    const opus = reconcileEntry({ instanceId: "claude", model: "claude-opus-5-5" }, ctx("claudeAgent", CLAUDE_IDS));
+    expect(opus.entry).toEqual({ instanceId: "claude", model: "claude-opus-5-6", latest: "opus" });
+    expect(opus.change?.reason).toBe("retired");
 
     const grok = reconcileEntry({ instanceId: "grok", model: "grok-4.6", effort: "high" }, ctx("grokAgent", GROK_IDS));
     expect(grok.entry).toEqual({ instanceId: "grok", model: "grok-4.7", effort: "high", latest: "grok" });
@@ -250,8 +261,8 @@ describe("reconcileEntry", () => {
   });
 
   it("moves a pinned superseded id inside the price band and keeps it pinned", () => {
-    const result = reconcileEntry({ instanceId: "claude", model: "claude-opus-5" }, ctx("claudeAgent", CLAUDE_IDS));
-    expect(result.entry).toEqual({ instanceId: "claude", model: "claude-opus-5-5" });
+    const result = reconcileEntry({ instanceId: "claude", model: "claude-sonnet-5" }, ctx("claudeAgent", CLAUDE_IDS));
+    expect(result.entry).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6" });
     expect(result.change?.reason).toBe("superseded");
   });
 
@@ -262,10 +273,10 @@ describe("reconcileEntry", () => {
 
   it("drops an effort the new model does not accept", () => {
     const result = reconcileEntry(
-      { instanceId: "claude", model: "claude-opus-5", effort: "max" },
+      { instanceId: "claude", model: "claude-sonnet-5", effort: "max" },
       { ...ctx("claudeAgent", CLAUDE_IDS), effortLevels: () => ["low", "medium", "high"] },
     );
-    expect(result.entry).toEqual({ instanceId: "claude", model: "claude-opus-5-5" });
+    expect(result.entry).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6" });
   });
 });
 
@@ -292,7 +303,7 @@ describe("reconcileChain", () => {
       instanceId: "dsh",
       model: "DeepSeek-V4.1-Flash",
       fallbacks: [
-        { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" },
+        { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" },
         { instanceId: "codex", model: "gpt-5.6-luna" },
         { instanceId: "grok", model: "grok-4.7", latest: "grok" },
       ],
@@ -327,8 +338,8 @@ describe("reconcileChain", () => {
     );
     expect(result.selection).toEqual({
       instanceId: "claude",
-      model: "claude-sonnet-5-5",
-      fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-5" }],
+      model: "claude-sonnet-5-6",
+      fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-6" }],
     });
   });
 
@@ -423,7 +434,7 @@ describe("lineageStatus", () => {
   it("marks explicitly retired ids and names the successor", () => {
     expect(lineageStatus("claudeAgent", "claude-3-7-sonnet", claude, false)).toEqual({
       kind: "retired",
-      successor: { model: "claude-sonnet-5-5", latest: "sonnet" },
+      successor: { model: "claude-sonnet-5-6", latest: "sonnet" },
     });
     expect(lineageStatus("grok", "grok-3-mini", [{ id: "grok-4.7" }], true)).toEqual({ kind: "retired" });
   });
@@ -431,7 +442,7 @@ describe("lineageStatus", () => {
   it("marks an older class member superseded", () => {
     expect(lineageStatus("claudeAgent", "claude-sonnet-5", claude, false)).toEqual({
       kind: "superseded",
-      successor: { model: "claude-sonnet-5-5", latest: "sonnet" },
+      successor: { model: "claude-sonnet-5-6", latest: "sonnet" },
     });
   });
 

@@ -30,11 +30,12 @@ const DRIVER_KIND = "boxAgent";
 const BOX_API = "https://ascii.dev/api/box/v1";
 
 const MODELS = {
-  default: "claude-fable-5",
+  default: "claude-opus-5-6",
   options: [
-    { id: "claude-fable-5", label: "Claude Fable 5 · on the box" },
-    { id: "sonnet", label: "Claude Sonnet · on the box" },
-    { id: "gpt-5.4", label: "GPT-5.4 (Codex) · on the box" },
+    { id: "claude-fable-5-2", label: "Claude Fable 5.2 · on the box" },
+    { id: "claude-opus-5-6", label: "Claude Opus 5.6 · on the box" },
+    { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6 · on the box" },
+    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol (Codex) · on the box" },
   ],
 };
 

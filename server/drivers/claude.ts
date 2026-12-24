@@ -17,6 +17,7 @@ import { join, dirname } from "node:path";
 import { z } from "zod";
 
 import { claudeSessionIdleMs, DATA_DIR, loadConfig, stripWorkspaceCredentialEnv } from "../config.ts";
+import { claudeModelsTooNewFor } from "../model-lineage.ts";
 import { ClaudeSingleCallLedger } from "../claude-billed-call.ts";
 import { stderrExcerpt } from "../stderr-excerpt.ts";
 import { augmentedPath } from "../env-path.ts";
@@ -524,7 +525,12 @@ async function resolveClaudeTurnModel(
   model: string | null | undefined,
   env: Record<string, string | undefined>,
 ): Promise<string | null | undefined> {
-  if (!model || decodeInjectId(model) || STATIC_CLAUDE_MODELS.options.some((option) => option.id === model)) {
+  if (
+    !model ||
+    decodeInjectId(model) ||
+    /^claude-(?:fable|opus|sonnet|haiku)-/i.test(model) ||
+    STATIC_CLAUDE_MODELS.options.some((option) => option.id === model)
+  ) {
     return model;
   }
   return resolveInjectId(model, await probeLocalInjects(env)) ?? model;
@@ -1249,12 +1255,15 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
           throw error;
         }
       }
+      const turnEnvironment: NodeJS.ProcessEnv = { ...process.env, ...input.environment };
+      let turnModel: string | null | undefined = turn.model;
       try {
         await requireStrictMcp();
         // The advisor is a launch flag, so the CLI has to know it before the
         // turn starts: a CLI that does not announce the flag is refused here
         // rather than dying on an unknown option mid-turn.
         if (turn.advisorModel) await requireAdvisorSupport(turn.advisorModel);
+        turnModel = await resolveClaudeTurnModel(turn.model, turnEnvironment);
       } catch (error) {
         preflightError = error;
       } finally {
@@ -1322,8 +1331,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       if (config.tools !== undefined) args.push("--tools", config.tools.join(","));
       args.push("--disallowedTools", claudeDisallowedTools(config).join(","));
       args.push("--settings", JSON.stringify(CLAUDE_CONTAINMENT_SETTINGS));
-      const turnEnvironment: NodeJS.ProcessEnv = { ...process.env, ...input.environment };
-      const turnModel = await resolveClaudeTurnModel(turn.model, turnEnvironment);
       const injected = applyClaudeInject({ ...turnEnvironment }, turnModel);
       if (injected.model) args.push("--model", injected.model);
       if (turn.effort) args.push("--effort", turn.effort);
@@ -2540,16 +2547,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       await requireStrictMcp();
       if (signal?.aborted) throw new Error("Claude review aborted");
       return new Promise((resolve, reject) => {
+        const reviewModel = claudeModelsTooNewFor(lastKnownVersion.get()).has("claude-haiku-5-5")
+          ? "claude-haiku-4-5"
+          : "claude-haiku-5-5";
         const child = spawnCli(
           config.cli,
           [
-            "-p", "--model", "claude-haiku-4-5", "--output-format", "text",
+            "-p", "--model", reviewModel, "--output-format", "text",
             "--tools", "", "--mcp-config", '{"mcpServers":{}}', "--strict-mcp-config",
             ...(system === undefined ? [] : ["--append-system-prompt", system]),
           ],
           {
             stdio: ["pipe", "pipe", "pipe"],
-            env: claudeEnvironment("claude-haiku-4-5", { ...process.env, ...input.environment }),
+            env: claudeEnvironment(reviewModel, { ...process.env, ...input.environment }),
           },
         );
         let stdout = "";
