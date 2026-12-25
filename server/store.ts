@@ -3,7 +3,7 @@
 // ProviderSessionDirectory, recipe step 6: persist the binding from day
 // one). messages-<threadId>.json holds the folded transcript.
 import { existsSync, readFileSync, mkdirSync, rmSync, statSync, unlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
 import { isDelegationMessage } from "../shared/delegation-message.ts";
@@ -1236,8 +1236,12 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
   add(liveRoot);
   for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/[:\n]/)) add(entry);
   try {
-    const parsed: unknown = JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8"));
-    if (Array.isArray(parsed)) for (const entry of parsed) if (typeof entry === "string") add(entry);
+    // The mapping is untrusted input: it names the paths this host will
+    // treat as its own, so it is parsed with a schema and only a parsed
+    // string array is consumed.
+    const raw: unknown = JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8"));
+    const parsed = z.array(z.string()).safeParse(raw);
+    if (parsed.success) for (const entry of parsed.data) add(entry);
   } catch {
     // No mapping written: nothing is a former root, and nothing is repaired.
   }
@@ -1274,7 +1278,64 @@ export function isManagedBotWorkspace(dir: string, botId: string, dataRoots: rea
   // EXACT match against a root this host is known to have used. A suffix
   // match is not provenance: it would accept a project folder that happens
   // to end in `workspaces/<botId>`, and a foreign host's data root.
-  return dataRoots.some((known) => resolve(known) === root);
+  if (dataRoots.some((known) => resolve(known) === root)) return true;
+  // A volume that folds case answers to either spelling of the same path,
+  // so the words are compared folded. The fold is only used when the
+  // volume really folds case, and only when the match is unambiguous: on a
+  // case-sensitive volume two different roots may differ by case alone,
+  // and guessing between them is not provenance.
+  if (!volumeFoldsCase(root)) return false;
+  const folded = dataRoots.filter((known) => samePathWords(known, root));
+  return folded.length === 1;
+}
+
+/** The path's words, case-folded. */
+function pathWords(path: string): string[] {
+  return resolve(path)
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((word) => word.toLowerCase());
+}
+
+/** True when the two paths are the same path written with either case. */
+function samePathWords(a: string, b: string): boolean {
+  const left = pathWords(a);
+  const right = pathWords(b);
+  if (left.length !== right.length) return false;
+  return left.every((word, i) => word === right[i]);
+}
+
+/** The nearest ancestor of the path that is a folder, or null. */
+function nearestExistingDir(path: string): string | null {
+  let current = resolve(path);
+  for (;;) {
+    try {
+      if (statSync(current).isDirectory()) return current;
+    } catch {
+      /* keep walking up */
+    }
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/** True when the volume answers to either spelling of the path: the last
+ *  word of its nearest existing ancestor, flipped in case, names the same
+ *  folder. A case-sensitive volume says no, and then the spelling matters
+ *  again. */
+function volumeFoldsCase(path: string): boolean {
+  const existing = nearestExistingDir(path);
+  if (!existing) return false;
+  const parent = dirname(existing);
+  const last = basename(existing);
+  const flipped = last === last.toLowerCase() ? last.toUpperCase() : last.toLowerCase();
+  if (flipped === last) return false;
+  try {
+    return statSync(join(parent, flipped)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**
