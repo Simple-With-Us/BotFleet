@@ -417,6 +417,7 @@ describe("BF-2444 watermark provenance, windowing order, cutoff coverage (Codex 
     // A replay too short to hold the covered prefix does not.
     expect(validateCompactionCoverage(coverage, replay.slice(0, 3))).toBeUndefined();
     // A summary persisted before provenance was recorded is not applied.
+    // SAFETY: the missing provenance fields are the case under test;  the call only reads the value.
     expect(validateCompactionCoverage({ coveredMessages: 4 } as never, replay)).toBeUndefined();
     expect(validateCompactionCoverage(undefined, replay)).toBeUndefined();
   });

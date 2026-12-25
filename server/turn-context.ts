@@ -53,14 +53,17 @@ export interface CompactionProfile {
   maxHistoryTurns?: number;
 }
 
+/** The replay policy a bot runs under, and its exchange limit if it has one. */
+export interface BotCompactionSettings {
+  contextPolicy: ContextPolicy;
+  keepExchanges: number | undefined;
+}
+
 /** Resolve a bot's compaction settings: the policy that shapes replay and
  *  the exchange limit it replays under, if any.  An Off budget resolves to
  *  NO exchange limit — replay is then bounded only by the byte budget and
  *  by a stored summary's watermark, never by an exchange count. */
-export function resolveBotCompactionSettings(bot: CompactionProfile): {
-  contextPolicy: ContextPolicy;
-  keepExchanges: number | undefined;
-} {
+export function resolveBotCompactionSettings(bot: CompactionProfile): BotCompactionSettings {
   const contextPolicy: ContextPolicy = bot.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
   let keepExchanges: number | undefined;
   if (bot.contextBudgetKind === "off") {
@@ -285,6 +288,12 @@ export function sliceTailExchanges(
   };
 }
 
+/** A transcript without the prefix a stored summary covers, and how many messages that prefix held. */
+export interface CoveredMessagesDrop<T> {
+  kept: T[];
+  droppedCount: number;
+}
+
 /** Drop the leading `coveredMessages` of a transcript — the prefix a
  *  stored summary already covers — without splitting an exchange:  a count
  *  that would land mid-exchange backs off to that exchange's start, so a
@@ -293,7 +302,7 @@ export function sliceTailExchanges(
 export function dropCoveredMessages<T extends { role: "user" | "assistant" }>(
   transcript: T[],
   coveredMessages: number,
-): { kept: T[]; droppedCount: number } {
+): CoveredMessagesDrop<T> {
   if (coveredMessages <= 0 || transcript.length === 0) return { kept: transcript, droppedCount: 0 };
   let count = Math.min(coveredMessages, transcript.length);
   while (count > 0 && count < transcript.length && transcript[count].role === "assistant") {
