@@ -1248,8 +1248,13 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
     // treat as its own, so it is parsed with a schema and only a parsed
     // string array is consumed.
     const raw: unknown = JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8"));
-    const parsed = z.array(z.string()).safeParse(raw);
-    if (parsed.success) for (const entry of parsed.data) add(entry);
+    // Each entry is validated on its own: one bad entry in the list must
+    // not throw away the good roots beside it, or a valid former root stops
+    // being recognized and its pin is never repaired.
+    for (const entry of Array.isArray(raw) ? raw : []) {
+      const parsed = z.string().safeParse(entry);
+      if (parsed.success) add(parsed.data);
+    }
   } catch {
     // No mapping written: nothing is a former root, and nothing is repaired.
   }
@@ -1345,7 +1350,12 @@ function volumeFoldsCase(path: string): boolean {
   const flipped = last === last.toLowerCase() ? last.toUpperCase() : last.toLowerCase();
   if (flipped === last) return false;
   try {
-    return statSync(join(parent, flipped)).isDirectory();
+    // Identity is the inode and the device, not the name: a SIBLING that
+    // answers to the other spelling is a different folder, and treating it
+    // as the same one would make a case-folded match look proven.
+    const named = statSync(existing);
+    const other = statSync(join(parent, flipped));
+    return other.isDirectory() && named.ino === other.ino && named.dev === other.dev;
   } catch {
     return false;
   }
@@ -1397,6 +1407,11 @@ export function safeRepairTarget(pinnedCwd: string, fallbackCwd: string, botId: 
   // on canonical paths: never an arbitrary folder that happens to exist,
   // and never a link that points somewhere else.
   if (target.canonical !== workspace.canonical) return null;
+  // The destination must also BE the workspace, as written: a link that
+  // points at the canonical workspace passes the comparison above, and a
+  // root-owned link would then move the work onto the link instead of the
+  // folder the app created.
+  if (resolve(fallbackCwd) !== resolve(workspaceDir(botId))) return null;
   if (!isExistingDirectory(target.canonical)) return null;
 
   // Neither side may land in a folder that holds keys or logins.

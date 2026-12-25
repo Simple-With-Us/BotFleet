@@ -169,7 +169,12 @@ export function canonicalTrustedPath(path: string): { canonical: string; hazard:
  *  on canonical paths, so a link into one is caught even when the path as
  *  written does not look like it. */
 export function landsInCredentialDir(canonical: string, home = homedir()): boolean {
-  return credentialCwdDirs(home).some((dir) => isInside(canonical, realOrResolved(dir)));
+  // BOTH sides are compared on their real path.  The credential side was
+  // already canonicalized; the caller's side was not, so a path as written
+  // (a symlinked temp dir on macOS) could slip past the guard and fail
+  // open.
+  const real = realOrResolved(canonical);
+  return credentialCwdDirs(home).some((dir) => isInside(real, realOrResolved(dir)));
 }
 
 export function isInside(child: string, parent: string): boolean {

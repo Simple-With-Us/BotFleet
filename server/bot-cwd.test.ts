@@ -138,7 +138,10 @@ describe("pathHazard", () => {
 
 describe("landsInCredentialDir", () => {
   it("catches a path that lands in a credential folder", () => {
-    const home = mkdtempSync(join(tmpdir(), "omb-cred-home-"));
+    // The fixture is canonicalized: on macOS the temp folder is reached
+    // through a symlink, and a path as written would not match the
+    // credential folder the guard compares on its real path.
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "omb-cred-home-")));
     const credentials = join(home, ".ssh");
     mkdirSync(credentials, { recursive: true });
     expect(landsInCredentialDir(credentials, home)).toBe(true);
