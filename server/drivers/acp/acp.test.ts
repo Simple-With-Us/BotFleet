@@ -572,6 +572,7 @@ describe("ACP turns (fake CLI)", () => {
     const invalidated = recorder.events.find((event) => event.type === "session.invalidated");
     expect(invalidated).toMatchObject({ sessionId: "fake-acp-session" });
     expect(recorder.events.indexOf(invalidated!)).toBeGreaterThan(recorder.events.indexOf(started!));
+    // SAFETY: the fake CLI writes this dump as a JSON array of the RPC method names it received.
     const methods = JSON.parse(readFileSync(dump, "utf8")) as string[];
     expect(methods).not.toContain("session/prompt");
   });
@@ -589,6 +590,7 @@ describe("ACP turns (fake CLI)", () => {
     await instance.adapter.sendTurn({ threadId: "t-config-fail", text: "send", model: "grok-4.7" });
     const done = await recorder.until((e) => e.type === "turn.completed");
     expect(done).toMatchObject({ ok: false, stopReason: "rpc_error" });
+    // SAFETY: the fake CLI writes this dump as a JSON array of the RPC method names it received.
     const methods1 = JSON.parse(readFileSync(rpc1, "utf8")) as string[];
     expect(methods1).toContain("session/new");
     expect(methods1).toContain("session/set_model");
@@ -629,6 +631,7 @@ describe("ACP turns (fake CLI)", () => {
       resumeCursor: cursor,
     });
     await recorder.until((e) => e.type === "turn.completed" && e.turnId === retried.turnId);
+    // SAFETY: the fake CLI writes this dump as a JSON array of the RPC method names it received.
     const methods2 = JSON.parse(readFileSync(rpc2, "utf8")) as string[];
     expect(methods2).toContain("session/new");
     expect(methods2).not.toContain("session/load");
