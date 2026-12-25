@@ -3,14 +3,15 @@
 // ProviderSessionDirectory, recipe step 6: persist the binding from day
 // one). messages-<threadId>.json holds the folded transcript.
 import { existsSync, readFileSync, mkdirSync, rmSync, statSync, unlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 
 import { isDelegationMessage } from "../shared/delegation-message.ts";
 import { botIsOff, parseFleetPowerSnapshot, type FleetPowerSnapshot } from "../shared/bot-power.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { peerAllowKey, type PeerAction } from "./peer-approval-key.ts";
-import { DATA_DIR } from "./config.ts";
+import { DATA_DIR, LEGACY_HOME_DATA_DIRS } from "./config.ts";
 import { rosterIsOnHold } from "./data-faults.ts";
 import * as mdb from "./message-db.ts";
 import type { JsonValue } from "./schema.ts";
@@ -1221,6 +1222,12 @@ function isMissingDirectory(dir: string): boolean {
  * merely LOOKS like a data root - a project folder called `workspaces`, a
  * Mac data root on a Linux host - is not one, and is never treated as one.
  */
+/** The persisted migration mapping is a list of former data roots, and it
+ *  is validated through a zod schema at the trust boundary like every other
+ *  config file read from disk: a malformed mapping must not be able to
+ *  influence which folders count as this host's own workspaces. */
+const LegacyDataRootsSchema = z.array(z.string());
+
 export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
   const roots = new Set<string>();
   const add = (candidate: string) => {
@@ -1228,10 +1235,19 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
     if (trimmed) roots.add(resolve(trimmed));
   };
   add(liveRoot);
-  for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/[:\n]/)) add(entry);
+  // The app's own former home data dirs: `migrateLegacyHomeDir` renames one
+  // of these into DATA_DIR at boot, so a pin recorded before that rename
+  // names one of them as its root, and the repair has to recognize it.
+  for (const name of LEGACY_HOME_DATA_DIRS) add(join(homedir(), name));
+  // Split on newlines (and ";" , the Windows path-list separator) only: a
+  // ":" would cut a Windows root at its drive colon, so neither a bare colon
+  // nor the platform delimiter is a safe split for a list of paths.
+  for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/\r?\n|;/)) add(entry);
   try {
-    const parsed: unknown = JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8"));
-    if (Array.isArray(parsed)) for (const entry of parsed) if (typeof entry === "string") add(entry);
+    const parsed = LegacyDataRootsSchema.safeParse(
+      JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8")),
+    );
+    if (parsed.success) for (const entry of parsed.data) add(entry);
   } catch {
     // No mapping written: nothing is a former root, and nothing is repaired.
   }
@@ -1249,10 +1265,11 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
  * 2. The bot. The bot id inside the path says WHICH bot the folder belonged
  *    to, so a re-pin can only ever put a task back with its own bot, and
  *    only ever onto the live workspace of that same bot.
- * 3. The host. The root has to end with the same trailing segments as the
- *    live data root, so a workspace from a FORMER deployment of this app (the
- *    data root moved once) is recognized, while a folder from another host -
- *    a Mac workspace path on this Linux host - is not.
+ * 3. The host. The root must EXACTLY match a data root this host is known
+ *    to have used (the live one, or a former one named by the persisted
+ *    migration mapping), so a workspace from a FORMER deployment of this app
+ *    is recognized when that deployment recorded its old root, while a folder
+ *    from another host - a Mac workspace path on this Linux host - is not.
  *
  * A folder that fails any of the three is somebody's own folder: a project,
  * a group folder, a hand-picked working directory, or another machine's. It
@@ -1260,15 +1277,30 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
  * ours to guess at.
  */
 export function isManagedBotWorkspace(dir: string, botId: string, dataRoots: readonly string[]): boolean {
-  const normalized = resolve(dir);
-  const suffix = join("workspaces", botId);
-  if (!normalized.endsWith(suffix)) return false;
-  const root = normalized.slice(0, normalized.length - suffix.length).replace(/[\\/]+$/, "");
-  if (root === "") return false;
-  // EXACT match against a root this host is known to have used. A suffix
-  // match is not provenance: it would accept a project folder that happens
-  // to end in `workspaces/<botId>`, and a foreign host's data root.
-  return dataRoots.some((known) => resolve(known) === root);
+  // A pin the app recorded is an absolute path. A relative path is ambiguous:
+  // resolving it against whatever folder this process happens to run from
+  // could make it LOOK managed when it is not, so it is never provenance.
+  if (!isAbsolute(dir)) return false;
+  const segments = resolve(dir).split(/[\\/]+/).filter(Boolean);
+  return dataRoots.some((known) => {
+    const expected = join(resolve(known), "workspaces", botId).split(/[\\/]+/).filter(Boolean);
+    if (segments.length !== expected.length) return false;
+    // EXACT segment-by-segment match against `<known root>/workspaces/<botId>`.
+    // A suffix match is not provenance: `.../dataworkspaces/<botId>` shares a
+    // suffix with a managed workspace but is not under the data root. On
+    // case-insensitive volumes (Windows, default macOS) the same folder can
+    // be spelled with different case, so every segment but the last folds
+    // case there; the bot id itself always matches exactly, so a task can
+    // never be matched into another bot's folder by case alone.
+    const foldCase = process.platform === "win32" || process.platform === "darwin";
+    return expected.every((segment, i) =>
+      i === expected.length - 1
+        ? segment === segments[i]
+        : foldCase
+          ? segment.toLowerCase() === segments[i].toLowerCase()
+          : segment === segments[i],
+    );
+  });
 }
 
 export class Store {
@@ -3099,6 +3131,12 @@ export class Store {
     if (
       task.cwd &&
       fallbackCwd &&
+      // A task with a live provider session is never moved: engines key
+      // their sessions to the folder they started in, so re-pointing the
+      // pin would make the next turn try to resume under a folder that
+      // never held the session. The spawn layer names the missing folder
+      // for those tasks instead.
+      Object.keys(task.resumeCursors).length === 0 &&
       task.cwd !== fallbackCwd &&
       isMissingDirectory(task.cwd) &&
       isExistingDirectory(fallbackCwd) &&
