@@ -23,7 +23,7 @@
 // The suite is isolated: OMB_DATA_DIR points it at a scratch directory, so
 // no live data is read or written.
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -222,6 +222,27 @@ describe("Store task working folder: a pin whose folder is gone is repaired", ()
     }
   });
 
+  it("keeps a pin for a task with a live provider session, even when its folder is gone", () => {
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    writeLegacyMapping([legacyRoot()]);
+    const gone = join(legacyRoot(), "workspaces", bot.id);
+    mkdirSync(gone, { recursive: true });
+    const canonical = workspaceDir(bot.id);
+    mkdirSync(canonical, { recursive: true });
+    try {
+      store.pinTaskCwd(bot.id, task.threadId, gone);
+      // A live provider session keys to the folder it started in: moving the
+      // pin would lose it, so the repair must not fire for this task.
+      store.setResumeCursor(bot.id, "claude", { session: "s-1" }, task.threadId);
+      rmSync(gone, { recursive: true, force: true });
+      expect(store.pinTaskCwd(bot.id, task.threadId, canonical)).toBe(gone);
+    } finally {
+      rmSync(canonical, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a group-pinned folder", () => {
     store = new Store(selection);
     const bot = store.createBot();
@@ -253,6 +274,17 @@ describe("isManagedBotWorkspace", () => {
     expect(isManagedBotWorkspace("/srv/botfleet/data/workspaces/bot-2", "bot-1", roots)).toBe(false);
     expect(isManagedBotWorkspace("/srv/botfleet/data/groups/group-1", "bot-1", roots)).toBe(false);
   });
+
+  it("refuses a folder that only shares a suffix with a managed workspace, and a relative path", () => {
+    const roots = ["/mnt/fleet-extra/apps/botfleet-server/data"];
+    // `dataworkspaces` ends in the managed suffix but is not under the root.
+    expect(
+      isManagedBotWorkspace("/mnt/fleet-extra/apps/botfleet-server/dataworkspaces/bot-1", "bot-1", roots),
+    ).toBe(false);
+    // A relative pin is ambiguous: it must never be resolved against the
+    // folder this process happens to run from.
+    expect(isManagedBotWorkspace("workspaces/bot-1", "bot-1", roots)).toBe(false);
+  });
 });
 
 describe("knownDataRoots", () => {
@@ -271,7 +303,17 @@ describe("knownDataRoots", () => {
     expect(roots).toContain(resolve(DATA_DIR));
   });
 
-  it("records no former root when no mapping was written", () => {
-    expect(knownDataRoots()).toHaveLength(1);
+  it("names the app's own legacy home data dirs even when no mapping was written", () => {
+    const roots = knownDataRoots();
+    expect(roots).toContain(resolve(DATA_DIR));
+    expect(roots).toContain(join(homedir(), ".openmausbot"));
+    expect(roots).toContain(join(homedir(), ".opengrokbot"));
+    expect(roots).toHaveLength(3);
+  });
+
+  it("records no former root from a mapping that is not a list of strings", () => {
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(join(DATA_DIR, "legacy-data-roots.json"), JSON.stringify([42]), "utf8");
+    expect(knownDataRoots()).toHaveLength(3);
   });
 });
