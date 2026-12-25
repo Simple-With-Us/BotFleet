@@ -451,14 +451,33 @@ export function logProbeFailure(
  * takes the cwd and checks it, and names a missing cwd as the missing cwd. */
 type SpawnFailure = { message: string; setup: boolean };
 
-/** The working folder a spawn could not enter, or null when it is usable. */
-export function missingWorkingFolder(dir: string | null | undefined): string | null {
+/**
+ * How a working folder kept a child process from starting.
+ *
+ * - "absent"          the folder is not there at all (ENOENT).
+ * - "unreadable"      the folder may well be there, but it cannot be read or
+ *                     entered (EACCES, EPERM, EIO, an unavailable mount).
+ * - "not_a_directory" the path exists and is not a folder (ENOTDIR).
+ *
+ * They are different faults with different remedies, so they are named
+ * differently: only "absent" is a folder that moved.
+ */
+export type WorkingFolderFault = "absent" | "unreadable" | "not_a_directory";
+
+/** The working folder a spawn could not enter, and why, or null when it is usable. */
+export function workingFolderFault(dir: string | null | undefined): { dir: string; fault: WorkingFolderFault } | null {
   if (!dir) return null;
   try {
-    return statSync(dir).isDirectory() ? null : dir;
-  } catch {
-    return dir;
+    return statSync(dir).isDirectory() ? null : { dir, fault: "not_a_directory" };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return { dir, fault: code === "ENOENT" ? "absent" : "unreadable" };
   }
+}
+
+/** The working folder a spawn could not enter, or null when it is usable. */
+export function missingWorkingFolder(dir: string | null | undefined): string | null {
+  return workingFolderFault(dir)?.dir ?? null;
 }
 
 export function describeSpawnFailure(
@@ -467,12 +486,20 @@ export function describeSpawnFailure(
   cwd?: string | null,
 ): SpawnFailure {
   if (err.code === "ENOENT") {
-    const missingCwd = missingWorkingFolder(cwd);
-    if (missingCwd) {
+    const fault = workingFolderFault(cwd);
+    if (fault) {
+      // The folder is named, and the CLI is NOT claimed to be installed: the
+      // errno cannot tell the two apart, and the folder is what was checked.
+      // Not a setup problem either way - an "Install" prompt would fail the
+      // same way, and the fix is a folder, not software.
+      const what =
+        fault.fault === "absent"
+          ? "no longer exists"
+          : fault.fault === "unreadable"
+            ? "could not be read"
+            : "is not a folder";
       return {
-        message: `The working folder \`${missingCwd}\` no longer exists, so \`${cli}\` could not start`,
-        // NOT a setup problem: the CLI is installed. An "Install" prompt
-        // would fail the same way, and the fix is a folder, not software.
+        message: `The working folder \`${fault.dir}\` ${what}, so \`${cli}\` could not start`,
         setup: false,
       };
     }

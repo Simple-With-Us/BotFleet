@@ -3,7 +3,7 @@
 // ProviderSessionDirectory, recipe step 6: persist the binding from day
 // one). messages-<threadId>.json holds the folded transcript.
 import { existsSync, readFileSync, mkdirSync, rmSync, statSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 
 import { isDelegationMessage } from "../shared/delegation-message.ts";
@@ -1196,10 +1196,11 @@ function isExistingDirectory(dir: string): boolean {
  * True when `dir` is CONFIRMED ABSENT - the stat failed with ENOENT, so the
  * folder is not there at all.
  *
- * A stat that fails for any other reason is not an absence: EACCES means the
- * folder is there and cannot be entered, and ENOTDIR means the path exists
- * and is not a folder. Neither may be re-pointed, because the pin is not
- * broken - the operator's folder is there and the run needs to say so
+ * A stat that fails for any other reason is not an absence: EACCES and EPERM
+ * mean the folder is there and cannot be entered, ENOTDIR means the path
+ * exists and is not a folder, and EIO or an unavailable mount means the
+ * volume is not answering. None of those may be re-pointed, because the pin
+ * is not broken - the operator's folder is there and the run needs to say so
  * instead of silently moving the work somewhere else.
  */
 function isMissingDirectory(dir: string): boolean {
@@ -1209,6 +1210,32 @@ function isMissingDirectory(dir: string): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException)?.code === "ENOENT";
   }
+}
+
+/**
+ * The data roots this host is KNOWN to have used: the live one, plus the
+ * former ones the deployment names in the persisted migration mapping
+ * (`data/legacy-data-roots.json`) or in `OMB_LEGACY_DATA_DIRS`.
+ *
+ * A former root is a former root only when the mapping says so. A path that
+ * merely LOOKS like a data root - a project folder called `workspaces`, a
+ * Mac data root on a Linux host - is not one, and is never treated as one.
+ */
+export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
+  const roots = new Set<string>();
+  const add = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (trimmed) roots.add(resolve(trimmed));
+  };
+  add(liveRoot);
+  for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/[:\n]/)) add(entry);
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8"));
+    if (Array.isArray(parsed)) for (const entry of parsed) if (typeof entry === "string") add(entry);
+  } catch {
+    // No mapping written: nothing is a former root, and nothing is repaired.
+  }
+  return [...roots];
 }
 
 /**
@@ -1232,16 +1259,16 @@ function isMissingDirectory(dir: string): boolean {
  * is never re-pointed. A folder the operator chose is theirs to fix, not
  * ours to guess at.
  */
-export function isManagedBotWorkspace(dir: string, botId: string, dataDir: string): boolean {
-  const segments = dir.split(/[\\/]/).filter((segment) => segment !== "");
-  if (segments.length < 3) return false;
-  if (segments[segments.length - 2] !== "workspaces") return false;
-  if (segments[segments.length - 1] !== botId) return false;
-  const root = segments.slice(0, -2);
-  const liveSegments = dataDir.split(/[\\/]/).filter((segment) => segment !== "");
-  const tail = liveSegments.slice(-2);
-  if (tail.length === 0 || root.length < tail.length) return false;
-  return tail.every((segment, index) => root[root.length - tail.length + index] === segment);
+export function isManagedBotWorkspace(dir: string, botId: string, dataRoots: readonly string[]): boolean {
+  const normalized = resolve(dir);
+  const suffix = join("workspaces", botId);
+  if (!normalized.endsWith(suffix)) return false;
+  const root = normalized.slice(0, normalized.length - suffix.length).replace(/[\\/]+$/, "");
+  if (root === "") return false;
+  // EXACT match against a root this host is known to have used. A suffix
+  // match is not provenance: it would accept a project folder that happens
+  // to end in `workspaces/<botId>`, and a foreign host's data root.
+  return dataRoots.some((known) => resolve(known) === root);
 }
 
 export class Store {
@@ -3075,7 +3102,10 @@ export class Store {
       task.cwd !== fallbackCwd &&
       isMissingDirectory(task.cwd) &&
       isExistingDirectory(fallbackCwd) &&
-      isManagedBotWorkspace(task.cwd, bot.id, DATA_DIR)
+      // The destination is the CANONICAL workspace of this same bot, created
+      // by ensureWorkspace - never an arbitrary folder that happens to exist.
+      resolve(fallbackCwd) === resolve(workspaceDir(bot.id)) &&
+      isManagedBotWorkspace(task.cwd, bot.id, knownDataRoots())
     ) {
       console.warn(
         `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${task.cwd}, which no longer exists; re-pinning it to its own live workspace ${fallbackCwd}.`,
