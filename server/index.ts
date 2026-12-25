@@ -1693,7 +1693,10 @@ function noteDoomedDispatch(bot: { id: string } | null, event: RuntimeEvent): vo
   const instanceId = event.providerInstanceId ?? (event.type === "runtime.error" ? event.provider : undefined);
   if (!instanceId) return;
   if (event.type === "runtime.error") {
-    if (event.setup) doomedDispatches.recordFailure(bot.id, instanceId, event.message);
+    // A failure that cannot be retried into success is a setup failure for
+    // the breaker: a working folder that moved does not come back on its
+    // own, and re-dispatching it burns engine after engine.
+    if (event.setup || event.permanent) doomedDispatches.recordFailure(bot.id, instanceId, event.message);
     return;
   }
   // Any turn that reached a result proves the pair is alive, so a breaker left

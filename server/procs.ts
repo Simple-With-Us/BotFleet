@@ -449,7 +449,7 @@ export function logProbeFailure(
  * about a CLI that was installed and working, and one that sends the reader
  * to install software instead of to the folder that moved. So the diagnosis
  * takes the cwd and checks it, and names a missing cwd as the missing cwd. */
-type SpawnFailure = { message: string; setup: boolean };
+type SpawnFailure = { message: string; setup: boolean; permanent?: boolean };
 
 /**
  * How a working folder kept a child process from starting.
@@ -471,7 +471,12 @@ export function workingFolderFault(dir: string | null | undefined): { dir: strin
     return statSync(dir).isDirectory() ? null : { dir, fault: "not_a_directory" };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    return { dir, fault: code === "ENOENT" ? "absent" : "unreadable" };
+    // ENOTDIR means the path itself is not a folder (a component of it is
+    // a file), which is a different fault with a different remedy than a
+    // folder that cannot be read.
+    if (code === "ENOENT") return { dir, fault: "absent" };
+    if (code === "ENOTDIR") return { dir, fault: "not_a_directory" };
+    return { dir, fault: "unreadable" };
   }
 }
 
@@ -501,12 +506,31 @@ export function describeSpawnFailure(
       return {
         message: `The working folder \`${fault.dir}\` ${what}, so \`${cli}\` could not start`,
         setup: false,
+        // Not an install problem: an "Install" prompt would fail the same
+        // way, and the remedy is a folder, not software. But the process
+        // still cannot come up and will not come up on its own, so the
+        // machinery that stops a doomed engine has to see this failure
+        // too - otherwise every tick re-dispatches it and the fallback
+        // chain burns engine after engine.
+        permanent: true,
       };
     }
     return { message: `\`${cli}\` isn't installed, or isn't on this app's PATH`, setup: true };
   }
-  if (err.code === "EACCES" || err.code === "EPERM")
+  if (err.code === "EACCES" || err.code === "EPERM") {
+    // The working folder may be the thing that cannot be entered. When it
+    // is, name it: an "Install" prompt for a binary that is installed and
+    // working is a dead end, and the remedy is a folder, not software.
+    const fault = workingFolderFault(cwd);
+    if (fault) {
+      return {
+        message: `The working folder \`${fault.dir}\` could not be entered, so \`${cli}\` could not start`,
+        setup: false,
+        permanent: true,
+      };
+    }
     return { message: `\`${cli}\` isn't executable — check its file permissions`, setup: true };
+  }
   return { message: `spawn failed: ${err.message}`, setup: false };
 }
 

@@ -167,6 +167,10 @@ export const CliWrapperDriver: ProviderDriver<CliWrapperConfig> = {
             [...config.args, "--version"],
             {
               env: childEnv(),
+              // The probe runs where a turn with no folder of its own would
+              // run, so the diagnosis below is about the same folder the
+              // spawn would use.
+              cwd: homedir(),
               timeout: 10_000,
               killSignal: "SIGKILL",
               maxBuffer: 1024 * 64,
@@ -185,7 +189,7 @@ export const CliWrapperDriver: ProviderDriver<CliWrapperConfig> = {
                 });
                 return;
               }
-              const failure = describeSpawnFailure(err as NodeJS.ErrnoException, config.command);
+              const failure = describeSpawnFailure(err as NodeJS.ErrnoException, config.command, homedir());
               resolve({ state: "unavailable", reason: failure.message });
             },
           );

@@ -1024,7 +1024,7 @@ export function observeRuntimeEvent(event: RuntimeEvent, sink: SentryAiSink | nu
         });
         if (event.message.includes("initialize timed out")) initTimeoutTurns.add(key);
         if (event.message.includes("the model did not answer within")) modelTimeoutTurns.add(key);
-        if (event.setup) setupErrorTurns.set(key, sentryText(event.message, 500));
+        if (event.setup || event.permanent) setupErrorTurns.set(key, sentryText(event.message, 500));
         break;
       }
       const turn = turns.get(key);

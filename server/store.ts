@@ -4,12 +4,13 @@
 // one). messages-<threadId>.json holds the folded transcript.
 import { existsSync, readFileSync, mkdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 
 import { isDelegationMessage } from "../shared/delegation-message.ts";
 import { botIsOff, parseFleetPowerSnapshot, type FleetPowerSnapshot } from "../shared/bot-power.ts";
 import { writeFileAtomic } from "./atomic.ts";
+import { canonicalTrustedPath, landsInCredentialDir } from "./bot-cwd.ts";
 import { peerAllowKey, type PeerAction } from "./peer-approval-key.ts";
 import { DATA_DIR, LEGACY_HOME_DATA_DIRS } from "./config.ts";
 import { rosterIsOnHold } from "./data-faults.ts";
@@ -1184,6 +1185,11 @@ class ThreadCache {
  * True when `dir` names a directory that exists right now. A pin is only
  * repaired against a folder that is actually there, so a repair never moves
  * a task onto a path that is missing too.
+ *
+ * Asked of the path AS WRITTEN, so it follows links: a link that points
+ * somewhere else is not evidence about the destination. The links on the
+ * way are inspected separately (`canonicalTrustedPath`), and nothing is
+ * moved unless every one of them is root-owned and live.
  */
 function isExistingDirectory(dir: string): boolean {
   try {
@@ -1222,12 +1228,6 @@ function isMissingDirectory(dir: string): boolean {
  * merely LOOKS like a data root - a project folder called `workspaces`, a
  * Mac data root on a Linux host - is not one, and is never treated as one.
  */
-/** The persisted migration mapping is a list of former data roots, and it
- *  is validated through a zod schema at the trust boundary like every other
- *  config file read from disk: a malformed mapping must not be able to
- *  influence which folders count as this host's own workspaces. */
-const LegacyDataRootsSchema = z.array(z.string());
-
 export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
   const roots = new Set<string>();
   const add = (candidate: string) => {
@@ -1244,10 +1244,17 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
   // nor the platform delimiter is a safe split for a list of paths.
   for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/\r?\n|;/)) add(entry);
   try {
-    const parsed = LegacyDataRootsSchema.safeParse(
-      JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8")),
-    );
-    if (parsed.success) for (const entry of parsed.data) add(entry);
+    // The mapping is untrusted input: it names the paths this host will
+    // treat as its own, so it is parsed with a schema and only a parsed
+    // string array is consumed.
+    const raw: unknown = JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8"));
+    // Each entry is validated on its own: one bad entry in the list must
+    // not throw away the good roots beside it, or a valid former root stops
+    // being recognized and its pin is never repaired.
+    for (const entry of Array.isArray(raw) ? raw : []) {
+      const parsed = z.string().safeParse(entry);
+      if (parsed.success) add(parsed.data);
+    }
   } catch {
     // No mapping written: nothing is a former root, and nothing is repaired.
   }
@@ -1265,11 +1272,10 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
  * 2. The bot. The bot id inside the path says WHICH bot the folder belonged
  *    to, so a re-pin can only ever put a task back with its own bot, and
  *    only ever onto the live workspace of that same bot.
- * 3. The host. The root must EXACTLY match a data root this host is known
- *    to have used (the live one, or a former one named by the persisted
- *    migration mapping), so a workspace from a FORMER deployment of this app
- *    is recognized when that deployment recorded its old root, while a folder
- *    from another host - a Mac workspace path on this Linux host - is not.
+ * 3. The host. The root has to end with the same trailing segments as the
+ *    live data root, so a workspace from a FORMER deployment of this app (the
+ *    data root moved once) is recognized, while a folder from another host -
+ *    a Mac workspace path on this Linux host - is not.
  *
  * A folder that fails any of the three is somebody's own folder: a project,
  * a group folder, a hand-picked working directory, or another machine's. It
@@ -1281,26 +1287,146 @@ export function isManagedBotWorkspace(dir: string, botId: string, dataRoots: rea
   // resolving it against whatever folder this process happens to run from
   // could make it LOOK managed when it is not, so it is never provenance.
   if (!isAbsolute(dir)) return false;
-  const segments = resolve(dir).split(/[\\/]+/).filter(Boolean);
-  return dataRoots.some((known) => {
-    const expected = join(resolve(known), "workspaces", botId).split(/[\\/]+/).filter(Boolean);
-    if (segments.length !== expected.length) return false;
-    // EXACT segment-by-segment match against `<known root>/workspaces/<botId>`.
-    // A suffix match is not provenance: `.../dataworkspaces/<botId>` shares a
-    // suffix with a managed workspace but is not under the data root. On
-    // case-insensitive volumes (Windows, default macOS) the same folder can
-    // be spelled with different case, so every segment but the last folds
-    // case there; the bot id itself always matches exactly, so a task can
-    // never be matched into another bot's folder by case alone.
-    const foldCase = process.platform === "win32" || process.platform === "darwin";
-    return expected.every((segment, i) =>
-      i === expected.length - 1
-        ? segment === segments[i]
-        : foldCase
-          ? segment.toLowerCase() === segments[i].toLowerCase()
-          : segment === segments[i],
-    );
-  });
+  const normalized = resolve(dir);
+  const separator = normalized.includes("\\") && !normalized.includes("/") ? "\\" : "/";
+  const suffix = `${separator}workspaces${separator}${botId}`;
+  if (!normalized.endsWith(suffix)) return false;
+  const root = normalized.slice(0, normalized.length - suffix.length).replace(/[\\/]+$/, "");
+  if (root === "") return false;
+  // EXACT match against a root this host is known to have used. A suffix
+  // match is not provenance: it would accept a project folder that happens
+  // to end in `workspaces/<botId>`, and a foreign host's data root.
+  if (dataRoots.some((known) => resolve(known) === root)) return true;
+  // A volume that folds case answers to either spelling of the same path,
+  // so the words are compared folded. The fold is only used when the
+  // volume really folds case, and only when the match is unambiguous: on a
+  // case-sensitive volume two different roots may differ by case alone,
+  // and guessing between them is not provenance.
+  if (!volumeFoldsCase(root)) return false;
+  const folded = dataRoots.filter((known) => samePathWords(known, root));
+  return folded.length === 1;
+}
+
+/** The path's words, case-folded. */
+function pathWords(path: string): string[] {
+  return resolve(path)
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((word) => word.toLowerCase());
+}
+
+/** True when the two paths are the same path written with either case. */
+function samePathWords(a: string, b: string): boolean {
+  const left = pathWords(a);
+  const right = pathWords(b);
+  if (left.length !== right.length) return false;
+  return left.every((word, i) => word === right[i]);
+}
+
+/** The nearest ancestor of the path that is a folder, or null. */
+function nearestExistingDir(path: string): string | null {
+  let current = resolve(path);
+  for (;;) {
+    try {
+      if (statSync(current).isDirectory()) return current;
+    } catch {
+      /* keep walking up */
+    }
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/** True when the volume answers to either spelling of the path: the last
+ *  word of its nearest existing ancestor, flipped in case, names the same
+ *  folder. A case-sensitive volume says no, and then the spelling matters
+ *  again. */
+function volumeFoldsCase(path: string): boolean {
+  const existing = nearestExistingDir(path);
+  if (!existing) return false;
+  const parent = dirname(existing);
+  const last = basename(existing);
+  const flipped = last === last.toLowerCase() ? last.toUpperCase() : last.toLowerCase();
+  if (flipped === last) return false;
+  try {
+    // Identity is the inode and the device, not the name: a SIBLING that
+    // answers to the other spelling is a different folder, and treating it
+    // as the same one would make a case-folded match look proven.
+    const named = statSync(existing);
+    const other = statSync(join(parent, flipped));
+    return other.isDirectory() && named.ino === other.ino && named.dev === other.dev;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The folder a broken pin may be moved to, or null when the move is not
+ * PROVEN safe.
+ *
+ * Every side of the move is judged on the path's CANONICAL form - where the
+ * path really is - and every link on the way is inspected first:
+ *
+ *  - a DANGLING link is not a folder that moved. Something replaced part of
+ *    the path, and the link does not say where it points, so the pin is
+ *    held and the run is told which folder is missing;
+ *  - a link that root does not own can be rewritten by anybody with access
+ *    to the folder, so it says nothing about the destination and the move
+ *    is refused;
+ *  - a path that lands in a credential folder - keys, tokens, logins - is
+ *    never moved into or out of, however it is spelled.
+ *
+ * The destination must BE the canonical workspace of this same bot, created
+ * by ensureWorkspace, and the pinned folder must be this bot's workspace
+ * under a data root this host has used (see `isManagedBotWorkspace`).
+ *
+ * When any of that is unproven, the pin stays and the run says the folder
+ * is missing: under-moving keeps the operator's folder theirs, and
+ * over-moving is a guess.
+ */
+export function safeRepairTarget(pinnedCwd: string, fallbackCwd: string, botId: string): string | null {
+  if (!pinnedCwd || !fallbackCwd) return null;
+  if (pinnedCwd === fallbackCwd) return null;
+  // The cheap and common answers first: the pinned folder must be
+  // CONFIRMED absent and the destination must be there. Both are asked of
+  // the path as written; the links are inspected next, before anything
+  // moves.
+  if (!isMissingDirectory(pinnedCwd)) return null;
+  if (!isExistingDirectory(fallbackCwd)) return null;
+
+  const pinned = canonicalTrustedPath(pinnedCwd);
+  if (pinned.hazard !== "none") return null;
+  if (!isMissingDirectory(pinned.canonical)) return null;
+
+  const target = canonicalTrustedPath(fallbackCwd);
+  if (target.hazard !== "none") return null;
+  const workspace = canonicalTrustedPath(workspaceDir(botId));
+  if (workspace.hazard !== "none") return null;
+  // The destination must BE the canonical workspace of this bot, compared
+  // on canonical paths: never an arbitrary folder that happens to exist,
+  // and never a link that points somewhere else.
+  if (target.canonical !== workspace.canonical) return null;
+  // The destination must also BE the workspace, as written: a link that
+  // points at the canonical workspace passes the comparison above, and a
+  // root-owned link would then move the work onto the link instead of the
+  // folder the app created.
+  if (resolve(fallbackCwd) !== resolve(workspaceDir(botId))) return null;
+  if (!isExistingDirectory(target.canonical)) return null;
+
+  // Neither side may land in a folder that holds keys or logins.
+  if (landsInCredentialDir(pinned.canonical)) return null;
+  if (landsInCredentialDir(target.canonical)) return null;
+
+  // The pinned path must be PROVEN to be this bot's workspace under a data
+  // root this host has used. The lexical form is the one the migration
+  // mapping names; the canonical form covers a root reached through a
+  // trusted link.
+  const known = knownDataRoots();
+  const pinnedIsManaged =
+    isManagedBotWorkspace(pinnedCwd, botId, known) || isManagedBotWorkspace(pinned.canonical, botId, known);
+  if (!pinnedIsManaged) return null;
+  return fallbackCwd;
 }
 
 export class Store {
@@ -3128,27 +3254,26 @@ export class Store {
     // An App task's own project folder is never moved: that folder is the
     // user's, and a missing one there is said out loud rather than papered
     // over (the spawn layer names the folder it could not enter).
-    if (
-      task.cwd &&
-      fallbackCwd &&
-      // A task with a live provider session is never moved: engines key
-      // their sessions to the folder they started in, so re-pointing the
-      // pin would make the next turn try to resume under a folder that
-      // never held the session. The spawn layer names the missing folder
-      // for those tasks instead.
-      Object.keys(task.resumeCursors).length === 0 &&
-      task.cwd !== fallbackCwd &&
-      isMissingDirectory(task.cwd) &&
-      isExistingDirectory(fallbackCwd) &&
-      // The destination is the CANONICAL workspace of this same bot, created
-      // by ensureWorkspace - never an arbitrary folder that happens to exist.
-      resolve(fallbackCwd) === resolve(workspaceDir(bot.id)) &&
-      isManagedBotWorkspace(task.cwd, bot.id, knownDataRoots())
-    ) {
+    // A task with a saved provider session keeps its pin. Moving the working
+    // folder under a live session would either break the resume or silently
+    // rebind the session to a different provider identity, and neither is
+    // this seat's call. So the pin stays and the run is told which folder is
+    // missing; recovering those chats needs the controlled design on BF-2912
+    // (keep the provider identity, or classify the inability out loud).
+    const hasSavedSession = Object.keys(task.resumeCursors ?? {}).length > 0;
+    const pinnedCwd = task.cwd;
+    // The move happens only when it is PROVEN safe: the pinned folder is
+    // really gone (not a dangling link), it was this bot's workspace under
+    // a root this host used, and the destination really is this bot's live
+    // workspace - compared on canonical paths, so no link can redirect the
+    // work into a credential folder. See `safeRepairTarget`.
+    const repairTarget =
+      pinnedCwd && fallbackCwd && !hasSavedSession ? safeRepairTarget(pinnedCwd, fallbackCwd, bot.id) : null;
+    if (repairTarget) {
       console.warn(
-        `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${task.cwd}, which no longer exists; re-pinning it to its own live workspace ${fallbackCwd}.`,
+        `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${pinnedCwd}, which no longer exists; re-pinning it to its own live workspace ${repairTarget}.`,
       );
-      task.cwd = fallbackCwd;
+      task.cwd = repairTarget;
       this.saveBots();
       this.emit({ type: "bot", botId });
     }

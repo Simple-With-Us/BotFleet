@@ -1,9 +1,18 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
-import { cwdConfinementError, protectedCwdDirs, validateBotCwd, validateConfinedCwd } from "./bot-cwd.ts";
+import {
+  canonicalTrustedPath,
+  credentialCwdDirs,
+  cwdConfinementError,
+  landsInCredentialDir,
+  pathHazard,
+  protectedCwdDirs,
+  validateBotCwd,
+  validateConfinedCwd,
+} from "./bot-cwd.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "omb-cwd-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -91,5 +100,61 @@ describe("cwdConfinementError", () => {
     expect(validateConfinedCwd("relative", confinement)).toEqual({ ok: false, error: expect.stringMatching(/absolute/) });
     expect(validateConfinedCwd(nested, confinement)).toEqual({ ok: true, cwd: nested });
     expect(validateConfinedCwd(ssh, confinement)).toEqual({ ok: false, error: expect.stringMatching(/keys or BotFleet/) });
+  });
+});
+
+describe("pathHazard", () => {
+  it("reports no hazard for a path with no links", () => {
+    expect(pathHazard(dir)).toBe("none");
+    expect(canonicalTrustedPath(dir)).toEqual({ canonical: realpathSync(dir), hazard: "none" });
+  });
+
+  it("reports a dangling link", () => {
+    const link = join(dir, "dangling-link");
+    rmSync(link, { force: true });
+    symlinkSync(join(dir, "gone"), link);
+    expect(pathHazard(link)).toBe("dangling");
+    expect(canonicalTrustedPath(link).hazard).toBe("dangling");
+  });
+
+  it("reports a live link that root does not own", () => {
+    if (process.getuid?.() === 0) {
+      // root owns the link, so it is a trusted link: there is nothing to
+      // report.
+      expect(pathHazard(dir)).toBe("none");
+      return;
+    }
+    const target = join(dir, "rewritable-target");
+    mkdirSync(target, { recursive: true });
+    const link = join(dir, "rewritable-link");
+    rmSync(link, { force: true });
+    symlinkSync(target, link);
+    expect(pathHazard(link)).toBe("untrusted");
+    // The path is left as written: it is not canonicalized through a link
+    // anybody can rewrite.
+    expect(canonicalTrustedPath(link)).toEqual({ canonical: resolve(link), hazard: "untrusted" });
+  });
+});
+
+describe("landsInCredentialDir", () => {
+  it("catches a path that lands in a credential folder", () => {
+    // The fixture is canonicalized: on macOS the temp folder is reached
+    // through a symlink, and a path as written would not match the
+    // credential folder the guard compares on its real path.
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "omb-cred-home-")));
+    const credentials = join(home, ".ssh");
+    mkdirSync(credentials, { recursive: true });
+    expect(landsInCredentialDir(credentials, home)).toBe(true);
+    expect(landsInCredentialDir(join(credentials, "keys"), home)).toBe(true);
+    expect(landsInCredentialDir(join(home, "projects"), home)).toBe(false);
+    expect(landsInCredentialDir(join(home, ".sshbox"), home)).toBe(false);
+  });
+
+  it("names the credential folders, and the data directory beside them", () => {
+    const home = mkdtempSync(join(tmpdir(), "omb-cred-list-"));
+    expect(credentialCwdDirs(home)).toContain(join(home, ".ssh"));
+    expect(credentialCwdDirs(home)).not.toContain(join(home, "projects"));
+    expect(protectedCwdDirs(home, "/srv/data")).toContain("/srv/data");
+    expect(protectedCwdDirs(home, "/srv/data")).toContain(join(home, ".ssh"));
   });
 });
