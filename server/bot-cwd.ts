@@ -1,9 +1,9 @@
 // A bot's working folder — where its shell tools run. Validated here, once,
 // so a bad path is refused at PATCH time with a reason the settings panel
 // can show, rather than surfacing later as a driver spawn failure.
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 
 export type CwdValidation = { ok: true; cwd: string | null } | { ok: false; error: string };
 
@@ -41,11 +41,9 @@ export interface CwdConfinement {
   protectedDirs: readonly string[];
 }
 
-/** The folders no phone-originated change may reach: credential stores
- * under the home folder plus the harness's own data directory.  The
- * app-owned workspaces live under that data directory and are allowed by
- * listing them as a root — the nearest ancestor decides. */
-export function protectedCwdDirs(home = homedir(), dataDir?: string): string[] {
+/** The credential folders under the home directory: keys, tokens and
+ *  logins.  No change may reach them, wherever the change comes from. */
+export function credentialCwdDirs(home = homedir()): string[] {
   const relative = [
     ".ssh",
     ".secrets",
@@ -58,7 +56,15 @@ export function protectedCwdDirs(home = homedir(), dataDir?: string): string[] {
     join(".config", "gcloud"),
     join("Library", "Keychains"),
   ];
-  const dirs = relative.map((rel) => join(home, rel));
+  return relative.map((rel) => join(home, rel));
+}
+
+/** The folders no phone-originated change may reach: credential stores
+ *  under the home folder plus the harness's own data directory.  The
+ *  app-owned workspaces live under that data directory and are allowed by
+ *  listing them as a root — the nearest ancestor decides. */
+export function protectedCwdDirs(home = homedir(), dataDir?: string): string[] {
+  const dirs = credentialCwdDirs(home);
   if (dataDir) dirs.push(dataDir);
   return dirs;
 }
@@ -79,6 +85,91 @@ export function realOrResolved(path: string): string {
     if (parent === resolved) return resolved;
     return join(realOrResolved(parent), basename(resolved));
   }
+}
+
+/** What a path's components say about where it really is. */
+export type PathHazard = "none" | "dangling" | "untrusted";
+
+/** True when the link is owned by root: the system owns those links
+ *  (`/tmp` -> `/private/tmp`), and they are part of where a path really is.
+ *  A link anybody else can rewrite says nothing trustworthy about the
+ *  destination, so on a host with no POSIX ownership (Windows) no link is
+ *  trusted at all. */
+function isRootOwnedLink(link: Stats): boolean {
+  if (typeof process.getuid !== "function") return false;
+  return link.uid === 0;
+}
+
+/** The path's components, from the root down. */
+function pathComponents(path: string): string[] {
+  const resolved = resolve(path);
+  const root = parse(resolved).root;
+  const components: string[] = [];
+  let current = root;
+  for (const part of resolved.slice(root.length).split(sep)) {
+    if (!part) continue;
+    current = join(current, part);
+    components.push(current);
+  }
+  return components;
+}
+
+/** Inspect the path's components for the links that make it untrustworthy:
+ *
+ *  - "dangling": a component is a link whose target is gone.  The path is
+ *    not a folder that is simply missing - something replaced part of it,
+ *    and the link does not say where it points.
+ *  - "untrusted": a component is a live link that root does not own, so
+ *    anybody with access to the folder can rewrite it and point it
+ *    anywhere at all.
+ *  - "none": every link on the way is root-owned and live, or there is no
+ *    link on the way at all.
+ */
+export function pathHazard(path: string): PathHazard {
+  for (const component of pathComponents(path)) {
+    let entry: Stats;
+    try {
+      entry = lstatSync(component);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      // The component is not there at all: neither is the rest of the
+      // path, and there is nothing left to inspect.
+      if (code === "ENOENT") return "none";
+      // It is there but cannot be read, so it cannot be inspected.  A path
+      // that cannot be inspected is not a path to trust.
+      return "untrusted";
+    }
+    if (!entry.isSymbolicLink()) continue;
+    try {
+      statSync(component);
+    } catch {
+      // A link whose target is gone.
+      return "dangling";
+    }
+    if (!isRootOwnedLink(entry)) return "untrusted";
+  }
+  return "none";
+}
+
+/** The canonical path - where the path really is - together with what its
+ *  components say about it.
+ *
+ *  The canonical path is computed only through links this host can trust.
+ *  When a component is a link anybody else can rewrite, the path is left
+ *  as written and the hazard says why, so a caller can refuse instead of
+ *  following it into a credential folder. */
+export function canonicalTrustedPath(path: string): { canonical: string; hazard: PathHazard } {
+  const resolved = resolve(path);
+  const hazard = pathHazard(resolved);
+  if (hazard !== "none") return { canonical: resolved, hazard };
+  return { canonical: realOrResolved(resolved), hazard };
+}
+
+/** True when the CANONICAL path lands inside a credential folder.  Compared
+ *  on canonical paths, so a link into one is caught even when the path as
+ *  written does not look like it. */
+export function landsInCredentialDir(canonical: string, home = homedir()): boolean {
+  return credentialCwdDirs(home).some((dir) => isInside(canonical, realOrResolved(dir)));
 }
 
 export function isInside(child: string, parent: string): boolean {

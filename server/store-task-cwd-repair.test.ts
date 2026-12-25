@@ -22,7 +22,7 @@
 //
 // The suite is isolated: OMB_DATA_DIR points it at a scratch directory, so
 // no live data is read or written.
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -222,6 +222,119 @@ describe("Store task working folder: a pin whose folder is gone is repaired", ()
         /* the parent may be unreadable already */
       }
       rmSync(lockedParent, { recursive: true, force: true });
+      rmSync(canonical, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a pin whose path runs through a dangling link", () => {
+    // A dangling link is not a folder that moved. Something replaced part
+    // of the path, and the link does not say where it points, so the pin is
+    // held rather than moved on the strength of a guess.
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    writeLegacyMapping([legacyRoot()]);
+    const canonical = workspaceDir(bot.id);
+    mkdirSync(canonical, { recursive: true });
+    mkdirSync(join(legacyRoot(), "workspaces"), { recursive: true });
+    const dangling = join(legacyRoot(), "workspaces", bot.id);
+    symlinkSync(join(legacyRoot(), "gone"), dangling);
+    try {
+      store.pinTaskCwd(bot.id, task.threadId, dangling);
+      expect(store.pinTaskCwd(bot.id, task.threadId, canonical)).toBe(dangling);
+      expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(dangling);
+    } finally {
+      rmSync(dangling, { force: true });
+      rmSync(canonical, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a pin whose path runs through a link anybody can rewrite", () => {
+    // A live link the operator owns says nothing trustworthy about where
+    // the path really is: anybody with access to the folder can point it
+    // anywhere at all, so the work is not moved.
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    const canonical = workspaceDir(bot.id);
+    mkdirSync(canonical, { recursive: true });
+    const elsewhere = mkdtempSync(join(tmpdir(), "botfleet-elsewhere-"));
+    const link = join(legacyRoot(), "link");
+    mkdirSync(legacyRoot(), { recursive: true });
+    rmSync(link, { force: true });
+    symlinkSync(elsewhere, link);
+    // The migration mapping names the linked root, so the shape of the
+    // path looks like a managed workspace of this bot: only the link
+    // itself says it may not be trusted.
+    writeLegacyMapping([link]);
+    const pinned = join(link, "workspaces", bot.id);
+    try {
+      if (process.getuid?.() === 0) {
+        // root owns the link, so it is a trusted link and there is nothing
+        // to prove.
+        expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBeUndefined();
+        return;
+      }
+      store.pinTaskCwd(bot.id, task.threadId, pinned);
+      expect(store.pinTaskCwd(bot.id, task.threadId, canonical)).toBe(pinned);
+      expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(pinned);
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(elsewhere, { recursive: true, force: true });
+      rmSync(canonical, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a pin that names a credential folder", () => {
+    // A folder that holds keys or logins is never moved, however it is
+    // spelled: the shape of a managed workspace is not proof, and a repair
+    // must never turn a credential folder into a working folder.
+    const home = mkdtempSync(join(tmpdir(), "botfleet-home-"));
+    const previousHome = process.env.HOME;
+    process.env.HOME = home;
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    const credentials = join(home, ".ssh");
+    mkdirSync(join(credentials, "workspaces"), { recursive: true });
+    writeLegacyMapping([credentials]);
+    const canonical = workspaceDir(bot.id);
+    mkdirSync(canonical, { recursive: true });
+    const pinned = join(credentials, "workspaces", bot.id);
+    try {
+      store.pinTaskCwd(bot.id, task.threadId, pinned);
+      rmSync(pinned, { recursive: true, force: true });
+      expect(store.pinTaskCwd(bot.id, task.threadId, canonical)).toBe(pinned);
+      expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(pinned);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(home, { recursive: true, force: true });
+      rmSync(canonical, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a pin when the destination is only a link to the canonical workspace", () => {
+    // The destination must BE the canonical workspace. A link that points
+    // at it says nothing about where the work would really run.
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    writeLegacyMapping([legacyRoot()]);
+    const gone = join(legacyRoot(), "workspaces", bot.id);
+    mkdirSync(gone, { recursive: true });
+    const canonical = workspaceDir(bot.id);
+    mkdirSync(canonical, { recursive: true });
+    const viaLink = join(tmpdir(), `botfleet-workspace-link-${bot.id}`);
+    rmSync(viaLink, { force: true });
+    symlinkSync(canonical, viaLink);
+    try {
+      store.pinTaskCwd(bot.id, task.threadId, gone);
+      rmSync(gone, { recursive: true, force: true });
+      expect(store.pinTaskCwd(bot.id, task.threadId, viaLink)).toBe(gone);
+      expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(gone);
+    } finally {
+      rmSync(viaLink, { force: true });
       rmSync(canonical, { recursive: true, force: true });
     }
   });

@@ -9,6 +9,7 @@ import { z } from "zod";
 import { isDelegationMessage } from "../shared/delegation-message.ts";
 import { botIsOff, parseFleetPowerSnapshot, type FleetPowerSnapshot } from "../shared/bot-power.ts";
 import { writeFileAtomic } from "./atomic.ts";
+import { canonicalTrustedPath, landsInCredentialDir } from "./bot-cwd.ts";
 import { peerAllowKey, type PeerAction } from "./peer-approval-key.ts";
 import { DATA_DIR } from "./config.ts";
 import { rosterIsOnHold } from "./data-faults.ts";
@@ -1183,6 +1184,11 @@ class ThreadCache {
  * True when `dir` names a directory that exists right now. A pin is only
  * repaired against a folder that is actually there, so a repair never moves
  * a task onto a path that is missing too.
+ *
+ * Asked of the path AS WRITTEN, so it follows links: a link that points
+ * somewhere else is not evidence about the destination. The links on the
+ * way are inspected separately (`canonicalTrustedPath`), and nothing is
+ * moved unless every one of them is root-owned and live.
  */
 function isExistingDirectory(dir: string): boolean {
   try {
@@ -1269,6 +1275,69 @@ export function isManagedBotWorkspace(dir: string, botId: string, dataRoots: rea
   // match is not provenance: it would accept a project folder that happens
   // to end in `workspaces/<botId>`, and a foreign host's data root.
   return dataRoots.some((known) => resolve(known) === root);
+}
+
+/**
+ * The folder a broken pin may be moved to, or null when the move is not
+ * PROVEN safe.
+ *
+ * Every side of the move is judged on the path's CANONICAL form - where the
+ * path really is - and every link on the way is inspected first:
+ *
+ *  - a DANGLING link is not a folder that moved. Something replaced part of
+ *    the path, and the link does not say where it points, so the pin is
+ *    held and the run is told which folder is missing;
+ *  - a link that root does not own can be rewritten by anybody with access
+ *    to the folder, so it says nothing about the destination and the move
+ *    is refused;
+ *  - a path that lands in a credential folder - keys, tokens, logins - is
+ *    never moved into or out of, however it is spelled.
+ *
+ * The destination must BE the canonical workspace of this same bot, created
+ * by ensureWorkspace, and the pinned folder must be this bot's workspace
+ * under a data root this host has used (see `isManagedBotWorkspace`).
+ *
+ * When any of that is unproven, the pin stays and the run says the folder
+ * is missing: under-moving keeps the operator's folder theirs, and
+ * over-moving is a guess.
+ */
+export function safeRepairTarget(pinnedCwd: string, fallbackCwd: string, botId: string): string | null {
+  if (!pinnedCwd || !fallbackCwd) return null;
+  if (pinnedCwd === fallbackCwd) return null;
+  // The cheap and common answers first: the pinned folder must be
+  // CONFIRMED absent and the destination must be there. Both are asked of
+  // the path as written; the links are inspected next, before anything
+  // moves.
+  if (!isMissingDirectory(pinnedCwd)) return null;
+  if (!isExistingDirectory(fallbackCwd)) return null;
+
+  const pinned = canonicalTrustedPath(pinnedCwd);
+  if (pinned.hazard !== "none") return null;
+  if (!isMissingDirectory(pinned.canonical)) return null;
+
+  const target = canonicalTrustedPath(fallbackCwd);
+  if (target.hazard !== "none") return null;
+  const workspace = canonicalTrustedPath(workspaceDir(botId));
+  if (workspace.hazard !== "none") return null;
+  // The destination must BE the canonical workspace of this bot, compared
+  // on canonical paths: never an arbitrary folder that happens to exist,
+  // and never a link that points somewhere else.
+  if (target.canonical !== workspace.canonical) return null;
+  if (!isExistingDirectory(target.canonical)) return null;
+
+  // Neither side may land in a folder that holds keys or logins.
+  if (landsInCredentialDir(pinned.canonical)) return null;
+  if (landsInCredentialDir(target.canonical)) return null;
+
+  // The pinned path must be PROVEN to be this bot's workspace under a data
+  // root this host has used. The lexical form is the one the migration
+  // mapping names; the canonical form covers a root reached through a
+  // trusted link.
+  const known = knownDataRoots();
+  const pinnedIsManaged =
+    isManagedBotWorkspace(pinnedCwd, botId, known) || isManagedBotWorkspace(pinned.canonical, botId, known);
+  if (!pinnedIsManaged) return null;
+  return fallbackCwd;
 }
 
 export class Store {
@@ -3103,22 +3172,19 @@ export class Store {
     // missing; recovering those chats needs the controlled design on BF-2912
     // (keep the provider identity, or classify the inability out loud).
     const hasSavedSession = Object.keys(task.resumeCursors ?? {}).length > 0;
-    if (
-      task.cwd &&
-      fallbackCwd &&
-      task.cwd !== fallbackCwd &&
-      !hasSavedSession &&
-      isMissingDirectory(task.cwd) &&
-      isExistingDirectory(fallbackCwd) &&
-      // The destination is the CANONICAL workspace of this same bot, created
-      // by ensureWorkspace - never an arbitrary folder that happens to exist.
-      resolve(fallbackCwd) === resolve(workspaceDir(bot.id)) &&
-      isManagedBotWorkspace(task.cwd, bot.id, knownDataRoots())
-    ) {
+    const pinnedCwd = task.cwd;
+    // The move happens only when it is PROVEN safe: the pinned folder is
+    // really gone (not a dangling link), it was this bot's workspace under
+    // a root this host used, and the destination really is this bot's live
+    // workspace - compared on canonical paths, so no link can redirect the
+    // work into a credential folder. See `safeRepairTarget`.
+    const repairTarget =
+      pinnedCwd && fallbackCwd && !hasSavedSession ? safeRepairTarget(pinnedCwd, fallbackCwd, bot.id) : null;
+    if (repairTarget) {
       console.warn(
-        `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${task.cwd}, which no longer exists; re-pinning it to its own live workspace ${fallbackCwd}.`,
+        `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${pinnedCwd}, which no longer exists; re-pinning it to its own live workspace ${repairTarget}.`,
       );
-      task.cwd = fallbackCwd;
+      task.cwd = repairTarget;
       this.saveBots();
       this.emit({ type: "bot", botId });
     }
