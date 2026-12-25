@@ -999,7 +999,11 @@ export const AntigravityDriver: ProviderDriver<AntigravityConfig> = {
         emit({
           ...base(threadId, turnId),
           type: "runtime.error",
-          ...describeSpawnFailure(error instanceof Error ? error : new Error(String(error)), config.cli),
+          ...describeSpawnFailure(
+            error instanceof Error ? error : new Error(String(error)),
+            config.cli,
+            cwd,
+          ),
         });
         settle(false, "spawn_error");
         return { turnId };

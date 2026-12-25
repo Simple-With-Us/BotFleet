@@ -15,6 +15,7 @@ import {
   type ExecFileOptions,
   type SpawnOptions,
 } from "node:child_process";
+import { statSync } from "node:fs";
 
 /** How long a driver may answer a timed-out `--version` (or sign-in) probe
  * with the last answer a REAL probe returned.  Matches the registry's
@@ -438,12 +439,45 @@ export function logProbeFailure(
  * reads as a crash. On a CLI spawn the common codes mean exactly one thing
  * each, and both are setup problems the user can fix, so say which. The
  * `setup` flag lets the UI offer "Install" instead of a "Retry" that is
- * guaranteed to fail the same way. */
+ * guaranteed to fail the same way.
+ *
+ * ENOENT is NOT only a missing binary. `spawn` reports ENOENT for a `cwd`
+ * that does not exist either, and the errno alone cannot tell the two
+ * apart: it names neither the file nor the directory. A turn whose pinned
+ * working folder was moved out from under it used to be reported as
+ * "`grok` isn't installed, or isn't on this app's PATH" — a false statement
+ * about a CLI that was installed and working, and one that sends the reader
+ * to install software instead of to the folder that moved. So the diagnosis
+ * takes the cwd and checks it, and names a missing cwd as the missing cwd. */
 type SpawnFailure = { message: string; setup: boolean };
 
-export function describeSpawnFailure(err: NodeJS.ErrnoException, cli: string): SpawnFailure {
-  if (err.code === "ENOENT")
+/** The working folder a spawn could not enter, or null when it is usable. */
+export function missingWorkingFolder(dir: string | null | undefined): string | null {
+  if (!dir) return null;
+  try {
+    return statSync(dir).isDirectory() ? null : dir;
+  } catch {
+    return dir;
+  }
+}
+
+export function describeSpawnFailure(
+  err: NodeJS.ErrnoException,
+  cli: string,
+  cwd?: string | null,
+): SpawnFailure {
+  if (err.code === "ENOENT") {
+    const missingCwd = missingWorkingFolder(cwd);
+    if (missingCwd) {
+      return {
+        message: `The working folder \`${missingCwd}\` no longer exists, so \`${cli}\` could not start`,
+        // NOT a setup problem: the CLI is installed. An "Install" prompt
+        // would fail the same way, and the fix is a folder, not software.
+        setup: false,
+      };
+    }
     return { message: `\`${cli}\` isn't installed, or isn't on this app's PATH`, setup: true };
+  }
   if (err.code === "EACCES" || err.code === "EPERM")
     return { message: `\`${cli}\` isn't executable — check its file permissions`, setup: true };
   return { message: `spawn failed: ${err.message}`, setup: false };

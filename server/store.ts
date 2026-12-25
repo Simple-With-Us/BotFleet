@@ -2,7 +2,7 @@
 // thread→instance binding and per-instance resume cursors — upstream's
 // ProviderSessionDirectory, recipe step 6: persist the binding from day
 // one). messages-<threadId>.json holds the folded transcript.
-import { existsSync, readFileSync, mkdirSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 
@@ -1177,6 +1177,36 @@ class ThreadCache {
   has(threadId: string): boolean {
     return this.map.has(threadId);
   }
+}
+
+/**
+ * True when `dir` names a directory that exists right now. A pin is only
+ * repaired against a folder that is actually there, so a repair never moves
+ * a task onto a path that is missing too.
+ */
+function isExistingDirectory(dir: string): boolean {
+  try {
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when `dir` is a BotFleet-managed workspace folder for `botId`: the app
+ * creates one per bot under its data directory as `workspaces/<botId>`.
+ *
+ * The bot id inside the path is what makes the folder authoritative - it says
+ * WHICH bot the folder belonged to, so a re-pin can only ever put a task back
+ * with its own bot, and only ever onto the live workspace of that same bot.
+ * A folder that is not that shape is somebody's own folder (a project, a
+ * group folder, a hand-picked working directory) and is never re-pointed: a
+ * folder the operator chose is theirs to fix, not ours to guess at.
+ */
+export function isManagedBotWorkspace(dir: string, botId: string): boolean {
+  const segments = dir.split(/[\\/]/).filter((segment) => segment !== "");
+  if (segments.length < 2) return false;
+  return segments[segments.length - 2] === "workspaces" && segments[segments.length - 1] === botId;
 }
 
 export class Store {
@@ -2980,6 +3010,42 @@ export class Store {
     }
     if (task.cwd === undefined) {
       task.cwd = Object.keys(task.resumeCursors).length === 0 ? (bot.cwd ?? fallbackCwd ?? null) : null;
+      this.saveBots();
+      this.emit({ type: "bot", botId });
+    }
+    // A pin can outlive the folder it names. The app's data root moved once
+    // (the deployment under `apps/runtime/`), and every task pinned before
+    // the move kept the old path. The folder is gone, so every turn in that
+    // task spawned into a directory that does not exist — and Node reports
+    // that as ENOENT, the same code a missing CLI reports. The turn then
+    // said the CLI was not installed when it was installed and working, and
+    // the operator was sent to install software instead of to the folder
+    // that moved. So a pin whose folder is gone is re-pinned to the live
+    // workspace, and the task runs again.
+    //
+    // Only an AUTHORITATIVELY identified BotFleet workspace of THIS bot is
+    // re-pinned (see `isManagedBotWorkspace`): the bot id in the path says
+    // which bot it belonged to, and the target is that bot's live workspace
+    // on this host. A folder the operator chose - a project, a group folder,
+    // a hand-picked working directory - is never re-pointed, and a folder
+    // belonging to another bot is never re-pointed either, so a task can
+    // never end up running in another bot's workspace.
+    //
+    // An App task's own project folder is never moved: that folder is the
+    // user's, and a missing one there is said out loud rather than papered
+    // over (the spawn layer names the folder it could not enter).
+    if (
+      task.cwd &&
+      fallbackCwd &&
+      task.cwd !== fallbackCwd &&
+      !isExistingDirectory(task.cwd) &&
+      isExistingDirectory(fallbackCwd) &&
+      isManagedBotWorkspace(task.cwd, bot.id)
+    ) {
+      console.warn(
+        `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${task.cwd}, which no longer exists; re-pinning it to its own live workspace ${fallbackCwd}.`,
+      );
+      task.cwd = fallbackCwd;
       this.saveBots();
       this.emit({ type: "bot", botId });
     }
