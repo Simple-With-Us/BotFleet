@@ -10,7 +10,7 @@
 // that authoritatively identifies a BotFleet-managed workspace of THIS bot.
 // A folder the operator chose, and a folder belonging to another bot, are
 // never re-pointed.
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -24,6 +24,15 @@ const selection = (): ModelSelection => ({ instanceId: "claude", model: "claude-
 /** The store under test, so the afterEach can flush its pending save before
  * the data directory is wiped. */
 let store: Store | null = null;
+
+
+/** A FORMER data root that keeps the live root's trailing layout (`<install>/data`),
+ *  so the check that recognizes a moved deployment accepts it.  The bot id in the
+ *  path is what says the folder belonged to this bot. */
+function formerRoot(): string {
+  const tail = DATA_DIR.split(/[\\/]/).filter(Boolean).slice(-2);
+  return join(tmpdir(), "botfleet-old-root", ...tail);
+}
 
 describe("Store task working folder: a pin whose folder is gone is repaired", () => {
   beforeEach(() => {
@@ -43,7 +52,7 @@ describe("Store task working folder: a pin whose folder is gone is repaired", ()
     const task = store.createTask(bot.id, "Active")!;
 
     // The app's own workspace shape for this bot: <root>/workspaces/<botId>.
-    const gone = join(tmpdir(), "botfleet-old-root", "workspaces", bot.id);
+    const gone = join(formerRoot(), "workspaces", bot.id);
     mkdirSync(gone, { recursive: true });
     const live = mkdtempSync(join(tmpdir(), "botfleet-live-workspace-"));
     try {
@@ -96,7 +105,7 @@ describe("Store task working folder: a pin whose folder is gone is repaired", ()
     const live = mkdtempSync(join(tmpdir(), "botfleet-live-workspace-"));
     try {
       // The stale folder belongs to the OTHER bot (its bot id is in the path).
-      const otherWorkspace = join(tmpdir(), "botfleet-old-root", "workspaces", other.id);
+      const otherWorkspace = join(formerRoot(), "workspaces", other.id);
       store.pinTaskCwd(bot.id, task.threadId, otherWorkspace);
       expect(store.pinTaskCwd(bot.id, task.threadId, live)).toBe(otherWorkspace);
       expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(otherWorkspace);
@@ -123,14 +132,89 @@ describe("Store task working folder: a pin whose folder is gone is repaired", ()
 });
 
 describe("isManagedBotWorkspace", () => {
+  // A live data root of the shape the deployment uses: <install>/data.
+  const live = "/srv/botfleet/data";
+
   it("accepts a BotFleet workspace folder of the same bot", () => {
-    expect(isManagedBotWorkspace("/srv/botfleet/data/workspaces/bot-1", "bot-1")).toBe(true);
-    expect(isManagedBotWorkspace("/Users/jay/.botfleet/workspaces/bot-1", "bot-1")).toBe(true);
+    expect(isManagedBotWorkspace("/srv/botfleet/data/workspaces/bot-1", "bot-1", live)).toBe(true);
+    // A former deployment of THIS app: the data root moved, the layout did not.
+    expect(isManagedBotWorkspace("/srv/old-install/botfleet/data/workspaces/bot-1", "bot-1", live)).toBe(true);
   });
 
   it("refuses a folder of another bot, a project folder, and a group folder", () => {
-    expect(isManagedBotWorkspace("/srv/botfleet/data/workspaces/bot-2", "bot-1")).toBe(false);
-    expect(isManagedBotWorkspace("/home/someone/projects/my-app", "bot-1")).toBe(false);
-    expect(isManagedBotWorkspace("/srv/botfleet/data/groups/group-1", "bot-1")).toBe(false);
+    expect(isManagedBotWorkspace("/srv/botfleet/data/workspaces/bot-2", "bot-1", live)).toBe(false);
+    expect(isManagedBotWorkspace("/home/someone/projects/my-app", "bot-1", live)).toBe(false);
+    expect(isManagedBotWorkspace("/srv/botfleet/data/groups/group-1", "bot-1", live)).toBe(false);
+  });
+
+  it("refuses a workspace folder from ANOTHER host", () => {
+    // A Mac workspace path on this Linux host: the right shape, but the root
+    // is not a data root of this app on this host.
+    expect(isManagedBotWorkspace("/Users/jay/.botfleet/workspaces/bot-1", "bot-1", live)).toBe(false);
+  });
+});
+
+describe("Store task working folder: a pin that is not confirmed absent is preserved", () => {
+  beforeEach(() => {
+    rmSync(DATA_DIR, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    store?.flushBotsNow();
+    rmSync(DATA_DIR, { recursive: true, force: true });
+  });
+
+  it("preserves a pin whose folder cannot be entered, and says so", () => {
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    const live = mkdtempSync(join(tmpdir(), "botfleet-live-workspace-"));
+    // A parent that cannot be searched: the folder may well be there, and the
+    // run cannot read it. That is not an absence, so the pin stays.
+    const lockedParent = join(tmpdir(), "botfleet-locked-parent");
+    const lockedChild = join(lockedParent, "workspaces", bot.id);
+    mkdirSync(lockedChild, { recursive: true });
+    try {
+      store.pinTaskCwd(bot.id, task.threadId, lockedChild);
+      if (process.getuid?.() === 0) {
+        // root ignores the permission bits, so there is nothing to prove here.
+        expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(lockedChild);
+        return;
+      }
+      chmodSync(lockedParent, 0o000);
+      expect(store.pinTaskCwd(bot.id, task.threadId, live)).toBe(lockedChild);
+      expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(lockedChild);
+    } finally {
+      try {
+        chmodSync(lockedParent, 0o755);
+      } catch {
+        /* the parent may be unreadable already */
+      }
+      rmSync(lockedParent, { recursive: true, force: true });
+      rmSync(live, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the re-pin after a reload, with the thread and its history intact", () => {
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    const gone = join(formerRoot(), "workspaces", bot.id);
+    mkdirSync(gone, { recursive: true });
+    const live = mkdtempSync(join(tmpdir(), "botfleet-live-workspace-"));
+    try {
+      store.pinTaskCwd(bot.id, task.threadId, gone);
+      rmSync(gone, { recursive: true, force: true });
+      expect(store.pinTaskCwd(bot.id, task.threadId, live)).toBe(live);
+      store.flushBotsNow();
+
+      // A fresh store over the same data directory: the repaired pin is there,
+      // and the task is the same task.
+      const reloaded = new Store(selection);
+      expect(reloaded.taskByThread(bot.id, task.threadId)?.cwd).toBe(live);
+      expect(reloaded.taskByThread(bot.id, task.threadId)?.threadId).toBe(task.threadId);
+    } finally {
+      rmSync(live, { recursive: true, force: true });
+    }
   });
 });

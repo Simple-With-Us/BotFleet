@@ -1193,20 +1193,55 @@ function isExistingDirectory(dir: string): boolean {
 }
 
 /**
- * True when `dir` is a BotFleet-managed workspace folder for `botId`: the app
- * creates one per bot under its data directory as `workspaces/<botId>`.
+ * True when `dir` is CONFIRMED ABSENT - the stat failed with ENOENT, so the
+ * folder is not there at all.
  *
- * The bot id inside the path is what makes the folder authoritative - it says
- * WHICH bot the folder belonged to, so a re-pin can only ever put a task back
- * with its own bot, and only ever onto the live workspace of that same bot.
- * A folder that is not that shape is somebody's own folder (a project, a
- * group folder, a hand-picked working directory) and is never re-pointed: a
- * folder the operator chose is theirs to fix, not ours to guess at.
+ * A stat that fails for any other reason is not an absence: EACCES means the
+ * folder is there and cannot be entered, and ENOTDIR means the path exists
+ * and is not a folder. Neither may be re-pointed, because the pin is not
+ * broken - the operator's folder is there and the run needs to say so
+ * instead of silently moving the work somewhere else.
  */
-export function isManagedBotWorkspace(dir: string, botId: string): boolean {
+function isMissingDirectory(dir: string): boolean {
+  try {
+    statSync(dir).isDirectory();
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
+/**
+ * True when `dir` is a BotFleet-managed workspace folder for `botId` under a
+ * data root THIS host recognizes.
+ *
+ * Three things have to line up, and all three are checked:
+ *
+ * 1. The shape. The app creates one workspace per bot under its data
+ *    directory as `workspaces/<botId>`.
+ * 2. The bot. The bot id inside the path says WHICH bot the folder belonged
+ *    to, so a re-pin can only ever put a task back with its own bot, and
+ *    only ever onto the live workspace of that same bot.
+ * 3. The host. The root has to end with the same trailing segments as the
+ *    live data root, so a workspace from a FORMER deployment of this app (the
+ *    data root moved once) is recognized, while a folder from another host -
+ *    a Mac workspace path on this Linux host - is not.
+ *
+ * A folder that fails any of the three is somebody's own folder: a project,
+ * a group folder, a hand-picked working directory, or another machine's. It
+ * is never re-pointed. A folder the operator chose is theirs to fix, not
+ * ours to guess at.
+ */
+export function isManagedBotWorkspace(dir: string, botId: string, dataDir: string): boolean {
   const segments = dir.split(/[\\/]/).filter((segment) => segment !== "");
-  if (segments.length < 2) return false;
-  return segments[segments.length - 2] === "workspaces" && segments[segments.length - 1] === botId;
+  if (segments.length < 3) return false;
+  if (segments[segments.length - 2] !== "workspaces") return false;
+  if (segments[segments.length - 1] !== botId) return false;
+  const root = segments.slice(0, -2);
+  const liveSegments = dataDir.split(/[\\/]/).filter((segment) => segment !== "");
+  const tail = liveSegments.slice(-2);
+  if (tail.length === 0 || root.length < tail.length) return false;
+  return tail.every((segment, index) => root[root.length - tail.length + index] === segment);
 }
 
 export class Store {
@@ -3038,9 +3073,9 @@ export class Store {
       task.cwd &&
       fallbackCwd &&
       task.cwd !== fallbackCwd &&
-      !isExistingDirectory(task.cwd) &&
+      isMissingDirectory(task.cwd) &&
       isExistingDirectory(fallbackCwd) &&
-      isManagedBotWorkspace(task.cwd, bot.id)
+      isManagedBotWorkspace(task.cwd, bot.id, DATA_DIR)
     ) {
       console.warn(
         `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${task.cwd}, which no longer exists; re-pinning it to its own live workspace ${fallbackCwd}.`,

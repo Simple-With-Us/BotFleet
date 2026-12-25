@@ -275,7 +275,11 @@ export const CliWrapperDriver: ProviderDriver<CliWrapperConfig> = {
             stdio: ["pipe", "pipe", "pipe"],
           });
         } catch (err) {
-          const failure = describeSpawnFailure(err as NodeJS.ErrnoException, config.command);
+          const failure = describeSpawnFailure(
+            err as NodeJS.ErrnoException,
+            config.command,
+            turnInput.cwd ?? homedir(),
+          );
           emit({ ...base(), type: "runtime.error", ...failure });
           settle(false, "spawn_error");
           return { turnId, dispatched: false };
@@ -313,7 +317,11 @@ export const CliWrapperDriver: ProviderDriver<CliWrapperConfig> = {
         child.on("close", (code) => settle(code === 0));
 
         child.on("error", (err) => {
-          const failure = describeSpawnFailure(err as NodeJS.ErrnoException, config.command);
+          const failure = describeSpawnFailure(
+            err as NodeJS.ErrnoException,
+            config.command,
+            turnInput.cwd ?? homedir(),
+          );
           emit({ ...base(), type: "runtime.error", ...failure });
           settle(false, "spawn_error");
         });
