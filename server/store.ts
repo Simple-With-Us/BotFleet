@@ -3096,10 +3096,18 @@ export class Store {
     // An App task's own project folder is never moved: that folder is the
     // user's, and a missing one there is said out loud rather than papered
     // over (the spawn layer names the folder it could not enter).
+    // A task with a saved provider session keeps its pin. Moving the working
+    // folder under a live session would either break the resume or silently
+    // rebind the session to a different provider identity, and neither is
+    // this seat's call. So the pin stays and the run is told which folder is
+    // missing; recovering those chats needs the controlled design on BF-2912
+    // (keep the provider identity, or classify the inability out loud).
+    const hasSavedSession = Object.keys(task.resumeCursors ?? {}).length > 0;
     if (
       task.cwd &&
       fallbackCwd &&
       task.cwd !== fallbackCwd &&
+      !hasSavedSession &&
       isMissingDirectory(task.cwd) &&
       isExistingDirectory(fallbackCwd) &&
       // The destination is the CANONICAL workspace of this same bot, created

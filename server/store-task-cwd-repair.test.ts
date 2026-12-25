@@ -38,7 +38,16 @@ vi.hoisted(async () => {
 import { DATA_DIR } from "./config.ts";
 import type { ModelSelection } from "./contracts.ts";
 import { Store, isManagedBotWorkspace, knownDataRoots } from "./store.ts";
+import { describeSpawnFailure } from "./procs.ts";
 import { workspaceDir } from "./workspace.ts";
+
+
+/** Node's ENOENT, as the spawn layer sees it. */
+function enoent(): NodeJS.ErrnoException {
+  const error = new Error("spawn ENOENT") as NodeJS.ErrnoException;
+  error.code = "ENOENT";
+  return error;
+}
 
 const selection = (): ModelSelection => ({ instanceId: "claude", model: "claude-sonnet-4" });
 
@@ -153,6 +162,35 @@ describe("Store task working folder: a pin whose folder is gone is repaired", ()
         store.pinTaskCwd(bot.id, one.threadId, lookalike);
         expect(store.pinTaskCwd(bot.id, one.threadId, canonical)).toBe(lookalike);
       }
+    } finally {
+      rmSync(canonical, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the pin of a task that has a saved provider session", () => {
+    store = new Store(selection);
+    const bot = store.createBot();
+    const task = store.createTask(bot.id, "Active")!;
+    writeLegacyMapping([legacyRoot()]);
+    const canonical = workspaceDir(bot.id);
+    mkdirSync(canonical, { recursive: true });
+    const gone = join(legacyRoot(), "workspaces", bot.id);
+    try {
+      store.pinTaskCwd(bot.id, task.threadId, gone);
+      // A saved provider session: moving the working folder under it would
+      // break the resume or rebind the session to another identity, so the
+      // pin is held and the run is told which folder is missing.
+      store.taskByThread(bot.id, task.threadId)!.resumeCursors["claude"] = { cursor: "saved" };
+      expect(store.pinTaskCwd(bot.id, task.threadId, canonical)).toBe(gone);
+      expect(store.taskByThread(bot.id, task.threadId)?.cwd).toBe(gone);
+      // The held pin is still honest: the spawn layer names the folder that
+      // is missing, and does not claim the CLI is absent.
+      const held = store.taskByThread(bot.id, task.threadId)?.cwd;
+      expect(held).toBe(gone);
+      const failure = describeSpawnFailure(enoent(), "muse-code-acp", held);
+      expect(failure.message).toContain(gone);
+      expect(failure.message).not.toContain("isn't installed");
+      expect(failure.setup).toBe(false);
     } finally {
       rmSync(canonical, { recursive: true, force: true });
     }
