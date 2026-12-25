@@ -2188,7 +2188,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
           console.warn(`[claude] thread ${threadTag(threadId)}: the CLI process failed between turns (${e.message})`);
           return;
         }
-        emit({ ...base(threadId, currentTurnId()), type: "runtime.error", ...describeSpawnFailure(e, config.cli) });
+        emit({
+          ...base(threadId, currentTurnId()),
+          type: "runtime.error",
+          ...describeSpawnFailure(e, config.cli, cwd),
+        });
         settle(false, "spawn_error");
       });
 

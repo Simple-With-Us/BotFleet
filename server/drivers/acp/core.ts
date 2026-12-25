@@ -1240,7 +1240,11 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             stdio: ["pipe", "pipe", "pipe"],
           });
         } catch (error) {
-          const failure = describeSpawnFailure(error instanceof Error ? error : new Error(String(error)), config.cli);
+          const failure = describeSpawnFailure(
+            error instanceof Error ? error : new Error(String(error)),
+            config.cli,
+            cwd,
+          );
           return finishBeforeDispatch(false, "spawn_error", {
             message: failure.message,
             ...(failure.setup ? { setup: true } : {}),
@@ -2193,7 +2197,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         child.on("error", (e) => {
           if (state.settled || state.retrying || state.deadlineTerminating) return;
           if (pendingPromptWrite !== null) return settleUnconfirmedPrompt();
-          emit({ ...base(threadId, turnId), type: "runtime.error", ...describeSpawnFailure(e, config.cli) });
+          emit({ ...base(threadId, turnId), type: "runtime.error", ...describeSpawnFailure(e, config.cli, cwd) });
           settle(false, "spawn_error");
         });
         child.on("close", (code) => {

@@ -2,15 +2,16 @@
 // thread→instance binding and per-instance resume cursors — upstream's
 // ProviderSessionDirectory, recipe step 6: persist the binding from day
 // one). messages-<threadId>.json holds the folded transcript.
-import { existsSync, readFileSync, mkdirSync, rmSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, mkdirSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 
 import { isDelegationMessage } from "../shared/delegation-message.ts";
 import { botIsOff, parseFleetPowerSnapshot, type FleetPowerSnapshot } from "../shared/bot-power.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { peerAllowKey, type PeerAction } from "./peer-approval-key.ts";
-import { DATA_DIR } from "./config.ts";
+import { DATA_DIR, LEGACY_HOME_DATA_DIRS } from "./config.ts";
 import { rosterIsOnHold } from "./data-faults.ts";
 import * as mdb from "./message-db.ts";
 import type { JsonValue } from "./schema.ts";
@@ -1177,6 +1178,129 @@ class ThreadCache {
   has(threadId: string): boolean {
     return this.map.has(threadId);
   }
+}
+
+/**
+ * True when `dir` names a directory that exists right now. A pin is only
+ * repaired against a folder that is actually there, so a repair never moves
+ * a task onto a path that is missing too.
+ */
+function isExistingDirectory(dir: string): boolean {
+  try {
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when `dir` is CONFIRMED ABSENT - the stat failed with ENOENT, so the
+ * folder is not there at all.
+ *
+ * A stat that fails for any other reason is not an absence: EACCES and EPERM
+ * mean the folder is there and cannot be entered, ENOTDIR means the path
+ * exists and is not a folder, and EIO or an unavailable mount means the
+ * volume is not answering. None of those may be re-pointed, because the pin
+ * is not broken - the operator's folder is there and the run needs to say so
+ * instead of silently moving the work somewhere else.
+ */
+function isMissingDirectory(dir: string): boolean {
+  try {
+    statSync(dir).isDirectory();
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
+/**
+ * The data roots this host is KNOWN to have used: the live one, plus the
+ * former ones the deployment names in the persisted migration mapping
+ * (`data/legacy-data-roots.json`) or in `OMB_LEGACY_DATA_DIRS`.
+ *
+ * A former root is a former root only when the mapping says so. A path that
+ * merely LOOKS like a data root - a project folder called `workspaces`, a
+ * Mac data root on a Linux host - is not one, and is never treated as one.
+ */
+/** The persisted migration mapping is a list of former data roots, and it
+ *  is validated through a zod schema at the trust boundary like every other
+ *  config file read from disk: a malformed mapping must not be able to
+ *  influence which folders count as this host's own workspaces. */
+const LegacyDataRootsSchema = z.array(z.string());
+
+export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
+  const roots = new Set<string>();
+  const add = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (trimmed) roots.add(resolve(trimmed));
+  };
+  add(liveRoot);
+  // The app's own former home data dirs: `migrateLegacyHomeDir` renames one
+  // of these into DATA_DIR at boot, so a pin recorded before that rename
+  // names one of them as its root, and the repair has to recognize it.
+  for (const name of LEGACY_HOME_DATA_DIRS) add(join(homedir(), name));
+  // Split on newlines (and ";" , the Windows path-list separator) only: a
+  // ":" would cut a Windows root at its drive colon, so neither a bare colon
+  // nor the platform delimiter is a safe split for a list of paths.
+  for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/\r?\n|;/)) add(entry);
+  try {
+    const parsed = LegacyDataRootsSchema.safeParse(
+      JSON.parse(readFileSync(join(DATA_DIR, "legacy-data-roots.json"), "utf8")),
+    );
+    if (parsed.success) for (const entry of parsed.data) add(entry);
+  } catch {
+    // No mapping written: nothing is a former root, and nothing is repaired.
+  }
+  return [...roots];
+}
+
+/**
+ * True when `dir` is a BotFleet-managed workspace folder for `botId` under a
+ * data root THIS host recognizes.
+ *
+ * Three things have to line up, and all three are checked:
+ *
+ * 1. The shape. The app creates one workspace per bot under its data
+ *    directory as `workspaces/<botId>`.
+ * 2. The bot. The bot id inside the path says WHICH bot the folder belonged
+ *    to, so a re-pin can only ever put a task back with its own bot, and
+ *    only ever onto the live workspace of that same bot.
+ * 3. The host. The root must EXACTLY match a data root this host is known
+ *    to have used (the live one, or a former one named by the persisted
+ *    migration mapping), so a workspace from a FORMER deployment of this app
+ *    is recognized when that deployment recorded its old root, while a folder
+ *    from another host - a Mac workspace path on this Linux host - is not.
+ *
+ * A folder that fails any of the three is somebody's own folder: a project,
+ * a group folder, a hand-picked working directory, or another machine's. It
+ * is never re-pointed. A folder the operator chose is theirs to fix, not
+ * ours to guess at.
+ */
+export function isManagedBotWorkspace(dir: string, botId: string, dataRoots: readonly string[]): boolean {
+  // A pin the app recorded is an absolute path. A relative path is ambiguous:
+  // resolving it against whatever folder this process happens to run from
+  // could make it LOOK managed when it is not, so it is never provenance.
+  if (!isAbsolute(dir)) return false;
+  const segments = resolve(dir).split(/[\\/]+/).filter(Boolean);
+  return dataRoots.some((known) => {
+    const expected = join(resolve(known), "workspaces", botId).split(/[\\/]+/).filter(Boolean);
+    if (segments.length !== expected.length) return false;
+    // EXACT segment-by-segment match against `<known root>/workspaces/<botId>`.
+    // A suffix match is not provenance: `.../dataworkspaces/<botId>` shares a
+    // suffix with a managed workspace but is not under the data root. On
+    // case-insensitive volumes (Windows, default macOS) the same folder can
+    // be spelled with different case, so every segment but the last folds
+    // case there; the bot id itself always matches exactly, so a task can
+    // never be matched into another bot's folder by case alone.
+    const foldCase = process.platform === "win32" || process.platform === "darwin";
+    return expected.every((segment, i) =>
+      i === expected.length - 1
+        ? segment === segments[i]
+        : foldCase
+          ? segment.toLowerCase() === segments[i].toLowerCase()
+          : segment === segments[i],
+    );
+  });
 }
 
 export class Store {
@@ -2980,6 +3104,51 @@ export class Store {
     }
     if (task.cwd === undefined) {
       task.cwd = Object.keys(task.resumeCursors).length === 0 ? (bot.cwd ?? fallbackCwd ?? null) : null;
+      this.saveBots();
+      this.emit({ type: "bot", botId });
+    }
+    // A pin can outlive the folder it names. The app's data root moved once
+    // (the deployment under `apps/runtime/`), and every task pinned before
+    // the move kept the old path. The folder is gone, so every turn in that
+    // task spawned into a directory that does not exist — and Node reports
+    // that as ENOENT, the same code a missing CLI reports. The turn then
+    // said the CLI was not installed when it was installed and working, and
+    // the operator was sent to install software instead of to the folder
+    // that moved. So a pin whose folder is gone is re-pinned to the live
+    // workspace, and the task runs again.
+    //
+    // Only an AUTHORITATIVELY identified BotFleet workspace of THIS bot is
+    // re-pinned (see `isManagedBotWorkspace`): the bot id in the path says
+    // which bot it belonged to, and the target is that bot's live workspace
+    // on this host. A folder the operator chose - a project, a group folder,
+    // a hand-picked working directory - is never re-pointed, and a folder
+    // belonging to another bot is never re-pointed either, so a task can
+    // never end up running in another bot's workspace.
+    //
+    // An App task's own project folder is never moved: that folder is the
+    // user's, and a missing one there is said out loud rather than papered
+    // over (the spawn layer names the folder it could not enter).
+    if (
+      task.cwd &&
+      fallbackCwd &&
+      // A task with a live provider session is never moved: engines key
+      // their sessions to the folder they started in, so re-pointing the
+      // pin would make the next turn try to resume under a folder that
+      // never held the session. The spawn layer names the missing folder
+      // for those tasks instead.
+      Object.keys(task.resumeCursors).length === 0 &&
+      task.cwd !== fallbackCwd &&
+      isMissingDirectory(task.cwd) &&
+      isExistingDirectory(fallbackCwd) &&
+      // The destination is the CANONICAL workspace of this same bot, created
+      // by ensureWorkspace - never an arbitrary folder that happens to exist.
+      resolve(fallbackCwd) === resolve(workspaceDir(bot.id)) &&
+      isManagedBotWorkspace(task.cwd, bot.id, knownDataRoots())
+    ) {
+      console.warn(
+        `[store] task ${task.threadId} of bot ${bot.id} was pinned to ${task.cwd}, which no longer exists; re-pinning it to its own live workspace ${fallbackCwd}.`,
+      );
+      task.cwd = fallbackCwd;
       this.saveBots();
       this.emit({ type: "bot", botId });
     }

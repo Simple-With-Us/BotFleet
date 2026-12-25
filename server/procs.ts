@@ -15,6 +15,7 @@ import {
   type ExecFileOptions,
   type SpawnOptions,
 } from "node:child_process";
+import { statSync } from "node:fs";
 
 /** How long a driver may answer a timed-out `--version` (or sign-in) probe
  * with the last answer a REAL probe returned.  Matches the registry's
@@ -438,12 +439,72 @@ export function logProbeFailure(
  * reads as a crash. On a CLI spawn the common codes mean exactly one thing
  * each, and both are setup problems the user can fix, so say which. The
  * `setup` flag lets the UI offer "Install" instead of a "Retry" that is
- * guaranteed to fail the same way. */
+ * guaranteed to fail the same way.
+ *
+ * ENOENT is NOT only a missing binary. `spawn` reports ENOENT for a `cwd`
+ * that does not exist either, and the errno alone cannot tell the two
+ * apart: it names neither the file nor the directory. A turn whose pinned
+ * working folder was moved out from under it used to be reported as
+ * "`grok` isn't installed, or isn't on this app's PATH" — a false statement
+ * about a CLI that was installed and working, and one that sends the reader
+ * to install software instead of to the folder that moved. So the diagnosis
+ * takes the cwd and checks it, and names a missing cwd as the missing cwd. */
 type SpawnFailure = { message: string; setup: boolean };
 
-export function describeSpawnFailure(err: NodeJS.ErrnoException, cli: string): SpawnFailure {
-  if (err.code === "ENOENT")
+/**
+ * How a working folder kept a child process from starting.
+ *
+ * - "absent"          the folder is not there at all (ENOENT).
+ * - "unreadable"      the folder may well be there, but it cannot be read or
+ *                     entered (EACCES, EPERM, EIO, an unavailable mount).
+ * - "not_a_directory" the path exists and is not a folder (ENOTDIR).
+ *
+ * They are different faults with different remedies, so they are named
+ * differently: only "absent" is a folder that moved.
+ */
+export type WorkingFolderFault = "absent" | "unreadable" | "not_a_directory";
+
+/** The working folder a spawn could not enter, and why, or null when it is usable. */
+export function workingFolderFault(dir: string | null | undefined): { dir: string; fault: WorkingFolderFault } | null {
+  if (!dir) return null;
+  try {
+    return statSync(dir).isDirectory() ? null : { dir, fault: "not_a_directory" };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return { dir, fault: code === "ENOENT" ? "absent" : "unreadable" };
+  }
+}
+
+/** The working folder a spawn could not enter, or null when it is usable. */
+export function missingWorkingFolder(dir: string | null | undefined): string | null {
+  return workingFolderFault(dir)?.dir ?? null;
+}
+
+export function describeSpawnFailure(
+  err: NodeJS.ErrnoException,
+  cli: string,
+  cwd?: string | null,
+): SpawnFailure {
+  if (err.code === "ENOENT") {
+    const fault = workingFolderFault(cwd);
+    if (fault) {
+      // The folder is named, and the CLI is NOT claimed to be installed: the
+      // errno cannot tell the two apart, and the folder is what was checked.
+      // Not a setup problem either way - an "Install" prompt would fail the
+      // same way, and the fix is a folder, not software.
+      const what =
+        fault.fault === "absent"
+          ? "no longer exists"
+          : fault.fault === "unreadable"
+            ? "could not be read"
+            : "is not a folder";
+      return {
+        message: `The working folder \`${fault.dir}\` ${what}, so \`${cli}\` could not start`,
+        setup: false,
+      };
+    }
     return { message: `\`${cli}\` isn't installed, or isn't on this app's PATH`, setup: true };
+  }
   if (err.code === "EACCES" || err.code === "EPERM")
     return { message: `\`${cli}\` isn't executable — check its file permissions`, setup: true };
   return { message: `spawn failed: ${err.message}`, setup: false };
