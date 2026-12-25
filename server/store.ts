@@ -3,7 +3,8 @@
 // ProviderSessionDirectory, recipe step 6: persist the binding from day
 // one). messages-<threadId>.json holds the folded transcript.
 import { existsSync, readFileSync, mkdirSync, rmSync, statSync, unlinkSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 
 import { isDelegationMessage } from "../shared/delegation-message.ts";
@@ -11,7 +12,7 @@ import { botIsOff, parseFleetPowerSnapshot, type FleetPowerSnapshot } from "../s
 import { writeFileAtomic } from "./atomic.ts";
 import { canonicalTrustedPath, landsInCredentialDir } from "./bot-cwd.ts";
 import { peerAllowKey, type PeerAction } from "./peer-approval-key.ts";
-import { DATA_DIR } from "./config.ts";
+import { DATA_DIR, LEGACY_HOME_DATA_DIRS } from "./config.ts";
 import { rosterIsOnHold } from "./data-faults.ts";
 import * as mdb from "./message-db.ts";
 import type { JsonValue } from "./schema.ts";
@@ -1234,7 +1235,14 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
     if (trimmed) roots.add(resolve(trimmed));
   };
   add(liveRoot);
-  for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/[:\n]/)) add(entry);
+  // The app's own former home data dirs: `migrateLegacyHomeDir` renames one
+  // of these into DATA_DIR at boot, so a pin recorded before that rename
+  // names one of them as its root, and the repair has to recognize it.
+  for (const name of LEGACY_HOME_DATA_DIRS) add(join(homedir(), name));
+  // Split on newlines (and ";" , the Windows path-list separator) only: a
+  // ":" would cut a Windows root at its drive colon, so neither a bare colon
+  // nor the platform delimiter is a safe split for a list of paths.
+  for (const entry of (process.env.OMB_LEGACY_DATA_DIRS ?? "").split(/\r?\n|;/)) add(entry);
   try {
     // The mapping is untrusted input: it names the paths this host will
     // treat as its own, so it is parsed with a schema and only a parsed
@@ -1270,8 +1278,13 @@ export function knownDataRoots(liveRoot: string = DATA_DIR): string[] {
  * ours to guess at.
  */
 export function isManagedBotWorkspace(dir: string, botId: string, dataRoots: readonly string[]): boolean {
+  // A pin the app recorded is an absolute path. A relative path is ambiguous:
+  // resolving it against whatever folder this process happens to run from
+  // could make it LOOK managed when it is not, so it is never provenance.
+  if (!isAbsolute(dir)) return false;
   const normalized = resolve(dir);
-  const suffix = join("workspaces", botId);
+  const separator = normalized.includes("\\") && !normalized.includes("/") ? "\\" : "/";
+  const suffix = `${separator}workspaces${separator}${botId}`;
   if (!normalized.endsWith(suffix)) return false;
   const root = normalized.slice(0, normalized.length - suffix.length).replace(/[\\/]+$/, "");
   if (root === "") return false;

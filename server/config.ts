@@ -1819,7 +1819,7 @@ export function summarizeToolCallsEnabled(cfg: AppConfig): boolean {
 // same trim-and-blank rule the desktop app does (electron/app-paths.mjs), so both processes
 // resolve one directory.
 export const DATA_DIR = dataDir();
-const LEGACY_HOME_DATA_DIRS = [".openmausbot", ".opengrokbot"] as const;
+export const LEGACY_HOME_DATA_DIRS = [".openmausbot", ".opengrokbot"] as const;
 export const EVENTS_DIR = join(DATA_DIR, "events");
 export const NATIVE_DIR = join(DATA_DIR, "native");
 /** Full tool inputs and outputs, and injected context text, per thread —
