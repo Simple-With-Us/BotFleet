@@ -18,6 +18,11 @@ import * as mdb from "./message-db.ts";
 import type { JsonValue } from "./schema.ts";
 import { interpretRecordList, loadGuarded, logRefusedSave } from "./store-guard.ts";
 import { workspaceDir } from "./workspace.ts";
+import {
+  consumeContextRebuild as spendContextRebuildEntry,
+  cursorWriteIsCurrent,
+  requestContextRebuild as issueContextRebuildEntry,
+} from "./turn-context.ts";
 import { newId, type CloudBackend, type ModelSelection, type ThreadId, type TurnBillingMode } from "./contracts.ts";
 import type { StoredMcpServer } from "./mcp-registry.ts";
 import { pickBotName } from "./names.ts";
@@ -30,6 +35,7 @@ import type { BotVoices } from "../shared/bot-voice.ts";
 import type { SignInRequestCardData } from "../shared/sign-in-request.ts";
 import type { ConnectorToolGrant } from "../shared/connector-tools.ts";
 import type { RoutineRequestCardData } from "../shared/routine-request.ts";
+import type { ContextBudgetKind, ContextPolicy } from "../shared/bot-profile.ts";
 import { interruptedHelper, type HelperTranscript } from "../shared/helpers.ts";
 import type { ToolKind } from "../shared/tool-activity.ts";
 import type { ContextInjectionRef } from "../shared/context-injection.ts";
@@ -808,6 +814,47 @@ export interface BotRecord {
    * (cached and rolled forward), falling back to the extractive note on
    * error.  Absent or false is the extractive default. */
   historySummaryModel?: boolean;
+  /** Context compaction method (BF-2444): "hybrid" (default, keeps recent
+   * complete exchanges verbatim and summarizes older turns), "summarize",
+   * or "cutoff". */
+  contextPolicy?: ContextPolicy;
+  /** How the per-bot context budget is measured: "off" (unbounded),
+   * "exchanges" (complete prompt/reply exchanges), or "tokens". */
+  contextBudgetKind?: ContextBudgetKind;
+  /** Numeric limit for `contextBudgetKind` (exchange count or token cap). */
+  contextBudgetValue?: number;
+  /** Reversible manual or rolling compaction watermark + summary for the
+   * active thread; clearing it restores full retained history replay without
+   * mutating stored messages. */
+  contextSummary?: {
+    threadId: string;
+    /** The summary note.  Absent under the cutoff policy, which persists
+     * coverage without a note:  replay drops the covered prefix and
+     * presents the omission marker instead of a summary. */
+    text?: string;
+    coveredMessages: number;
+    /** Provenance of the covered prefix:  the covered messages' ids and
+     * a fingerprint of their (id, text) pairs, recorded when the
+     * compaction ran.  The dispatch applies the watermark only when the
+     * active replay prefix still matches both — a branch switch, an
+     * edit to a covered message, or a replay exclusion that removes a
+     * covered message invalidates it, and the note is not applied
+     * either.  Absent on summaries persisted before provenance was
+     * recorded; those are not applied. */
+    coveredMessageIds?: string[];
+    coveredPrefixHash?: string;
+    method: ContextPolicy;
+    updatedAt: number;
+    manual: boolean;
+  };
+  /** Staged manual compaction requested while the bot is busy; applied at
+   * the next safe turn settle boundary. */
+  pendingManualCompaction?: boolean;
+  /** The conversation a staged manual compaction was requested on,
+   * recorded with the request:  the bot may be showing a different
+   * conversation when the staged request settles, and the compaction
+   * applies to the conversation it was pressed on. */
+  pendingManualCompactionThreadId?: string;
   /** Speak this bot's replies aloud as they settle, without being asked.
    * Off by default: a hosted voice costs money per character, so speaking
    * is something you turn on, never something that happens to you. */
@@ -828,6 +875,28 @@ export interface BotRecord {
    * provider sessions still hold the abandoned branch, so the next turn
    * must start fresh (drop cursors) and replay the surviving path. */
   rewound?: boolean;
+  /** The threads whose engine sessions must rebuild once before
+   * resuming, each named with the revision of the request that marked
+   * it: a request lands when a compaction takes effect on the thread
+   * (directly or when a staged request settles) and when one is
+   * reverted — a live session still holds the pre-compaction history,
+   * or lacks the history a revert restored, so the next turn on the
+   * thread starts fresh and replays under the new state, exactly as
+   * after a rewind.  The dispatch that performs the rebuild spends
+   * exactly the revision it captured, so a compact or a revert that
+   * lands after the dispatch began — or one naming another thread —
+   * leaves the rebuild it owes untouched, and a repeated request
+   * supersedes rather than erases.  Requesting the rebuild is also
+   * what invalidates the thread's stored cursors (Store
+   * .requestContextRebuild), so no engine — the one that rebuilds, a
+   * retry of it, or a sibling — can resume a session built under the
+   * old state, while cursors a rebuilt session saves afterwards stand.
+   * See requestContextRebuild / consumeContextRebuild in
+   * turn-context.ts. */
+  contextRebuilds?: Record<string, number>;
+  /** Issues contextRebuilds revisions; only ever increases, so a spend
+   * can tell the request it captured from a newer one. */
+  contextRebuildSeq?: number;
   pinned?: boolean;
   hidden?: boolean;
   /** The bot's On/Off switch (shared/bot-power.ts).  Absent or false = on.
@@ -3087,7 +3156,7 @@ export class Store {
     this.dropResumeCursor(botId, instanceId, threadId, (saved) => saved === cursor);
   }
 
-  setResumeCursor(botId: string, instanceId: string, cursor: unknown, threadId?: string) {
+  setResumeCursor(botId: string, instanceId: string, cursor: unknown, threadId?: string, originRebuildSeq?: number) {
     // An undefined/null cursor deletes the continuation unconditionally.
     if (cursor === undefined || cursor === null) {
       this.dropResumeCursor(botId, instanceId, threadId);
@@ -3095,6 +3164,15 @@ export class Store {
     }
     const bot = this.bot(botId);
     if (!bot) return;
+    // A write that names the rebuild sequence its session originated
+    // under is refused once a newer rebuild has been requested: the
+    // session was built under the superseded history state, and its
+    // start event arriving after the invalidation (a delayed
+    // session.started) must not resurrect the cursor the rebuild
+    // request already dropped — a retry would resume the very session
+    // the rebuild replaced.  Writes that name no origin keep the
+    // unconditional behavior they have always had.
+    if (originRebuildSeq !== undefined && !cursorWriteIsCurrent(bot, originRebuildSeq)) return;
     // the cursor belongs to the task that produced it, not to the bot
     const task = threadId ? this.taskByThread(botId, threadId) : this.activeTask(botId);
     if (task) task.resumeCursors[instanceId] = cursor;
@@ -3128,6 +3206,48 @@ export class Store {
     // window — the next turn would otherwise resume the rejected thread.
     this.flushBotsNow();
     this.emit({ type: "bot", botId });
+  }
+
+  /** Record that a compaction took effect on `threadId` (or a summary on
+   *  it was reverted): the thread's engine sessions must rebuild before
+   *  they may resume, and every cursor the thread's task already holds is
+   *  invalidated — all instances, the task's own map and, when the thread
+   *  is the one visible in chat, the bot's legacy mirror.  Invalidating
+   *  here, at request time rather than when the rebuild is spent, is what
+   *  closes the stale-resume window: a rebuild whose session never
+   *  reports a replacement cursor leaves nothing behind to resume, on
+   *  the rebuilding engine or on any sibling.  Cursors saved after this
+   *  call belong to sessions built under the new state and are never
+   *  touched by it.  Returns the rebuild revision the request issued. */
+  requestContextRebuild(botId: string, threadId: string): number | undefined {
+    const bot = this.bot(botId);
+    if (!bot) return undefined;
+    const revision = issueContextRebuildEntry(bot, threadId);
+    const task = this.taskByThread(botId, threadId);
+    if (task) task.resumeCursors = {};
+    if (bot.threadId === threadId) bot.resumeCursors = {};
+    this.saveBots();
+    // The invalidation must survive a restart in the roster debounce
+    // window — the next turn would otherwise resume the rejected history.
+    this.flushBotsNow();
+    this.emit({ type: "bot", botId });
+    return revision;
+  }
+
+  /** Spend the rebuild revision a dispatch captured for `threadId`.
+   *  Only the matching revision spends: a compact or a clear that landed
+   *  after the dispatch began issued a newer revision, and that rebuild
+   *  is still owed.  No cursors are touched here — the rebuilt session's
+   *  own cursor, saved when it started, is the one the next turn must
+   *  resume, and clearing maps at spend time was what let a retry fall
+   *  back to whatever the task still held. */
+  consumeContextRebuild(botId: string, threadId: string, revision: number): boolean {
+    const bot = this.bot(botId);
+    if (!bot) return false;
+    if (!spendContextRebuildEntry(bot, threadId, revision)) return false;
+    this.saveBots();
+    this.emit({ type: "bot", botId });
+    return true;
   }
 
   /** Record which instance just took a turn on this task. Called at

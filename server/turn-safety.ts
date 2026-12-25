@@ -37,6 +37,14 @@ export interface ActiveTurnOwner {
   routineRunId?: string;
   driverLaunchStarted?: boolean;
   stoppedBeforeLaunch?: boolean;
+  /** The bot's context-rebuild sequence as it stood when this turn was
+   * claimed — the history state its sessions are built under.  A
+   * session.started that resolves to this owner names it as the cursor
+   * write's origin, so a rebuild requested after the claim (a compact
+   * or a revert landing mid-turn) makes the turn's delayed cursor
+   * writes stale instead of letting them resurrect what the rebuild
+   * invalidated. */
+  contextRebuildSeq?: number;
   /** Set when a settings change took away a provider this dispatch holds or
    * could reach.  A dispatch that has not reached its provider yet has no
    * session to interrupt, so its own pre-dispatch checks must see this and

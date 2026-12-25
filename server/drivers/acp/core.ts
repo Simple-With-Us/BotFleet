@@ -2605,6 +2605,18 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               // session.started is the only place the resume cursor is recorded,
               // so a rejected setting must not orphan a session we just created.
               emitSessionStarted();
+              if (openedNewSession && sessionId) {
+                // The configuration failed before the first prompt, so a
+                // session this turn created is still empty.  Leaving its
+                // freshly recorded cursor in place would let the next turn
+                // resume that empty session and silently drop the history
+                // this turn owed it; invalidate the cursor so the replay
+                // stays owed — the same trade the prompt-ceiling refusal
+                // below makes.  A session this turn only loaded is not
+                // touched: it holds real history and is not this turn's
+                // to drop.
+                emit({ ...base(threadId, turnId), type: "session.invalidated", sessionId, reason: "configuration_failed" });
+              }
               throw error;
             }
             emitSessionStarted();
@@ -2897,6 +2909,16 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                 if (compressionPending || (retry.compressionAnnounced && !retry.compressionSettled)) {
                   retry.compressionSettled = true;
                   announceCompression("not sent: prompt too large", 0, refusal.message);
+                }
+                if (openedNewSession && sessionStarted && sessionId) {
+                  // session.started already recorded this brand-new
+                  // session's resume cursor, but the prompt was refused
+                  // before anything was sent, so the session is empty.
+                  // Leaving the cursor in place would let the next turn
+                  // resume that empty session and silently drop the
+                  // history this turn owed it; invalidate the cursor so
+                  // the replay stays owed.
+                  emit({ ...base(threadId, turnId), type: "session.invalidated", sessionId, reason: "prompt_too_large" });
                 }
                 // Last resort: protected text alone is far past the budget.  Say
                 // so in the transcript instead of sending a prompt that size.

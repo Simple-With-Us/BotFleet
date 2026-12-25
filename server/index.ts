@@ -209,7 +209,15 @@ import { ThreadWedgeGuard, type ThreadWedgeFailureInput } from "./thread-wedge-g
 import { effectiveFallbackTiers } from "./model-fallback.ts";
 import { resolvePlaybookInstall } from "./playbook-install.ts";
 import { spendCeilingDecision } from "./rolling-spend.ts";
-import { effectiveToolRounds, toolBudgetPrompt, type DispatchHold, type MaxHistoryTurns, maxHistoryTurnsSchema } from "../shared/bot-profile.ts";
+import {
+  MAX_HISTORY_TURNS,
+  effectiveToolRounds,
+  toolBudgetPrompt,
+  type DispatchHold,
+  type MaxHistoryTurns,
+  maxHistoryTurnsSchema,
+} from "../shared/bot-profile.ts";
+import { buildExtractiveHistoryNote } from "./drivers/acp/prompt-budget.ts";
 import { groupTurnCwd } from "./room-cwd.ts";
 import {
   activeTurnWorktreeLeases,
@@ -606,7 +614,7 @@ import { deterministicSpokenText, summarizeForVoiceDetailed, voiceSummaryWorthSt
 import { isWrittenScript, MessageAudio, type SummarizedSpeech } from "./tts/message-audio.ts";
 import { narrateTool, toUtterances } from "./tts/speech-text.ts";
 import { fitListToBudget, serializedPreview } from "./serialized-preview.ts";
-import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, ROOM_REPLY_PREFIX } from "./turn-context.ts";
+import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, pendingContextRebuild, planBotCompaction, resolveBotCompactionSettings, ROOM_REPLY_PREFIX, validateCompactionCoverage } from "./turn-context.ts";
 import { TurnWatchdog } from "./turn-watchdog.ts";
 import {
   ensureWorkspace,
@@ -3573,6 +3581,58 @@ const botMcpServersBodySchema = z
   })
   .strict();
 
+type BotRecordForCompaction = NonNullable<ReturnType<typeof store.bot>>;
+
+function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
+  // The whole decision — which conversation, what its settled
+  // transcript drops, the note, the coverage — is planBotCompaction's
+  // (server/turn-context.ts), so the endpoint, the staged settle
+  // sites, and the tests all run the same function.  This performs
+  // the plan's effects against the store.
+  const plan = planBotCompaction({
+    bot,
+    manual,
+    activeMessages: (threadId) => store.activePath(threadId),
+    buildNote: buildExtractiveHistoryNote,
+    now: Date.now(),
+  });
+  if (!plan.compacted || !plan.summary) {
+    if (bot.pendingManualCompaction) {
+      const cleared = store.patchBot(bot.id, {
+        pendingManualCompaction: undefined,
+        pendingManualCompactionThreadId: undefined,
+      });
+      if (cleared) broadcast({ kind: "bot", bot: wireBot(cleared) });
+    }
+    return { compacted: false };
+  }
+  const updated = store.patchBot(bot.id, {
+    contextSummary: plan.summary,
+    pendingManualCompaction: undefined,
+    pendingManualCompactionThreadId: undefined,
+  });
+  // The compaction takes effect with this write — directly or as a
+  // staged request settling — so every live session on the thread is
+  // stale from here:  requesting the rebuild invalidates the thread's
+  // stored cursors, so the next turn rebuilds instead of resuming, and
+  // a retry whose rebuilt session never reported a replacement cursor
+  // has nothing stale left to resume.
+  store.requestContextRebuild(bot.id, plan.targetThreadId);
+  // The displaced thread's sessions are stale the same way: they were
+  // built under a summary this write just replaced, so the history
+  // they hold is no longer the history a replay would build — the
+  // watermark is gone, and a fresh engine replays the full retained
+  // history.  Requesting its rebuild invalidates the cursors its task
+  // saved under the displaced summary, so no engine resumes the
+  // compacted history while another replays it whole.
+  if (plan.displacedSummaryThreadId !== undefined) {
+    store.requestContextRebuild(bot.id, plan.displacedSummaryThreadId);
+  }
+  const settledBot = store.bot(bot.id) ?? updated;
+  if (settledBot) broadcast({ kind: "bot", bot: wireBot(settledBot) });
+  return { compacted: true };
+}
+
 const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
   // `ownMcpServers` never goes out on the wire:  a server's env and header
   // values are its credentials, and a bot frame reaches every client and
@@ -3590,6 +3650,8 @@ const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
     supportsScopedReplies: !placementRollbackReadOnly,
     avatarUrl: rest.avatarUrl ?? null,
     voices: rest.voices ?? null,
+    contextSummary: rest.contextSummary ?? null,
+    pendingManualCompaction: rest.pendingManualCompaction ?? null,
     // Which cloud computer this bot really uses, after the workspace default
     // fills in for a bot that was never pinned.  `cloudBackend` stays the raw
     // stored value: the desktop compares it with the workspace default to say
@@ -4350,6 +4412,13 @@ async function interruptBotThread(
       }
       await instance.adapter.interruptTurn(threadId);
     }
+    // A stop ends the turn without a settle or a dispatch failure, so the
+    // staged manual compaction is released here;  the settle and failure
+    // paths re-check the flag and find it already cleared.
+    const stoppedForCompact = store.bot(bot.id);
+    if (stoppedForCompact?.pendingManualCompaction) {
+      applyBotCompaction(stoppedForCompact, true);
+    }
     return { ok: true, stopped: true, refused: false, cancelledRuns };
   } catch (error) {
     console.error(`scoped interrupt failed for thread ${threadId}:`, error);
@@ -4402,6 +4471,12 @@ async function interruptBot(bot: BotRecord): Promise<InterruptBotOutcome> {
   if (liveOutcome.refused) refused = true;
   closeOpenApprovals(liveThreadId);
   if (liveThreadId !== bot.threadId) closeOpenApprovals(bot.threadId);
+  if (stopped) {
+    const stoppedForCompact = store.bot(bot.id);
+    if (stoppedForCompact?.pendingManualCompaction) {
+      applyBotCompaction(stoppedForCompact, true);
+    }
+  }
   return { ok: true, stopped, refused, cancelledRuns: cancelledRunCount };
 }
 
@@ -5889,7 +5964,14 @@ bus.subscribe((event: RuntimeEvent) => {
         childSessionIds.note(event.threadId, event.providerInstanceId, event.sessionId, event.turnId);
       }
       if (bot && event.sessionId && event.providerInstanceId) {
-        store.setResumeCursor(bot.id, event.providerInstanceId, event.sessionId, event.threadId);
+        // The write names the rebuild sequence the originating turn was
+        // claimed under: a compact or a revert that landed after the
+        // claim superseded the history this session was built under,
+        // and its delayed start must not resurrect the cursor that
+        // request invalidated.  An event no live owner answers for
+        // names no origin and keeps the unconditional write.
+        const origin = activeTurnOwners.forEvent(event.threadId, event.providerInstanceId);
+        store.setResumeCursor(bot.id, event.providerInstanceId, event.sessionId, event.threadId, origin?.contextRebuildSeq);
       }
       break;
     case "session.invalidated":
@@ -6930,6 +7012,10 @@ bus.subscribe((event: RuntimeEvent) => {
         // settled → idle; a setup failure already marked it dead, keep that
         if (store.bot(bot.id)?.activity !== "dead") store.setActivity(bot.id, "idle");
         store.patchBot(bot.id, { unread: true, inflightThreadId: undefined });
+        const settledForCompact = store.bot(bot.id);
+        if (settledForCompact?.pendingManualCompaction) {
+          applyBotCompaction(settledForCompact, true);
+        }
         if (!group && fallbackPick && fallbackLabel && fallbackUserMessage && typeof fallbackUserMessage.text === "string") {
           void launchFallbackTurn({
             botId: bot.id,
@@ -8042,16 +8128,28 @@ async function startTurn(
   const skipTranscript = new Set<string>([userMessage.id, ...(opts?.excludeMessageIds ?? [])]);
   const activeMessages = replayPath(store.messagesFor(threadId), store.activeLeaf(threadId));
   const quoteFor = branchReplyContext(activeMessages);
-  let transcript = activeMessages
+  const mappedEntries = activeMessages
     .filter((m) => m.kind === "text" && m.text && !m.command && !skipTranscript.has(m.id))
-    .slice(-40)
     .map((m) => ({
+      id: m.id,
+      rawText: m.text ?? "",
       role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
       text: transcriptText(m, quoteFor(m), cfg.profile?.name?.trim() || "User"),
     }));
+  const mappedTranscript = mappedEntries.map(({ role, text }) => ({ role, text }));
+  // The replay window keeps only the newest 40 turns for the views that
+  // consume the transcript directly (fresh-engine detection, native
+  // session history).  The payload builders instead receive the full
+  // path and apply the window themselves, after the compaction slice
+  // and the summary watermark:  windowing first would discard a stored
+  // summary's covered prefix before the budget ever saw it, and the
+  // summary (and its note) would silently vanish from the payload.
+  let transcript = mappedTranscript.slice(-40);
+  let builderTranscript = mappedTranscript;
   if (opts?.ephemeralDispatch) {
     store.setResumeCursor(bot.id, selection.instanceId, undefined, threadId);
     transcript = [];
+    builderTranscript = [];
   }
 
   // After a rewind (edit / branch switch) the provider's native session
@@ -8070,6 +8168,18 @@ async function startTurn(
     opts?.ephemeralDispatch === true ||
     (!rewound &&
       engineIsFresh({ instanceId, lastInstanceId: task.lastInstanceId, resumeCursors: task.resumeCursors, transcript }));
+  // A compaction that took effect (or was reverted) since this thread's
+  // sessions were built leaves them holding the wrong history — the
+  // pre-compaction exchanges, or a replay missing what a revert
+  // restored.  The next turn rebuilds once, exactly as after a rewind:
+  // fresh replay, no cursor.  The dispatch captures the pending rebuild
+  // revision here and spends exactly that revision below, beside the
+  // rewind's, only once the turn is actually dispatched — a compact or
+  // a clear that lands in between issues a newer revision, and that
+  // rebuild survives this turn's spend.
+  const contextRebuildRevision =
+    !opts?.ephemeralDispatch && threadId === bot.threadId ? pendingContextRebuild(bot, threadId) : undefined;
+  const contextRebuild = contextRebuildRevision !== undefined;
   // The message with a reply's framing and quoted excerpt, and the turn the
   // model actually gets: the comments ride with the message, the quotes as
   // data inside a records block and the notes as the person's own words
@@ -8082,13 +8192,29 @@ async function startTurn(
     cfg.profile?.name?.trim() || "User",
     opts?.fileComments,
   );
+  const compaction = resolveBotCompactionSettings(bot);
+  // A stored summary's watermark binds to the exact prefix it covered:
+  // it is applied — note and count together — only when the covered
+  // message ids and their current texts still match this replay's
+  // leading messages (post-exclusion).  A branch switch, an edit to a
+  // covered message, or an exclusion that removes one leaves the
+  // watermark unapplied, so one branch's summary can never replace
+  // another branch's own exchanges.
+  const activeSummary = bot.contextSummary?.threadId === threadId ? bot.contextSummary : undefined;
+  const activeSummaryCovered = activeSummary
+    ? validateCompactionCoverage(
+        activeSummary,
+        mappedEntries.map(({ id, rawText }) => ({ id, text: rawText })),
+      )
+    : undefined;
+  const activeSummaryNote = activeSummaryCovered !== undefined ? activeSummary?.text : undefined;
   // A command is written bare, so the conversation is never replayed in front
   // of it.  Whether the native session continues is decided the same way.
   const { turnText, resume } = opts?.command ? { turnText: text, resume: !rewound && !fresh } : buildTurnContext({
     text: turnBase,
-    transcript,
+    transcript: builderTranscript,
     rewound,
-    fresh,
+    fresh: fresh || contextRebuild,
     // Every chat-completions driver (minimax, openai-compat, grok) rebuilds
     // its own message history from `turnInput.transcript` each round, same
     // as a CLI driver replaying its own native session — so inlining the
@@ -8096,9 +8222,20 @@ async function startTurn(
     // capability rather than a driverKind string so a new chat-completions
     // driver gets this for free by declaring it.
     replaysNatively: instance.adapter.capabilities.replaysTranscript === true,
+    keepExchanges: compaction.keepExchanges,
+    contextPolicy: compaction.contextPolicy,
+    summaryNote: activeSummaryNote,
+    summaryCoveredMessages: activeSummaryCovered,
+    windowMessages: 40,
   });
   const driverTranscript = instance.adapter.capabilities.replaysTranscript === true
-    ? boundNativeTranscript(transcript)
+    ? boundNativeTranscript(builderTranscript, {
+        keepExchanges: compaction.keepExchanges,
+        policy: compaction.contextPolicy,
+        summaryNote: activeSummaryNote,
+        summaryCoveredMessages: activeSummaryCovered,
+        windowMessages: 40,
+      })
     : transcript;
 
   // When a native cursor is attached, also carry the rebuild the driver would
@@ -8108,10 +8245,15 @@ async function startTurn(
   const recoveryText = resume && !opts?.command
     ? buildTurnContext({
         text: turnBase,
-        transcript,
+        transcript: builderTranscript,
         rewound: false,
         fresh: true,
         replaysNatively: instance.adapter.capabilities.replaysTranscript === true,
+        keepExchanges: compaction.keepExchanges,
+        contextPolicy: compaction.contextPolicy,
+        summaryNote: activeSummaryNote,
+        summaryCoveredMessages: activeSummaryCovered,
+        windowMessages: 40,
       }).turnText
     : undefined;
 
@@ -8166,6 +8308,9 @@ async function startTurn(
     computerInputs: turnComputerInputs(bot, opts?.runOn),
     automationSource: opts?.automationSource,
     routineRunId: opts?.routineRunId,
+    // The history state this turn's sessions are built under, stamped
+    // for the cursor writes their session.started events will make.
+    contextRebuildSeq: bot.contextRebuildSeq ?? 0,
   });
   turnUsage.delete(threadId);
   turnStats.begin(threadId);
@@ -8807,9 +8952,26 @@ async function startTurn(
         historySummaryModel?: true;
       }
       const historySettings: HistoryTurnSettings = {};
-      const savedMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
-      if (savedMaxHistoryTurns.success) historySettings.maxHistoryTurns = savedMaxHistoryTurns.data;
-      if (bot.historySummaryModel === true) historySettings.historySummaryModel = true;
+      if (compaction.keepExchanges !== undefined) {
+        // The resolved budget leads:  a saved legacy cap must not override a
+        // budget set from a native client.  Exchanges convert to the turns
+        // this cap counts (two per exchange), clamped to the schema range.
+        const converted = maxHistoryTurnsSchema.safeParse(Math.min(compaction.keepExchanges * 2, MAX_HISTORY_TURNS));
+        if (converted.success) historySettings.maxHistoryTurns = converted.data;
+      } else {
+        const savedMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
+        if (savedMaxHistoryTurns.success) {
+          historySettings.maxHistoryTurns = savedMaxHistoryTurns.data;
+        }
+      }
+      // The Summarize policy asks for the same model-written summary as
+      // the bot's own toggle:  the policy the screen names is the
+      // behaviour the budgeted prompt runs, with the extractive note
+      // as the fallback the driver already carries when no model
+      // summary comes back.
+      if (bot.historySummaryModel === true || compaction.contextPolicy === "summarize") {
+        historySettings.historySummaryModel = true;
+      }
       // The advisor this turn runs under.  The property is absent when the
       // bot has none, so a turn without an advisor carries no advisor key.
       const turnAdvisor: Pick<ModelSelection, "advisorModel"> = {};
@@ -9058,6 +9220,16 @@ async function startTurn(
       // dispatched: the rewind is spent, and the old cursors are dead
       if (!activeTurnOwners.isLatest(threadId, dispatchOwner.dispatchId)) return;
       if (rewound) store.patchBot(bot.id, { rewound: false, resumeCursors: {} });
+      // dispatched: the compaction rebuild is spent — only the revision
+      // this dispatch captured, so a newer compact or clear that landed
+      // while the turn was in flight keeps the rebuild it is owed.  No
+      // cursor maps are cleared here:  requesting the rebuild already
+      // invalidated the thread's old cursors, and the cursor the rebuilt
+      // session saved when it started is the one the next turn resumes.
+      // A command turn never replays, so it does not spend the rebuild.
+      if (contextRebuild && !opts?.command) {
+        store.consumeContextRebuild(bot.id, threadId, contextRebuildRevision!);
+      }
       // and this engine now owns the thread's most recent turn
       store.markTaskDispatched(bot.id, threadId, instanceId);
       // a turn can settle before dispatch returns, and a poller started
@@ -9096,6 +9268,10 @@ async function startTurn(
       });
       store.setActivity(bot.id, "idle");
       store.patchBot(bot.id, { inflightThreadId: undefined });
+      const failedForCompact = store.bot(bot.id);
+      if (failedForCompact?.pendingManualCompaction) {
+        applyBotCompaction(failedForCompact, true);
+      }
       opts?.onDispatchError?.(message);
       restoreJobNotices(threadId, jobNoticeItems);
       setImmediate(() => jobWakes.botSettled(bot.id));
@@ -11328,9 +11504,19 @@ async function runGroupMemberTurn(
         historySummaryModel?: true;
       }
       const roomHistorySettings: HistoryTurnSettings = {};
-      const roomMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
-      if (roomMaxHistoryTurns.success) roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
-      if (bot.historySummaryModel === true) roomHistorySettings.historySummaryModel = true;
+      const roomCompaction = resolveBotCompactionSettings(bot);
+      if (roomCompaction.keepExchanges !== undefined) {
+        const converted = maxHistoryTurnsSchema.safeParse(Math.min(roomCompaction.keepExchanges * 2, MAX_HISTORY_TURNS));
+        if (converted.success) roomHistorySettings.maxHistoryTurns = converted.data;
+      } else {
+        const roomMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
+        if (roomMaxHistoryTurns.success) {
+          roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
+        }
+      }
+      if (bot.historySummaryModel === true || roomCompaction.contextPolicy === "summarize") {
+        roomHistorySettings.historySummaryModel = true;
+      }
       attemptLocation = turnAttemptLocation(instance.driverKind, roomDispatch.localVm);
       fallbackReceipt?.recordLocation(attemptLocation);
       return instance.adapter.sendTurn({
@@ -18641,6 +18827,82 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // refused only matters when nothing stopped: a driver that threw while another
       // owner succeeded is not something to put in front of the user.
       return json(res, 200, { ok: true, stopped: outcome.stopped, refused: outcome.refused && !outcome.stopped });
+    }
+    m = path.match(/^\/api\/bots\/([\w-]+)\/compact$/);
+    if (m && method === "POST") {
+      const bot = store.bot(m[1]);
+      if (!bot) return json(res, 404, { error: "no such bot" });
+      // A client may name the conversation it is showing:  acting on a
+      // press meant for a conversation the bot has since left would
+      // compact — or stage a compaction of — the wrong history, so a
+      // named conversation that is no longer current is refused the
+      // way the commands routes refuse it.  A body naming none keeps
+      // the route's original shape.
+      const body = await readBody(req).catch(() => null);
+      const parsedBody =
+        body === null ? undefined : z.object({ threadId: z.string().optional() }).safeParse(body);
+      if (parsedBody !== undefined && !parsedBody.success) {
+        return json(res, 400, {
+          error: "The body must be a JSON object with an optional threadId string.",
+          code: "invalid_body",
+        });
+      }
+      const bodyThreadId = parsedBody?.data.threadId;
+      if (bodyThreadId !== undefined && bodyThreadId !== bot.threadId) {
+        return json(res, 409, { error: "The bot switched conversations.  Reload and try again.", code: "thread_mismatch" });
+      }
+      if (bot.activity === "working") {
+        // The staged request records the conversation it was pressed
+        // on:  the bot may be showing a different one when the turn
+        // settles, and the settle compacts the recorded conversation.
+        const updated = store.patchBot(bot.id, {
+          pendingManualCompaction: true,
+          pendingManualCompactionThreadId: bot.threadId,
+        });
+        if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
+        return json(res, 202, { ok: true, staged: true, bot: updated ? wireBot(updated) : wireBot(bot) });
+      }
+      const outcome = applyBotCompaction(bot, true);
+      const latest = store.bot(bot.id) ?? bot;
+      return json(res, 200, { ok: true, staged: false, compacted: outcome.compacted, bot: wireBot(latest) });
+    }
+    m = path.match(/^\/api\/bots\/([\w-]+)\/compact\/clear$/);
+    if (m && method === "POST") {
+      const bot = store.bot(m[1]);
+      if (!bot) return json(res, 404, { error: "no such bot" });
+      // The same conversation guard as the compact route:  a Clear
+      // meant for a conversation the bot has since left must not
+      // revert the summary of the one it is showing now.
+      const body = await readBody(req).catch(() => null);
+      const parsedBody =
+        body === null ? undefined : z.object({ threadId: z.string().optional() }).safeParse(body);
+      if (parsedBody !== undefined && !parsedBody.success) {
+        return json(res, 400, {
+          error: "The body must be a JSON object with an optional threadId string.",
+          code: "invalid_body",
+        });
+      }
+      const bodyThreadId = parsedBody?.data.threadId;
+      if (bodyThreadId !== undefined && bodyThreadId !== bot.threadId) {
+        return json(res, 409, { error: "The bot switched conversations.  Reload and try again.", code: "thread_mismatch" });
+      }
+      // Reverting a summary that was in effect restores the full
+      // history, which a live session built under the compaction does
+      // not hold:  the summary's own thread owes a rebuild, requested
+      // under a fresh revision — a second Clear, or a Clear on another
+      // thread, supersedes or leaves standing the rebuild already owed
+      // instead of erasing it.  A staged request that never took
+      // effect needs no rebuild.
+      const summaryThreadId = bot.contextSummary?.threadId;
+      const updated = store.patchBot(bot.id, {
+        contextSummary: undefined,
+        pendingManualCompaction: undefined,
+        pendingManualCompactionThreadId: undefined,
+      });
+      if (summaryThreadId !== undefined) store.requestContextRebuild(bot.id, summaryThreadId);
+      const latest = store.bot(bot.id) ?? updated;
+      if (latest) broadcast({ kind: "bot", bot: wireBot(latest) });
+      return json(res, 200, { ok: true, bot: latest ? wireBot(latest) : wireBot(bot) });
     }
 
     // ── slash commands: the menu, and the structured way to run one ─────────

@@ -2,6 +2,7 @@ import { AlertTriangle, Bug, ChevronDown, ChevronLeft, Crown, FolderOpen, X } fr
 import { useEffect, useState } from "react";
 import { api, useStore, type Bot } from "@/state/store";
 import type { BotUpdatePatch } from "@/state/bot-patch-queue";
+import { CompactionActionGate } from "@/state/compaction-actions";
 import { stateForBot } from "@/lib/mascot";
 import { CloudBackendPicker } from "./CloudBackendPicker";
 import { BotFallbackModels } from "./BotFallbackModels";
@@ -359,7 +360,11 @@ function MemoryCard({ bot }: { bot: Bot }) {
 }
 
 export function SettingsPanel({ bot }: { bot: Bot }) {
-  const { state, dispatch } = useStore();
+  const { state, dispatch, flushBotPatches, confirmBotPatches } = useStore();
+  // Compact Now waits on a settings confirmation before it posts;
+  // Revert posts at once.  The gate keeps a Revert clicked during
+  // that wait from losing to the compact it raced.
+  const [compactionGate] = useState(() => new CompactionActionGate());
   const { capabilities } = useDesktopCapabilities();
   const providerSupportsLocal = instanceSupportsLocalComputer(state.instances, bot);
   const localSelectable = localComputerSelectable({ capabilities, providerSupportsLocal });
@@ -773,8 +778,67 @@ export function SettingsPanel({ bot }: { bot: Bot }) {
             <HistoryCompressionField
               maxHistoryTurns={bot.maxHistoryTurns}
               historySummaryModel={bot.historySummaryModel}
+              contextPolicy={bot.contextPolicy}
+              contextBudgetKind={bot.contextBudgetKind}
+              contextBudgetValue={bot.contextBudgetValue}
+              contextSummary={bot.contextSummary}
+              pendingManualCompaction={bot.pendingManualCompaction}
+              busy={Boolean(bot.busy)}
               onMaxHistoryTurns={(maxHistoryTurns) => patch({ maxHistoryTurns })}
               onHistorySummaryModel={(historySummaryModel) => patch({ historySummaryModel })}
+              onContextConfig={(next) => patch(next)}
+              onCompactNow={() => {
+                const compactToken = compactionGate.beginCompact();
+                void (async () => {
+                  // The server compacts under the bot's SAVED settings,
+                  // and a settings change made just before this click is
+                  // still inside the patch queue's debounce — posting
+                  // first would compact under the old settings and
+                  // persist coverage for a configuration the user just
+                  // replaced.  Flush the queue so the save lands first —
+                  // and gate the POST on confirmation that it landed:
+                  // the queue draining is not confirmation.  A rejected
+                  // save leaves the server on the old settings (the
+                  // queue's error path has already surfaced that and
+                  // rolled the panel back), so compacting then would
+                  // persist a summary under settings the user replaced
+                  // and the server never accepted.  The reconciled bot
+                  // answers for the lost-response case too: when the
+                  // PATCH committed despite its response being lost,
+                  // the saved values match and the POST proceeds.
+                  if (confirmBotPatches) {
+                    const saved = await confirmBotPatches(bot.id);
+                    const persisted =
+                      saved !== null &&
+                      (saved.contextPolicy ?? undefined) === (bot.contextPolicy ?? undefined) &&
+                      (saved.contextBudgetKind ?? undefined) === (bot.contextBudgetKind ?? undefined) &&
+                      (saved.contextBudgetValue ?? undefined) === (bot.contextBudgetValue ?? undefined);
+                    if (!persisted) {
+                      console.warn("[history-compaction] Compact Now skipped: the settings change did not persist");
+                      return;
+                    }
+                  } else {
+                    await flushBotPatches(bot.id);
+                  }
+                  // A Revert clicked while the confirmation was in
+                  // flight cancels this compact: its clear has already
+                  // posted, and a compact landing after it would
+                  // recreate the coverage the revert just removed.
+                  if (!compactionGate.compactMayPost(compactToken)) {
+                    console.warn("[history-compaction] Compact Now skipped: superseded by a revert");
+                    return;
+                  }
+                  await api(`/api/bots/${encodeURIComponent(bot.id)}/compact`, { method: "POST" });
+                })().catch((error: Error) => {
+                  console.warn("[history-compaction] the Compact Now request failed", error.message);
+                });
+              }}
+              onRevertCompaction={() => {
+                compactionGate.cancelCompact();
+                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact/clear`, { method: "POST" }).catch((error: Error) => {
+                  console.warn("[history-compaction] the revert compaction request failed", error.message);
+                });
+              }}
               gate={historyGate}
             />
           )}

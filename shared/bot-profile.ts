@@ -15,6 +15,38 @@ export const MAX_TOOL_ROUNDS = 200;
  *  replayed turn is dropped and summarized. */
 export const MAX_HISTORY_TURNS = 500;
 
+/** Supported context compaction methods (BF-2444).
+ *  - `hybrid`: keeps the last N complete exchanges verbatim and summarizes older history (default).
+ *  - `summarize`: summarizes dropped history with the bot's model (falling back to extractive).
+ *  - `cutoff`: drops older history past the budget without model summarization. */
+export const CONTEXT_POLICIES = ["hybrid", "summarize", "cutoff"] as const;
+export type ContextPolicy = (typeof CONTEXT_POLICIES)[number];
+export const contextPolicySchema = z.enum(CONTEXT_POLICIES);
+export const DEFAULT_CONTEXT_POLICY: ContextPolicy = "hybrid";
+
+/** How a bot's context budget is measured (independent of retained history). */
+export const CONTEXT_BUDGET_KINDS = ["off", "exchanges", "tokens"] as const;
+export type ContextBudgetKind = (typeof CONTEXT_BUDGET_KINDS)[number];
+export const contextBudgetKindSchema = z.enum(CONTEXT_BUDGET_KINDS);
+
+/** Default verbatim exchange count for Hybrid presets (8 complete prompt/reply exchanges). */
+export const DEFAULT_HYBRID_EXCHANGES = 8;
+
+/** Target share of the model's context window for auto token-cap presets (~60%). */
+export const DEFAULT_HYBRID_WINDOW_SHARE = 0.6;
+
+/** Ceiling for token-based context budgets. */
+export const MAX_CONTEXT_BUDGET_TOKENS = 10_000_000;
+export const contextBudgetTokensSchema = z.number().int().min(1).max(MAX_CONTEXT_BUDGET_TOKENS);
+
+/** Built-in 1-click context presets for bot settings UIs. */
+export const CONTEXT_PRESETS = [
+  { id: "off", label: "Off", kind: "off" as const, value: null, policy: "hybrid" as const },
+  { id: "minimal", label: "Minimal (1)", kind: "exchanges" as const, value: 1, policy: "cutoff" as const },
+  { id: "balanced", label: "Hybrid (8)", kind: "exchanges" as const, value: DEFAULT_HYBRID_EXCHANGES, policy: "hybrid" as const },
+  { id: "deep", label: "Deep (25)", kind: "exchanges" as const, value: 25, policy: "hybrid" as const },
+] as const;
+
 /** The one history-turn-cap contract every surface shares: the bot API
  *  boundary (server/bot-profile.ts), the prompt-budget decoder
  *  (server/drivers/acp/prompt-budget.ts), the dispatch lanes

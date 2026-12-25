@@ -555,6 +555,109 @@ describe("ACP turns (fake CLI)", () => {
     expect(methods).not.toContain("session/prompt");
   });
 
+  it("invalidates a brand-new session's recorded cursor when its prompt is refused before sending", async () => {
+    const dump = join(scratch, "ceiling-invalidate-rpc.json");
+    process.env.FAKE_ACP_RPC_DUMP = dump;
+    await create(GrokAgentDriver, "echo-gated", { promptBudgetBytes: 512 });
+    await instance.adapter.sendTurn({ threadId: "t-ceiling-invalidate", text: `HUGE ${"z".repeat(2000)}`, system: "SYS" });
+    const done = await recorder.until((event) => event.type === "turn.completed");
+    expect(done).toMatchObject({ ok: false, stopReason: "prompt_too_large" });
+    // session.started recorded the new session's resume cursor before
+    // the refusal; the session is empty (nothing was ever sent to it),
+    // so the refusal must also invalidate it — a later turn resuming
+    // that cursor would continue an empty conversation and silently
+    // drop the history this turn owed.
+    const started = recorder.events.find((event) => event.type === "session.started");
+    expect(started).toMatchObject({ sessionId: "fake-acp-session" });
+    const invalidated = recorder.events.find((event) => event.type === "session.invalidated");
+    expect(invalidated).toMatchObject({ sessionId: "fake-acp-session" });
+    expect(recorder.events.indexOf(invalidated!)).toBeGreaterThan(recorder.events.indexOf(started!));
+    const methods = JSON.parse(readFileSync(dump, "utf8")) as string[];
+    expect(methods).not.toContain("session/prompt");
+  });
+
+  it("invalidates a brand-new session's recorded cursor when its configuration fails before the first prompt", async () => {
+    const rpc1 = join(scratch, "config-fail-rpc1.json");
+    process.env.FAKE_ACP_RPC_DUMP = rpc1;
+    process.env.FAKE_ACP_MODE = "no-session-config";
+    await create();
+
+    // The first turn of a rebuild: no cursor, so the driver opens a
+    // session the rebuilt history would ride — but the agent predates
+    // session/set_model, so configuration fails after session/new and
+    // before any session/prompt.
+    await instance.adapter.sendTurn({ threadId: "t-config-fail", text: "send", model: "grok-4.7" });
+    const done = await recorder.until((e) => e.type === "turn.completed");
+    expect(done).toMatchObject({ ok: false, stopReason: "rpc_error" });
+    const methods1 = JSON.parse(readFileSync(rpc1, "utf8")) as string[];
+    expect(methods1).toContain("session/new");
+    expect(methods1).toContain("session/set_model");
+    expect(methods1).not.toContain("session/prompt");
+    // session.started recorded the new session's resume cursor; the
+    // session is empty (nothing was ever sent to it), so the failure must
+    // also invalidate it — a later turn resuming that cursor would
+    // continue an empty conversation and silently drop the history this
+    // turn owed.
+    const started = recorder.events.find((event) => event.type === "session.started");
+    expect(started).toMatchObject({ sessionId: "fake-acp-session" });
+    const invalidated = recorder.events.find((event) => event.type === "session.invalidated");
+    expect(invalidated).toMatchObject({ sessionId: "fake-acp-session" });
+    expect(recorder.events.indexOf(invalidated!)).toBeGreaterThan(recorder.events.indexOf(started!));
+
+    // The harness's cursor bookkeeping over those events (started sets
+    // the cursor, invalidated clears only its own session) leaves
+    // nothing to resume.
+    let cursor: string | undefined;
+    for (const event of recorder.events) {
+      if (event.type === "session.started" && event.sessionId) cursor = event.sessionId;
+      if (event.type === "session.invalidated" && event.sessionId === cursor) cursor = undefined;
+    }
+    expect(cursor).toBeUndefined();
+
+    // The retry therefore opens fresh, and the prompt it sends is the
+    // rebuilt one carrying the compaction note — not the bare turn text
+    // disappearing into the empty session.
+    process.env.FAKE_ACP_MODE = "echo-gated";
+    const rpc2 = join(scratch, "config-fail-rpc2.json");
+    process.env.FAKE_ACP_RPC_DUMP = rpc2;
+    const note = "Earlier turns were compacted into a summary note.";
+    const before = recorder.events.length;
+    const retried = await instance.adapter.sendTurn({
+      threadId: "t-config-fail",
+      text: cursor ? "send" : `${note}\n\nsend`,
+      model: "grok-4.7",
+      resumeCursor: cursor,
+    });
+    await recorder.until((e) => e.type === "turn.completed" && e.turnId === retried.turnId);
+    const methods2 = JSON.parse(readFileSync(rpc2, "utf8")) as string[];
+    expect(methods2).toContain("session/new");
+    expect(methods2).not.toContain("session/load");
+    const echoed = recorder.events
+      .slice(before)
+      .filter((e) => e.type === "item.completed" && e.itemType === "assistant_text")
+      .map((e) => (e.type === "item.completed" ? e.text : ""))
+      .join("");
+    expect(echoed).toContain(note);
+  }, 40_000);
+
+  it("keeps a loaded session's cursor when its configuration fails the same way", async () => {
+    process.env.FAKE_ACP_MODE = "no-session-config";
+    await create();
+    // A turn resuming a session that already holds history: the same
+    // configuration failure must not invalidate it — the session is not
+    // empty, and it is not this turn's to drop.
+    await instance.adapter.sendTurn({
+      threadId: "t-config-fail-loaded",
+      text: "send",
+      model: "grok-4.7",
+      resumeCursor: "saved-session",
+    });
+    const done = await recorder.until((e) => e.type === "turn.completed");
+    expect(done).toMatchObject({ ok: false, stopReason: "rpc_error" });
+    expect(recorder.events.find((event) => event.type === "session.started")).toMatchObject({ sessionId: "saved-session" });
+    expect(recorder.events.find((event) => event.type === "session.invalidated")).toBeUndefined();
+  });
+
   it("derives the prompt budget from contextCapTokens when no byte budget is set", async () => {
     expect(GrokAgentDriver.decodeConfig({ contextCapTokens: 524288 }).contextCapTokens).toBe(524288);
     expect(GrokAgentDriver.decodeConfig({ contextCapTokens: "big" }).contextCapTokens).toBeUndefined();

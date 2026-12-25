@@ -16,6 +16,7 @@ import {
 } from "react";
 import { z } from "zod";
 import type { SignInRequestCardData } from "../../shared/sign-in-request.ts";
+import type { ContextBudgetKind, ContextPolicy } from "../../shared/bot-profile.ts";
 import type { CloudBackend, EffortLevel } from "../../server/contracts.ts";
 import type { AccessTokenState } from "../../server/recall-access.ts";
 import type { ComputerReach } from "../../server/computer-capability.ts";
@@ -442,6 +443,25 @@ export interface Bot {
   /** Let the bot's model write the dropped-history summary (cached and
    *  rolled forward), falling back to the extractive note on error. */
   historySummaryModel?: boolean;
+  contextPolicy?: ContextPolicy | null;
+  contextBudgetKind?: ContextBudgetKind | null;
+  contextBudgetValue?: number | null;
+  contextSummary?: {
+    threadId: string;
+    /** Absent under the cutoff policy, which persists coverage without a note. */
+    text?: string;
+    coveredMessages: number;
+    /** Provenance of the covered prefix (ids + fingerprint); the server
+     * applies the watermark only while the replay prefix still matches. */
+    coveredMessageIds?: string[];
+    coveredPrefixHash?: string;
+    method: ContextPolicy;
+    updatedAt: number;
+    manual: boolean;
+  } | null;
+  pendingManualCompaction?: boolean;
+  /** the conversation a staged manual compaction was requested on */
+  pendingManualCompactionThreadId?: string;
   /** speak this bot's replies aloud as they settle */
   speakReplies?: boolean;
   speechDevices?: Array<"mac" | "iphone">;
@@ -3243,6 +3263,12 @@ export const StoreContext = createContext<{
   documentFeedback?: DocumentFeedbackTransport;
   /** Commit any debounced profile edits before an operation reads the bot. */
   flushBotPatches: (botId: string) => Promise<void>;
+  /** Commit debounced profile edits and report the bot the server
+   * actually holds afterwards — after reconciliation, when a save was
+   * rejected — for operations that must not run under settings that did
+   * not persist.  Optional so test fixtures that stub the context keep
+   * compiling; the provider always supplies it. */
+  confirmBotPatches?: (botId: string) => Promise<BotAnnouncement | null>;
   /** Re-fetch engine availability — after an install, without a restart.
    * `fresh: true` bypasses the server's describe() memo (see the impl). */
   refreshInstances: (opts?: { fresh?: boolean }) => Promise<void>;
@@ -4649,9 +4675,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     (botId: string) => botPatchQueue.flush(botId),
     [botPatchQueue],
   );
+  const confirmBotPatches = useCallback(
+    async (botId: string): Promise<BotAnnouncement | null> => {
+      const saved = await botPatchQueue.flushConfirmed(botId);
+      if (saved) return saved;
+      // Nothing was queued and no save ever drained through this queue:
+      // the bot in state is the server's bot as last broadcast.
+      return stateRef.current.bots.find((candidate) => candidate.id === botId) ?? null;
+    },
+    [botPatchQueue],
+  );
   const value = useMemo(
-    () => ({ state, dispatch, documentFeedback, flushBotPatches, refreshInstances }),
-    [state, dispatch, documentFeedback, flushBotPatches, refreshInstances],
+    () => ({ state, dispatch, documentFeedback, flushBotPatches, confirmBotPatches, refreshInstances }),
+    [state, dispatch, documentFeedback, flushBotPatches, confirmBotPatches, refreshInstances],
   );
   return (
     <StoreContext.Provider value={value}>
