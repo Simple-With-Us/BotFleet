@@ -491,7 +491,11 @@ export const dshSupport = {
   // M3.1) sends dsh's provider-default value so a level a resumed session kept
   // from an earlier turn clears.  DeepSeek rows still send nothing for Default.
   async configureSession({ request, sessionId, turn }) {
-    await clutchDshSupport.configureSession?.({ request, sessionId, turn });
+    const effectiveTurn =
+      turn.model === DSH_MINIMAX_M31_FLASH_MODEL && turn.effort === undefined
+        ? { ...turn, model: DSH_RETIRED_MINIMAX_M31_PREVIEW_MODEL }
+        : turn;
+    await clutchDshSupport.configureSession?.({ request, sessionId, turn: effectiveTurn });
   },
 } satisfies AcpSupport;
 

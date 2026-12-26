@@ -277,7 +277,7 @@ public enum EngineMatrixRegistry {
             baseArguments: ["--output-format", "stream-json"],
             wireProtocol: .streamJSONStdio,
             authRequirement: .cliManagedLogin(cliBinary: "agy"),
-            defaultModel: "gemini-4-neon"
+            defaultModel: "gemini-4-hydrogen-high"
         ),
         .claude: EngineDriverDescriptor(
             id: .claude,
@@ -287,7 +287,7 @@ public enum EngineMatrixRegistry {
             baseArguments: ["-p", "--verbose", "--output-format", "stream-json", "--input-format", "stream-json"],
             wireProtocol: .streamJSONStdio,
             authRequirement: .cliManagedLogin(cliBinary: "claude"),
-            defaultModel: "claude-sonnet-5-5"
+            defaultModel: "claude-sonnet-5-6"
         ),
         .codex: EngineDriverDescriptor(
             id: .codex,
@@ -297,7 +297,7 @@ public enum EngineMatrixRegistry {
             baseArguments: ["app-server"],
             wireProtocol: .appServerJSONRPC,
             authRequirement: .cliManagedLogin(cliBinary: "codex"),
-            defaultModel: "gpt-6-luna"
+            defaultModel: "gpt-6.2-sol"
         ),
         .grokAcp: EngineDriverDescriptor(
             id: .grokAcp,
@@ -347,7 +347,7 @@ public enum EngineMatrixRegistry {
             baseArguments: [],
             wireProtocol: .acpJSONRPC,
             authRequirement: .cliManagedLogin(cliBinary: "muse"),
-            defaultModel: "muse-default"
+            defaultModel: "muse-spark-1.3-contributor"
         ),
         .cursor: EngineDriverDescriptor(
             id: .cursor,
@@ -398,7 +398,7 @@ public enum EngineMatrixRegistry {
             baseArguments: ["acp"],
             wireProtocol: .acpJSONRPC,
             authRequirement: .cliManagedLogin(cliBinary: "opencode"),
-            defaultModel: "opencode/claude-sonnet-4"
+            defaultModel: "opencode/big-pickle"
         ),
     ]
 

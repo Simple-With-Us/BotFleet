@@ -34,16 +34,26 @@ const HIGH_RISK_PATTERNS: readonly RegExp[] = [
   /\b(?:1|3|7|8|14)b\b/i,
 ];
 
+const FRONTIER_FLASH_PATTERNS: readonly RegExp[] = [
+  /\bminimax-m3\.1-flash\b/i,
+  /\bdeepseek-v4(?:\.\d+)?-flash\b/i,
+];
+
 const FRONTIER_PATTERNS: readonly RegExp[] = [
   /\bsonnet\b/i,
   /\bopus\b/i,
+  /\bfable\b/i,
   /\bgpt-4o(?!-mini)\b/i,
   /\bgpt-4\.5\b/i,
+  /\bgpt-6(?:\.\d+)?-(?:astra|sol|terra|luna)\b/i,
   /\bo1(?!-mini)\b/i,
   /\bo3\b/i,
-  /\bdeepseek-(?:chat|coder|v3|r1)\b/i,
-  /\bgrok-[23]\b/i,
-  /\bminimax-m3/i,
+  /\bdeepseek-(?:chat|coder|v3|v4|r1)\b/i,
+  /\bgrok-[234](?:\.\d+)?\b/i,
+  /\bminimax-m[34]/i,
+  /\bmuse-(?:spark|wonder)\b/i,
+  /\bgemini-4-(?:neon|hydrogen)\b/i,
+  /\bglm-5\.3\b/i,
   /\babab\b/i,
 ];
 
@@ -67,6 +77,19 @@ export function evaluateModelRiskForBypass(
       warningBody: "This bot has no verifiable model selection, so the risk of unprompted permission bypass cannot be assessed.  Continue with extreme caution.",
       recommendation: "Select a known frontier reasoning model before enabling permission bypass.",
     };
+  }
+
+  for (const pattern of FRONTIER_FLASH_PATTERNS) {
+    if (pattern.test(lower)) {
+      return {
+        model: modelName,
+        isDangerous: false,
+        tier: "frontier",
+        warningTitle: null,
+        warningBody: null,
+        recommendation: null,
+      };
+    }
   }
 
   for (const pattern of HIGH_RISK_PATTERNS) {

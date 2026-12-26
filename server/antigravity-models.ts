@@ -15,33 +15,31 @@ import type { ModelCatalog } from "./contracts.ts";
 // 1.1.23 — whoever refreshes the fleet's catalogs next, this file is the
 // fifth, and the version in this note moves with it.
 export const STATIC_ANTIGRAVITY_MODELS: ModelCatalog = {
-  default: "gemini-3.8-flash-high",
+  default: "gemini-4-hydrogen-high",
   options: [
+    { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" },
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+    { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
     { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)" },
     { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
     { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
     { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
-    { id: "gemini-4-argon-high", label: "Gemini 4 Argon (High)" },
-    { id: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)" },
-    { id: "gemini-4-argon-low", label: "Gemini 4 Argon (Low)" },
-    { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" },
-    { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
-    { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
     { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash Lite" },
-    { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
-    { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
-    { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)" },
-    { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
-    { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
-    { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
+    { id: "claude-opus-5-6-high", label: "Claude Opus 5.6 (High)" },
+    { id: "claude-opus-5-6-medium", label: "Claude Opus 5.6 (Medium)" },
+    { id: "claude-opus-5-6-low", label: "Claude Opus 5.6 (Low)" },
+    { id: "claude-sonnet-5-6-high", label: "Claude Sonnet 5.6 (High)" },
+    { id: "claude-sonnet-5-6-medium", label: "Claude Sonnet 5.6 (Medium)" },
+    { id: "claude-sonnet-5-6-low", label: "Claude Sonnet 5.6 (Low)" },
     { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
   ],
 };
 
 
 /** Match reported names to catalog identities; opaque upstream IDs are not routes. */
-/** Utility calls (titles, summaries) ride the catalog's low Flash. */
-export const ANTIGRAVITY_UTILITY_MODEL = "gemini-3.8-flash-low";
+/** Utility calls (titles, summaries) ride the catalog's low Flash (Hydrogen). */
+export const ANTIGRAVITY_UTILITY_MODEL = "gemini-4-hydrogen-low";
 
 /** Retired ids kept only so quota cooldown reports for them still resolve to
  *  themselves; the active catalog above stays the dispatch set. */
@@ -51,6 +49,15 @@ export const LEGACY_ANTIGRAVITY_QUOTA_IDS: ReadonlySet<string> = new Set([
   "gemini-3.1-pro-high",
   "gemini-3.1-pro-low",
   "gemini-3.6-flash-low",
+  "gemini-3.8-flash-high",
+  "gemini-3.8-flash-medium",
+  "gemini-3.8-flash-low",
+  "claude-opus-5-5-high",
+  "claude-opus-5-5-medium",
+  "claude-opus-5-5-low",
+  "claude-sonnet-5-5-high",
+  "claude-sonnet-5-5-medium",
+  "claude-sonnet-5-5-low",
 ]);
 
 export function antigravityQuotaCatalogId(model: { modelId: string; label: string }): string | undefined {
@@ -61,5 +68,9 @@ export function antigravityQuotaCatalogId(model: { modelId: string; label: strin
     normalize(option.id) === id || normalize(option.label) === label || normalize(option.id) === label
   )?.id;
   if (hit) return hit;
-  return LEGACY_ANTIGRAVITY_QUOTA_IDS.has(model.modelId) ? model.modelId : undefined;
+  for (const legacy of LEGACY_ANTIGRAVITY_QUOTA_IDS) {
+    const legacyNorm = normalize(legacy);
+    if (legacyNorm === id || legacyNorm === label) return legacy;
+  }
+  return undefined;
 }

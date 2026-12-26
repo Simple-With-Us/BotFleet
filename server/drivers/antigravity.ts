@@ -193,8 +193,13 @@ export function readAntigravityModelCatalog(env: Record<string, string | undefin
   if (typeof settings.model === "string") extras.push(...extrasFromUnknown([settings.model]));
   const options = STATIC_ANTIGRAVITY_MODELS.options.map((option) => ({ ...option }));
   const seen = new Set(options.map((option) => option.id));
+  const isExcludedAntigravityModel = (id: string) =>
+    /^gemini-4-argon(?:-|$)/i.test(id) ||
+    /^claude-opus-(?:5-5|5(?!-\d)|4)(?:-|$)/i.test(id) ||
+    /^gemini-3\.8-flash(?:-|$)/i.test(id) ||
+    /^claude-sonnet-5-5(?:-|$)/i.test(id);
   for (const extra of extras) {
-    if (seen.has(extra.id)) continue;
+    if (seen.has(extra.id) || isExcludedAntigravityModel(extra.id)) continue;
     seen.add(extra.id);
     options.push({ id: extra.id, label: extra.label, custom: true });
   }

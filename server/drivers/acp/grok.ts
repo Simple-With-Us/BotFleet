@@ -50,8 +50,6 @@ export const STATIC_GROK_MODELS: ModelCatalog = {
     // powers the Grok Build CLI (https://x.ai/news/grok-build-0-1).  Also an
     // xAI API id: see MODELS in ../grok.ts.
     { id: "grok-build-0.1", label: "Grok Build 0.1", badge: ACCOUNT_GATED_BADGE, badgeTitle: ACCOUNT_GATED_TITLE },
-    { id: "grok-4.6", label: "Grok 4.6" },
-    { id: "grok-4.5", label: "Grok 4.5" },
   ],
 };
 

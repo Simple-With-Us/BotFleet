@@ -15,6 +15,7 @@ import { ensureDirs } from "../../config.ts";
 import type { ProviderInstance } from "../../contracts.ts";
 import { recordEvents, type EventRecorder } from "../../testing/events.ts";
 import { BUILT_IN_DRIVERS } from "../builtIn.ts";
+import { AcpModelRejectedError } from "./core.ts";
 import {
   type AuthIndex,
   MUSE_EFFORT_LEVELS,
@@ -28,6 +29,8 @@ import {
   museModelIdForValue,
   museModelOptionValue,
   parseMuseModelValue,
+  probeNativeMuseAcp,
+  resetNativeMuseAcpCache,
 } from "./muse.ts";
 
 const FAKE_CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "testing", "fake-acp-cli.ts");
@@ -95,33 +98,29 @@ describe("Muse Code driver", () => {
     expect(install?.signInCommand).toBe("muse auth set --provider meta --api-key-stdin");
   });
 
-  it("offers the CLI's own default model, not the best model on the card", () => {
-    // muse-spark-1.3 is "tuned for agentic workflows" and is the Model API
-    // default, but the CLI defaults to 1.2 and this catalog is static while
-    // the account's own catalog decides which ids the session advertises, so
-    // listing 1.3 would put a row in the picker a user can select and cannot
-    // get on an account that does not offer it.
-    expect(STATIC_MUSE_MODELS.default).toBe("muse-spark-1.2");
-    expect(STATIC_MUSE_MODELS.options.map((option) => option.id)).toEqual(["muse-spark-1.2"]);
-    const only = STATIC_MUSE_MODELS.options[0];
-    expect(only?.contextWindow).toBe(1_048_576);
-    expect(only?.images).toBe(true);
+  it("defaults to Muse Code Spark 1.3 Contributor and drops Muse Spark 1.2", () => {
+    expect(STATIC_MUSE_MODELS.default).toBe("muse-spark-1.3-contributor");
+    expect(STATIC_MUSE_MODELS.options.map((option) => option.id)).toEqual([
+      "muse-spark-1.3-contributor",
+      "muse-spark-1.3",
+      "muse-wonder-1.0-contributor",
+      "muse-wonder-1.0",
+    ]);
+    expect(STATIC_MUSE_MODELS.options.map((option) => option.id)).not.toContain("muse-spark-1.2");
+    const primary = STATIC_MUSE_MODELS.options[0];
+    expect(primary?.contextWindow).toBe(1_048_576);
+    expect(primary?.images).toBe(true);
+    expect(primary?.effortLevels).toEqual(["low", "medium", "high", "xhigh"]);
   });
 
-  it("advertises only the effort rungs it can actually send", () => {
-    // `none` is excluded because the Meta provider rejects it (HTTP 400).
-    // `max` is excluded because it is muse-spark-1.3 only and 1.3 is not a
-    // model this driver offers.  `minimal` and `ultra` are absent because the
-    // shared EFFORT_LEVELS union has no member for them, and widening that
-    // union would put two rungs in pi's picker that pi does not take.  All
-    // four omissions are deliberate, and each one is a rung the picker must
-    // not offer rather than a rung that quietly fails on the first turn.
+  it("advertises contributor-safe default effort rungs and max on standard 1.3 only", () => {
     expect(MUSE_EFFORT_LEVELS).toEqual(["low", "medium", "high", "xhigh"]);
     expect(MUSE_EFFORT_LEVELS).not.toContain("none");
     expect(MUSE_EFFORT_LEVELS).not.toContain("max");
-    // Guard the reason itself: if 1.3 ever enters the catalog, `max` becomes
-    // reachable and this assertion is the reminder to put it back.
-    expect(STATIC_MUSE_MODELS.options.map((option) => option.id)).not.toContain("muse-spark-1.3");
+    const std = STATIC_MUSE_MODELS.options.find((option) => option.id === "muse-spark-1.3");
+    expect(std?.effortLevels).toContain("max");
+    const contrib = STATIC_MUSE_MODELS.options.find((option) => option.id === "muse-spark-1.3-contributor");
+    expect(contrib?.effortLevels).not.toContain("max");
   });
 
   it("treats META_API_KEY as proof of a sign-in", () => {
@@ -363,35 +362,64 @@ describe("Muse Code model selection", () => {
     expect(museModelOptionValue("muse-spark-1.2", advertised([]))).toBe(null);
   });
 
-  it("refuses a model the session does not offer, and names what it does offer", () => {
-    expect(() =>
+  it("refuses a model the session does not offer with AcpModelRejectedError, and names what it does offer", () => {
+    let caught: unknown;
+    try {
       museModelOptionValue(
         "muse-spark-1.3",
         advertised([{ value: SPARK_12, name: "Muse Spark 1.2" }]),
-      ),
-    ).toThrow(/does not offer muse-spark-1\.3 for this session/);
-    expect(() =>
-      museModelOptionValue(
-        "muse-spark-1.3",
-        advertised([{ value: SPARK_12, name: "Muse Spark 1.2" }]),
-      ),
-    ).toThrow(/available: Muse Spark 1\.2/);
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AcpModelRejectedError);
+    expect(String(caught)).toMatch(/does not offer muse-spark-1\.3 for this session/);
+    expect(String(caught)).toMatch(/available: Muse Spark 1\.2/);
   });
 
-  it("refuses an ambiguous model and a profile-routed one", () => {
+  it("refuses an ambiguous model and a profile-routed one as plain Error (not model rejection)", () => {
     // Two providers offering the same id:  picking one would be guessing, and
     // the iOS path refuses the same shape for the same reason.
-    expect(() =>
+    let dupError: unknown;
+    try {
       museModelOptionValue(
         "muse-spark-1.2",
         advertised([{ value: SPARK_12, name: "Muse Spark 1.2" }, { value: OTHER_PROVIDER }]),
-      ),
-    ).toThrow(/more than once/);
+      );
+    } catch (error) {
+      dupError = error;
+    }
+    expect(dupError).toBeInstanceOf(Error);
+    expect(dupError).not.toBeInstanceOf(AcpModelRejectedError);
+    expect(String(dupError)).toMatch(/more than once/);
     // The adapter refuses named-profile routing itself, so this says it here
     // instead of letting the switch come back as an invalid-params error.
-    expect(() =>
-      museModelOptionValue("muse-spark-1.2", advertised([{ value: NAMED_PROFILE }])),
-    ).toThrow(/named profile/);
+    let profileError: unknown;
+    try {
+      museModelOptionValue("muse-spark-1.2", advertised([{ value: NAMED_PROFILE }]));
+    } catch (error) {
+      profileError = error;
+    }
+    expect(profileError).toBeInstanceOf(Error);
+    expect(profileError).not.toBeInstanceOf(AcpModelRejectedError);
+    expect(String(profileError)).toMatch(/named profile/);
+  });
+
+  it("probes native muse acp asynchronously keyed by effective PATH", async () => {
+    resetNativeMuseAcpCache();
+    const okBin = scratch();
+    const noBin = scratch();
+    const musePath = join(okBin, "muse");
+    writeFileSync(musePath, "#!/bin/sh\nexit 0\n", "utf8");
+    chmodSync(musePath, 0o755);
+
+    expect(await probeNativeMuseAcp({ PATH: noBin })).toBe(false);
+    expect(await probeNativeMuseAcp({ PATH: okBin })).toBe(true);
+    // Changing the binary invalidates the fingerprint cache.
+    writeFileSync(musePath, "#!/bin/sh\n# failing\nexit 1\n", "utf8");
+    chmodSync(musePath, 0o755);
+    expect(await probeNativeMuseAcp({ PATH: okBin })).toBe(false);
+    resetNativeMuseAcpCache();
   });
 
   it("keeps the unprofiled choice when a profile-routed one names the same model", () => {

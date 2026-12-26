@@ -264,6 +264,11 @@ public enum EngineSupport: Equatable, Sendable {
 /// verbatim, and `companion/test/ios-client-parity.test.ts` fails if the two
 /// lists drift.  An unknown model counts as risky, the way the desktop reads it.
 public enum BypassModelRisk {
+    static let frontierFlashPatterns: [String] = [
+        #"\bminimax-m3\.1-flash\b"#,
+        #"\bdeepseek-v4(?:\.\d+)?-flash\b"#,
+    ]
+
     static let highRiskPatterns: [String] = [
         #"\bhaiku\b"#,
         #"\bmini\b"#,
@@ -282,6 +287,9 @@ public enum BypassModelRisk {
     public static func isHighRisk(model: String?) -> Bool {
         let name = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if name.isEmpty { return true }
+        if frontierFlashPatterns.contains(where: { name.range(of: $0, options: .regularExpression) != nil }) {
+            return false
+        }
         return highRiskPatterns.contains { pattern in
             name.range(of: pattern, options: .regularExpression) != nil
         }

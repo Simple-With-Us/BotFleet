@@ -111,7 +111,7 @@ struct EngineRunnerAndSupervisorTests {
             "--print-timeout", "11m",
             "--add-dir", "/tmp/ws-agy",
             "--mode", "accept-edits",
-            "--model", "gemini-4-neon"
+            "--model", "gemini-4-hydrogen-high"
         ])
         #expect(defaultSpec.unsetEnvironmentKeys == AntigravityStreamRunner.workspaceCredentialEnvKeys)
         #expect(defaultSpec.environment["CUSTOM_ENV"] == "keep-me")

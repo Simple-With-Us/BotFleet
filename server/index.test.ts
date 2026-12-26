@@ -3243,15 +3243,28 @@ describe("harness HTTP API", () => {
   });
 
   it("migrates a retired fallback before judging availability on a strict write", async () => {
-    const instances = (await api("GET", "/api/instances")).body.instances;
-    const claude = instances.find((instance: { instanceId: string }) => instance.instanceId === "claude");
+    const newerCli = join(home, "fake-claude-strict-newer");
+    writeFileSync(
+      newerCli,
+      [
+        "#!/usr/bin/env node",
+        'process.env.FAKE_CLAUDE_VERSION = "2.1.284 (Claude Code)";',
+        "delete process.env.FAKE_CLAUDE_DUMP;",
+        `await import(${JSON.stringify(pathToFileURL(FAKE_CLAUDE_CLI).href)});`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
     const bot = (await api("POST", "/api/bots")).body.bot;
     try {
+      const patched = await api("PATCH", "/api/instances/claude2", { cli: newerCli });
+      expect(patched.status).toBe(200);
+      const claude2 = patched.body.instances.find((instance: { instanceId: string }) => instance.instanceId === "claude2");
       const strict = await api("PATCH", `/api/bots/${bot.id}`, {
         modelSelection: {
-          instanceId: "claude",
-          model: "claude-opus-5",
-          fallbacks: [{ instanceId: "claude", model: "claude-3-7-sonnet" }],
+          instanceId: "claude2",
+          model: "claude-opus-5-6",
+          fallbacks: [{ instanceId: "claude2", model: "claude-3-7-sonnet" }],
         },
         requireAvailableModel: true,
       });
@@ -3259,57 +3272,60 @@ describe("harness HTTP API", () => {
       const saved = strict.body.bot.modelSelection.fallbacks;
       expect(saved).toHaveLength(1);
       // Moved forward to the current Sonnet, not left on the retired id.
-      expect(saved[0].model).toBe(claude.models.default);
+      expect(saved[0].model).toBe(claude2.models.default);
+      expect(saved[0].model).toBe("claude-sonnet-5-6");
 
       // A fallback that is neither retired nor offered is still refused, after reconciliation.
       const unknown = await api("PATCH", `/api/bots/${bot.id}`, {
         modelSelection: {
-          instanceId: "claude",
-          model: "claude-opus-5",
-          fallbacks: [{ instanceId: "claude", model: "not-a-real-model" }],
+          instanceId: "claude2",
+          model: "claude-opus-5-6",
+          fallbacks: [{ instanceId: "claude2", model: "not-a-real-model" }],
         },
         requireAvailableModel: true,
       });
       expect(unknown.status).toBe(400);
       expect(unknown.body.error).toMatch(/not offered/i);
     } finally {
+      await api("PATCH", "/api/instances/claude2", { cli: FAKE_CLAUDE_CLI });
       await api("DELETE", `/api/bots/${bot.id}`);
     }
   });
 
   it("judges a strict write against the catalog the detected CLI can run, not the registry's full one", async () => {
-    // The fixture Claude CLI reports 2.1.232, older than 2.1.280 (Opus 5.5)
-    // and 2.1.284 (Sonnet 5.5): the picker does not list either, so an
-    // MCP-style strict write must not persist them, on the primary or on a
+    // The fixture Claude CLI reports 2.1.232, older than 2.1.280 (Opus 5.6 /
+    // Haiku 5.5) and 2.1.284 (Sonnet 5.6): the picker does not list them, so
+    // an MCP-style strict write must not persist them, on the primary or on a
     // fallback.
     const instances = (await api("GET", "/api/instances")).body.instances;
     const claude = instances.find((instance: { instanceId: string }) => instance.instanceId === "claude");
     expect(claude.snapshot.version).toMatch(/^2\.1\.232/);
-    expect(claude.models.default).toBe("claude-sonnet-5");
+    expect(claude.models.default).toBe("claude-fable-5-2");
     const ids = claude.models.options.map((option: { id: string }) => option.id);
-    expect(ids).not.toContain("claude-opus-5-5");
-    expect(ids).not.toContain("claude-sonnet-5-5");
+    expect(ids).not.toContain("claude-opus-5-6");
+    expect(ids).not.toContain("claude-sonnet-5-6");
+    expect(ids).not.toContain("claude-haiku-5-5");
     const bot = (await api("POST", "/api/bots")).body.bot;
     try {
       const primary = await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-opus-5-5" },
+        modelSelection: { instanceId: "claude", model: "claude-opus-5-6" },
         requireAvailableModel: true,
       });
       expect(primary.status).toBe(400);
-      expect(primary.body.error).toMatch(/"claude-opus-5-5" is not offered by instance "claude"/);
+      expect(primary.body.error).toMatch(/"claude-opus-5-6" is not offered by instance "claude"/);
 
       const sonnet = await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5" },
+        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-6" },
         requireAvailableModel: true,
       });
       expect(sonnet.status).toBe(400);
-      expect(sonnet.body.error).toMatch(/"claude-sonnet-5-5" is not offered by instance "claude"/);
+      expect(sonnet.body.error).toMatch(/"claude-sonnet-5-6" is not offered by instance "claude"/);
 
       const fallback = await api("PATCH", `/api/bots/${bot.id}`, {
         modelSelection: {
           instanceId: "claude",
-          model: "claude-opus-5",
-          fallbacks: [{ instanceId: "claude", model: "claude-opus-5-5" }],
+          model: "claude-fable-5-2",
+          fallbacks: [{ instanceId: "claude", model: "claude-opus-5-6" }],
         },
         requireAvailableModel: true,
       });
@@ -3318,7 +3334,7 @@ describe("harness HTTP API", () => {
 
       // General writes stay free-form, and the model the CLI does list saves.
       expect((await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-opus-5" },
+        modelSelection: { instanceId: "claude", model: "claude-fable-5-2" },
         requireAvailableModel: true,
       })).status).toBe(200);
     } finally {
@@ -10675,39 +10691,40 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
     }
   };
 
-  it("hides superseded rows from /api/instances, and keeps Opus 5 for a CLI too old for Opus 5.5", async () => {
+  it("hides superseded rows from /api/instances, and keeps Fable 5.2 for a CLI too old for 5.6/5.5", async () => {
     const claude = (await api("GET", "/api/instances")).body.instances.find(
       (instance: { instanceId: string }) => instance.instanceId === "claude",
     );
     expect(claude.snapshot.version).toMatch(/^2\.1\.232/);
     const ids = claude.models.options.map((option: { id: string }) => option.id);
-    expect(ids).toEqual(expect.arrayContaining(["claude-sonnet-5", "claude-opus-5"]));
-    expect(ids).not.toContain("claude-sonnet-5-5");
-    expect(ids).not.toContain("claude-opus-5-5");
-    expect(claude.models.default).toBe("claude-sonnet-5");
+    expect(ids).toEqual(expect.arrayContaining(["claude-fable-5-2"]));
+    expect(ids).not.toContain("claude-sonnet-5-6");
+    expect(ids).not.toContain("claude-opus-5-6");
+    expect(ids).not.toContain("claude-haiku-5-5");
+    expect(claude.models.default).toBe("claude-fable-5-2");
   });
 
-  it("starts a new bot on Sonnet 5 when the CLI cannot run Sonnet 5.5", async () => {
+  it("starts a new bot on Fable 5.2 when the CLI cannot run Sonnet 5.6", async () => {
     await withBot("Lineage Default Sonnet", async (bot) => {
-      expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude", model: "claude-sonnet-5" });
+      expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude", model: "claude-fable-5-2" });
     });
   });
 
-  it("never moves a pinned Opus 5 onto Opus 5.5 for a CLI too old to run it", async () => {
+  it("never moves a pinned Sonnet 5 onto Sonnet 5.6 for a CLI too old to run it", async () => {
     await withBot("Lineage Old CLI", async (bot) => {
       expect((await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-opus-5" },
+        modelSelection: { instanceId: "claude", model: "claude-sonnet-5" },
       })).status).toBe(200);
       await api("GET", "/api/instances?fresh=1");
-      expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude", model: "claude-opus-5" });
+      expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude", model: "claude-sonnet-5" });
       expect((await selectionOf(bot.id))?.latest).toBeUndefined();
     });
   });
 
   it("moves an idle bot forward in the same answer when an engine PATCH changes what it offers", async () => {
-    // claude2 runs the fixture CLI (2.1.232, too old for Opus 5.5).  Pointed
-    // at a CLI that reports 2.1.284 it offers Opus 5.5, and the PATCH that
-    // made that change moves the pinned Opus 5 forward before it answers.
+    // claude2 runs the fixture CLI (2.1.232, too old for Sonnet 5.6).  Pointed
+    // at a CLI that reports 2.1.284 it offers Sonnet 5.6 and Opus 5.6, and the
+    // PATCH that made that change moves the pinned Sonnet 5 forward before it answers.
     const newerCli = join(home, "fake-claude-newer");
     writeFileSync(
       newerCli,
@@ -10722,18 +10739,20 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
     );
     await withBot("Lineage Engine Patch", async (bot) => {
       expect((await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude2", model: "claude-opus-5" },
+        modelSelection: { instanceId: "claude2", model: "claude-sonnet-5" },
       })).status).toBe(200);
-      expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude2", model: "claude-opus-5" });
+      expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude2", model: "claude-sonnet-5" });
       try {
         const patched = await api("PATCH", "/api/instances/claude2", { cli: newerCli });
         expect(patched.status).toBe(200);
         const claude2 = patched.body.instances.find(
           (instance: { instanceId: string }) => instance.instanceId === "claude2",
         );
-        expect(claude2.models.options.map((option: { id: string }) => option.id)).toContain("claude-opus-5-5");
+        expect(claude2.models.options.map((option: { id: string }) => option.id)).toEqual(
+          expect.arrayContaining(["claude-sonnet-5-6", "claude-opus-5-6"]),
+        );
         // No GET /api/instances in between: the PATCH itself reconciled.
-        expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude2", model: "claude-opus-5-5" });
+        expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude2", model: "claude-sonnet-5-6" });
       } finally {
         await api("PATCH", "/api/instances/claude2", { cli: FAKE_CLAUDE_CLI });
       }
@@ -10741,13 +10760,30 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
   });
 
   it("saves a retired id as Latest of its successor class, with the real slug in model", async () => {
-    await withBot("Lineage Retired", async (bot) => {
-      const saved = await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-3-7-sonnet" },
+    const newerCli = join(home, "fake-claude-retired-newer");
+    writeFileSync(
+      newerCli,
+      [
+        "#!/usr/bin/env node",
+        'process.env.FAKE_CLAUDE_VERSION = "2.1.284 (Claude Code)";',
+        "delete process.env.FAKE_CLAUDE_DUMP;",
+        `await import(${JSON.stringify(pathToFileURL(FAKE_CLAUDE_CLI).href)});`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    try {
+      await api("PATCH", "/api/instances/claude2", { cli: newerCli });
+      await withBot("Lineage Retired", async (bot) => {
+        const saved = await api("PATCH", `/api/bots/${bot.id}`, {
+          modelSelection: { instanceId: "claude2", model: "claude-3-7-sonnet" },
+        });
+        expect(saved.status).toBe(200);
+        expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude2", model: "claude-sonnet-5-6", latest: "sonnet" });
       });
-      expect(saved.status).toBe(200);
-      expect(await selectionOf(bot.id)).toMatchObject({ instanceId: "claude", model: "claude-sonnet-5", latest: "sonnet" });
-    });
+    } finally {
+      await api("PATCH", "/api/instances/claude2", { cli: FAKE_CLAUDE_CLI });
+    }
   });
 
   it("resolves a Latest pick, pins on latest: null, and refuses a malformed class", async () => {
@@ -10797,7 +10833,7 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
           ...sonnet,
           contextCap: 524_288,
           maxOutputTokens: 8192,
-          fallbacks: [{ instanceId: "claude2", model: "claude-opus-5", maxOutputTokens: 4096 }],
+          fallbacks: [{ instanceId: "claude2", model: "claude-opus-5-6", maxOutputTokens: 4096 }],
         },
       })).status).toBe(200);
       expect(await selectionOf(bot.id)).toMatchObject({ contextCap: 524_288, maxOutputTokens: 8192 });
@@ -10805,14 +10841,14 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
       // The shipped iOS app decodes instanceId, model, effort and fallbacks
       // only, so an effort edit from the phone re-sends exactly that.
       const phone = await api("PATCH", `/api/bots/${bot.id}/profile`, {
-        modelSelection: { ...sonnet, effort: "high", fallbacks: [{ instanceId: "claude2", model: "claude-opus-5" }] },
+        modelSelection: { ...sonnet, effort: "high", fallbacks: [{ instanceId: "claude2", model: "claude-opus-5-6" }] },
       });
       expect(phone.status).toBe(200);
       expect(await selectionOf(bot.id)).toMatchObject({
         effort: "high",
         contextCap: 524_288,
         maxOutputTokens: 8192,
-        fallbacks: [{ instanceId: "claude2", model: "claude-opus-5", maxOutputTokens: 4096 }],
+        fallbacks: [{ instanceId: "claude2", model: "claude-opus-5-6", maxOutputTokens: 4096 }],
       });
     });
   });
@@ -10844,10 +10880,10 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
         modelSelection: { ...sonnet, contextCap: 524_288, maxOutputTokens: 8192 },
       })).status).toBe(200);
       expect((await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-opus-5" },
+        modelSelection: { instanceId: "claude", model: "claude-opus-5-6" },
       })).status).toBe(200);
       const moved = await selectionOf(bot.id);
-      expect(moved).toMatchObject({ model: "claude-opus-5" });
+      expect(moved).toMatchObject({ model: "claude-opus-5-6" });
       expect(moved?.contextCap).toBeUndefined();
       expect(moved?.maxOutputTokens).toBeUndefined();
     });
@@ -10857,33 +10893,33 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
     await withBot("Lineage Bad Class", async (bot) => {
       const before = await selectionOf(bot.id);
       const typo = await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnett" },
+        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnett" },
       });
       expect(typo.status).toBe(400);
       expect(typo.body.error).toMatch(/latest "sonnett" in primary is not a model class/);
 
       const mismatch = await api("PATCH", `/api/bots/${bot.id}`, {
-        modelSelection: { instanceId: "claude", model: "claude-opus-5", latest: "sonnet" },
+        modelSelection: { instanceId: "claude", model: "claude-opus-5-6", latest: "sonnet" },
       });
       expect(mismatch.status).toBe(400);
-      expect(mismatch.body.error).toMatch(/does not match model "claude-opus-5"/);
+      expect(mismatch.body.error).toMatch(/does not match model "claude-opus-5-6"/);
 
       // Fallbacks and tasks go through the same check.
       const inFallback = await api("PATCH", `/api/bots/${bot.id}`, {
         modelSelection: {
           instanceId: "claude",
-          model: "claude-sonnet-5-5",
-          fallbacks: [{ instanceId: "claude2", model: "claude-sonnet-5-5", latest: "sonnett" }],
+          model: "claude-sonnet-5-6",
+          fallbacks: [{ instanceId: "claude2", model: "claude-sonnet-5-6", latest: "sonnett" }],
         },
       });
       expect(inFallback.status).toBe(400);
       expect(inFallback.body.error).toMatch(/in fallback 1/);
       const onTask = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, {
-        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnett" },
+        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnett" },
       });
       expect(onTask.status).toBe(400);
       const apply = await api("POST", "/api/bots/apply-model-defaults", {
-        slots: { primary: { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnett" } },
+        slots: { primary: { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnett" } },
       });
       expect(apply.status).toBe(400);
 
@@ -10892,8 +10928,8 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
   });
 
   it("keeps a float when an older client writes back the slug it read before the float moved on", async () => {
-    // The fixture CLI is too old to list Sonnet 5.5, so this story runs on a
-    // CLI that reports 2.1.284, where Latest Sonnet resolves to 5.5.
+    // The fixture CLI is too old to list Sonnet 5.6, so this story runs on a
+    // CLI that reports 2.1.284, where Latest Sonnet resolves to 5.6.
     const newerCli = join(home, "fake-claude-newer-sonnet");
     writeFileSync(
       newerCli,
@@ -10912,9 +10948,9 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
         expect((await api("PATCH", `/api/bots/${bot.id}`, {
           modelSelection: { instanceId: "claude2", model: "claude-sonnet-5", latest: "sonnet" },
         })).status).toBe(200);
-        expect(await selectionOf(bot.id)).toMatchObject({ model: "claude-sonnet-5-5", latest: "sonnet" });
+        expect(await selectionOf(bot.id)).toMatchObject({ model: "claude-sonnet-5-6", latest: "sonnet" });
         // The shipped iOS app read `claude-sonnet-5` while the float pointed
-        // there, the harness has since moved it to 5.5, and the app writes its
+        // there, the harness has since moved it to 5.6, and the app writes its
         // copy back with no `latest`.
         const stale = await api("PATCH", `/api/bots/${bot.id}`, {
           modelSelection: { instanceId: "claude2", model: "claude-sonnet-5", effort: "high" },
@@ -10922,7 +10958,7 @@ describe("model lineage over HTTP: saved selections move forward, never aliased"
         expect(stale.status).toBe(200);
         expect(await selectionOf(bot.id)).toMatchObject({
           instanceId: "claude2",
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-5-6",
           latest: "sonnet",
           effort: "high",
         });

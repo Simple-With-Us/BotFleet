@@ -20,7 +20,7 @@ const UNVERIFIED_BADGE = "Unverified";
 const UNVERIFIED_BADGE_TITLE =
   "Codex could not confirm its model list just now.\u00A0 This row comes from BotFleet's built-in fallback, so the model may not be available on your account.";
 
-const UNVERIFIED_LEVELS = ["low", "medium", "high", "xhigh"] as const;
+const UNVERIFIED_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 function unverifiedRow(id: string, label: string): ModelCatalog["options"][number] {
   return {
@@ -48,14 +48,13 @@ function unverifiedRow(id: string, label: string): ModelCatalog["options"][numbe
  * release; do not add them back on a guess.
  */
 export const STATIC_CODEX_MODELS: ModelCatalog = {
-  // Luna stays the default, as the owner asked when GPT-6 landed, now on
-  // gpt-6-luna which Codex 0.166.0 serves.  The live catalog's own default
-  // replaces it whenever Codex answers.
-  default: "gpt-6-luna",
+  // Latest verified Codex catalog (0.179.0 models_cache.json, 2026-12-24).
+  // The live catalog's own default replaces this whenever Codex answers.
+  default: "gpt-6.2-sol",
   options: [
-    unverifiedRow("gpt-6.1-sol", "GPT-6.1 Sol"),
+    unverifiedRow("gpt-6.3-astra", "GPT-6.3 Astra"),
+    unverifiedRow("gpt-6.2-sol", "GPT-6.2 Sol"),
     unverifiedRow("gpt-6.1-terra", "GPT-6.1 Terra"),
-    unverifiedRow("gpt-6-astra", "GPT-6 Astra"),
     unverifiedRow("gpt-6-luna", "GPT-6 Luna"),
   ],
 };
