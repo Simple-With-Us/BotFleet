@@ -15,7 +15,7 @@ import {
   type ExecFileOptions,
   type SpawnOptions,
 } from "node:child_process";
-import { statSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 
 /** How long a driver may answer a timed-out `--version` (or sign-in) probe
  * with the last answer a REAL probe returned.  Matches the registry's
@@ -468,7 +468,22 @@ export type WorkingFolderFault = "absent" | "unreadable" | "not_a_directory";
 export function workingFolderFault(dir: string | null | undefined): { dir: string; fault: WorkingFolderFault } | null {
   if (!dir) return null;
   try {
-    return statSync(dir).isDirectory() ? null : { dir, fault: "not_a_directory" };
+    if (!statSync(dir).isDirectory()) return { dir, fault: "not_a_directory" };
+    // Stat only needs read permission on the directory entry, so a folder
+    // with no search permission (mode 0600) still reads as a directory even
+    // though a child process cannot enter it. The search permission is what
+    // decides whether the folder can be entered, so check it here: a spawn
+    // that fails with EACCES in such a folder is a folder fault, and the
+    // caller must not blame the executable or offer to install it.
+    try {
+      accessSync(dir, constants.X_OK);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") return { dir, fault: "absent" };
+      if (code === "ENOTDIR") return { dir, fault: "not_a_directory" };
+      return { dir, fault: "unreadable" };
+    }
+    return null;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     // ENOTDIR means the path itself is not a folder (a component of it is
