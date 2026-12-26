@@ -38,6 +38,8 @@ const USER_OR_POLICY_STOPS = new Set([
 const NON_WEDGE_ERROR_STOPS = new Set([
   "error:invalid_credentials",
   "error:inactive_subscription",
+  "error:account_cap",
+  "error:quota_or_region_restriction",
 ]);
 
 export function isNoOutputWedgeStop(stopReason: string | null | undefined): boolean {

@@ -520,20 +520,24 @@ const CLAUDE_MODEL_ID = /^[a-z0-9][a-z0-9._:/-]*$/i;
 
 /** Rewrite a leftover API slug (`orcarouter/Qwen…`) to `host::model` when a
  *  local host is serving it, so the turn injects instead of asking for /login.
- *  Official cloud ids and already-encoded inject ids skip the probe. */
+ *  Already-encoded inject ids skip the probe;  every other id is offered to
+ *  the inject map first, because a custom row can share the official
+ *  claude-<class>- namespace. */
 async function resolveClaudeTurnModel(
   model: string | null | undefined,
   env: Record<string, string | undefined>,
 ): Promise<string | null | undefined> {
-  if (
-    !model ||
-    decodeInjectId(model) ||
-    /^claude-(?:fable|opus|sonnet|haiku)-/i.test(model) ||
-    STATIC_CLAUDE_MODELS.options.some((option) => option.id === model)
-  ) {
+  if (!model || decodeInjectId(model)) {
     return model;
   }
-  return resolveInjectId(model, await probeLocalInjects(env)) ?? model;
+  // The inject resolution runs first, even for ids in the official
+  // claude-<class>- namespace:  an operator-added custom row can carry an
+  // id in that namespace (e.g. claude-sonnet-5-custom), and sending it to
+  // the CLI unresolved is an unknown-model failure.  Only an id no local
+  // inject claims falls through to the verbatim model.
+  const resolved = await resolveInjectId(model, await probeLocalInjects(env));
+  if (resolved) return resolved;
+  return model;
 }
 
 function claudeConfigDir(env: Record<string, string | undefined>): string {
@@ -2547,9 +2551,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       await requireStrictMcp();
       if (signal?.aborted) throw new Error("Claude review aborted");
       return new Promise((resolve, reject) => {
-        const reviewModel = claudeModelsTooNewFor(lastKnownVersion.get()).has("claude-haiku-5-5")
-          ? "claude-haiku-4-5"
-          : "claude-haiku-5-5";
+        const reviewModel =
+          !lastKnownVersion.get() || claudeModelsTooNewFor(lastKnownVersion.get()).has("claude-haiku-5-5")
+            ? "claude-haiku-4-5"
+            : "claude-haiku-5-5";
         const child = spawnCli(
           config.cli,
           [
