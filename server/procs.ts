@@ -479,7 +479,9 @@ export function workingFolderFault(dir: string | null | undefined): { dir: strin
       accessSync(dir, constants.X_OK);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "EACCES" || code === "EPERM") return { dir, fault: "unreadable" };
+      if (code === "ENOENT") return { dir, fault: "absent" };
+      if (code === "ENOTDIR") return { dir, fault: "not_a_directory" };
+      return { dir, fault: "unreadable" };
     }
     return null;
   } catch (err) {

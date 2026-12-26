@@ -119,7 +119,7 @@ describe("describeSpawnFailure: the other codes keep their meaning", () => {
   });
 });
 
-describe("describeSpawnFailure: a folder that cannot be entered is not a missing CLI", () => {
+describe.skipIf(process.platform === "win32")("describeSpawnFailure: a folder that cannot be entered is not a missing CLI", () => {
   it("names a folder with no search permission instead of blaming the CLI", () => {
     // Mode 0600: the directory entry can be stat-ed, so the folder looks
     // like a directory, but it carries no search permission, so a child
@@ -141,6 +141,9 @@ describe("describeSpawnFailure: a folder that cannot be entered is not a missing
     }
   });
 
+});
+
+describe("describeSpawnFailure: a folder that can be entered", () => {
   it("still treats a folder that can be entered as usable", () => {
     const folder = mkdtempSync(join(tmpdir(), "botfleet-searchable-"));
     try {
