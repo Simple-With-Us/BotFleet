@@ -938,17 +938,17 @@ test("the ship readiness is external installability, and never prints a false su
   // build's external-group assignment and public-link state instead.
   const readyBranch = mjs.slice(mjs.indexOf('method === "ensure-tf-ready"'));
   assert.doesNotMatch(readyBranch, /countInternalTesters\(/);
-  assert.match(readyBranch, /externalInstallability\(/);
-  assert.match(readyBranch, /process\.exit\(nobody \? 5 : reach\.ok \? 0 : 6\)/);
+  assert.match(readyBranch, /exactExternalReadiness\(/);
+  assert.match(readyBranch, /process\.exit\(readiness\.rc\)/);
   const rcSh = read("scripts/ios-fleet/tf-ready-rc.sh");
-  assert.match(rcSh, /no external TestFlight group with testers or a public link/);
+  assert.match(rcSh, /no reachable external TestFlight group containing this build/);
   assert.match(rcSh, /::warning title=TestFlight has no reachable external tester::/);
   assert.doesNotMatch(rcSh, /can install this build/);
   assert.match(rcSh, /installability is unverified/);
   assert.match(rcSh, /::warning title=TestFlight installability unverified::/);
   assert.match(sh, /source "\$\{FLEET_DIR\}\/tf-ready-rc\.sh"/);
   assert.match(sh, /handle_ensure_tf_ready_rc "\$rc"/);
-  assert.equal(rcSh.split("TestFlight external install path is live for ${BUNDLE_ID} (an external group has testers or an enabled public link); the standing-testers sync assigns and verifies this build next").length - 1, 1);
+  assert.equal(rcSh.split("TestFlight external install path is verified for ${BUNDLE_ID} build ${BUILD_NUM}").length - 1, 1);
   assert.doesNotMatch(sh, /TestFlight external testers can install this build/);
   assert.doesNotMatch(sh, /TestFlight internal testers can install this build/);
   // The sync step must NOT re-create the internal group; it deletes leftovers.
@@ -1224,42 +1224,76 @@ test("post-sync tf-ready fails fast when apps.json metadata is incomplete", () =
   }
 });
 
-test("externalInstallability defers tester-read failures behind public links and counts missing-flag groups as external", async () => {
-  const { externalInstallability } = await import("./ios-fleet/asc-api.mjs");
-  const grp = (id, name, internal, link) => {
-    const attributes = { name, publicLinkEnabled: link };
-    if (internal !== undefined) attributes.isInternalGroup = internal;
-    return { id, attributes };
+test("TestFlight approval is bound to a successful exact-build response and its linked beta detail", async () => {
+  const { readExactBuildBetaDetail } = await import("./ios-fleet/asc-api.mjs");
+  const detail = (id, externalBuildState) => ({ type: "buildBetaDetails", id, attributes: { externalBuildState } });
+  const pending = detail("target-detail", "WAITING_FOR_BETA_REVIEW");
+  const older = detail("older-detail", "IN_BETA_TESTING");
+  const fixture = (included) => ({ ok: true, parsed: { data: {
+    type: "builds", id: "target", attributes: { processingState: "VALID", expired: false },
+    relationships: { buildBetaDetail: { data: { type: "buildBetaDetails", id: "target-detail" } } }
+  }, included } });
+  assert.match(readExactBuildBetaDetail({ ...fixture([pending]), ok: false }, "target").error, /read failed/);
+  assert.match(readExactBuildBetaDetail(fixture([older]), "other-build").error, /identity/);
+  assert.match(readExactBuildBetaDetail(fixture([older]), "target").error, /missing or ambiguous/);
+  assert.match(readExactBuildBetaDetail(fixture([pending, detail("target-detail", "IN_BETA_TESTING")]), "target").error, /ambiguous/);
+  const noLink = fixture([older, pending]);
+  delete noLink.parsed.data.relationships;
+  assert.match(readExactBuildBetaDetail(noLink, "target").error, /relationship/);
+  assert.equal(readExactBuildBetaDetail(fixture([older, pending]), "target").detail.externalBuildState, "WAITING_FOR_BETA_REVIEW");
+  assert.equal(readExactBuildBetaDetail(fixture([detail("target-detail", "IN_BETA_TESTING")]), "target").detail.externalBuildState, "IN_BETA_TESTING");
+  noLink.parsed.data.attributes.processingState = "PROCESSING";
+  assert.deepEqual(readExactBuildBetaDetail(noLink, "target"), { processing: true });
+  noLink.parsed.data.attributes.expired = true;
+  assert.equal(readExactBuildBetaDetail(noLink, "target").invalid, true);
+});
+
+test("exact TestFlight readiness requires approval, validity and reachability of the same build in the same group", async () => {
+  const { exactExternalReadiness } = await import("./ios-fleet/asc-api.mjs");
+  const group = (id, isInternalGroup, publicLinkEnabled) => ({ id, type: "betaGroups", attributes: { isInternalGroup, publicLinkEnabled } });
+  const ok = (data, next) => ({ ok: true, status: 200, parsed: { data, links: { next } } });
+  const deny = { ok: false, status: 403, parsed: { errors: [{ detail: "denied" }] } };
+  const target = [{ id: "target", type: "builds", attributes: { version: "2126" } }], older = [{ id: "older", type: "builds", attributes: { version: "2126" } }];
+  const run = async ({ groups = [group("g1", false, true)], routes = {}, attrs = {}, externalState = "IN_BETA_TESTING", noReads = false } = {}) => {
+    const api = async (method, path) => {
+      assert.equal(noReads, false);
+      assert.equal(method, "GET");
+      const key = path.split("?")[0];
+      if (key === "/v1/apps/app/betaGroups") return ok(groups);
+      assert.ok(key in routes, path);
+      return routes[key];
+    };
+    return exactExternalReadiness({ api, appId: "app", buildId: "target",
+      attrs: { processingState: "VALID", expired: false, ...attrs }, externalState });
   };
-  const listRes = (data) => ({ status: 200, ok: true, parsed: { data }, text: "" });
-  const failRes = { status: 500, ok: false, parsed: { errors: [{ detail: "boom" }] }, text: "" };
-
-  // A later group's public link settles installability even when an earlier
-  // group's tester read fails transiently.
-  const api1 = async (m, path) => path.includes("/betaTesters") ? failRes
-    : listRes([grp("g-bad", "Public Beta", false, false), grp("g-link", "Beta Link", false, true)]);
-  const linked = await externalInstallability({ api: api1, buildId: "b1" });
-  assert.equal(linked.ok, true);
-  assert.equal(linked.installable, true);
-  assert.match(linked.detail, /Beta Link/);
-
-  // A missing isInternalGroup flag is not known-internal, so it counts as external.
-  const api2 = async () => listRes([grp("g1", "Public Beta", undefined, true)]);
-  const missingFlag = await externalInstallability({ api: api2, buildId: "b1" });
-  assert.equal(missingFlag.installable, true);
-
-  // A transport throw is unreadable, never a crash of ensure-tf-ready.
-  const apiThrow = async () => { throw new Error("socket hangup"); };
-  const thrown = await externalInstallability({ api: apiThrow, buildId: "b1" });
-  assert.equal(thrown.ok, false);
-  assert.equal(thrown.installable, false);
-  assert.match(thrown.error, /socket hangup/);
-
-  // Every tester read failing and no link anywhere is unverified, not uninstallable.
-  const api3 = async (m, path) => path.includes("/betaTesters") ? failRes : listRes([grp("g1", "Public Beta", false, false)]);
-  const unreadable = await externalInstallability({ api: api3, buildId: "b1" });
-  assert.equal(unreadable.ok, false);
-  assert.equal(unreadable.installable, false);
+  for (const externalState of ["WAITING_FOR_BETA_REVIEW", "IN_BETA_REVIEW"]) {
+    assert.equal((await run({ externalState, noReads: true })).rc, 7);
+  }
+  for (const externalState of ["READY_FOR_BETA_SUBMISSION", "BETA_REJECTED", "IN_EXPORT_COMPLIANCE"]) {
+    assert.equal((await run({ externalState, noReads: true })).rc, 8);
+  }
+  assert.equal((await run({ externalState: "", noReads: true })).rc, 6);
+  assert.equal((await run({ attrs: { expired: true }, noReads: true })).rc, 8);
+  assert.equal((await run({ attrs: { processingState: "FAILED" }, noReads: true })).rc, 8);
+  assert.equal((await run({ attrs: { expired: undefined }, noReads: true })).rc, 6);
+  assert.equal((await run({ routes: { "/v1/betaGroups/g1/builds": ok(older) } })).rc, 5);
+  assert.equal((await run({ routes: { "/v1/betaGroups/g1/builds": deny } })).rc, 6);
+  assert.equal((await run({ groups: [group("g1", true, true), group("g2", undefined, true)], noReads: false })).rc, 6);
+  const page2 = "/v1/betaGroups/g1/builds-page2";
+  const exact = await run({ routes: { "/v1/betaGroups/g1/builds": ok(older, page2), [page2]: ok(target) } });
+  assert.equal(exact.rc, 0);
+  assert.equal(exact.groupId, "g1");
+  const split = {
+    groups: [group("g1", false, true), group("g2", false, false)],
+    routes: { "/v1/betaGroups/g1/builds": ok(older), "/v1/betaGroups/g2/builds": ok(target), "/v1/betaGroups/g2/betaTesters": ok([]) }
+  };
+  assert.equal((await run(split)).rc, 5);
+  split.routes["/v1/betaGroups/g2/betaTesters"] = ok([{ id: "tester", type: "betaTesters", attributes: {} }]);
+  assert.equal((await run(split)).groupId, "g2");
+  split.routes["/v1/betaGroups/g1/builds"] = deny;
+  assert.equal((await run(split)).groupId, "g2");
+  split.routes["/v1/betaGroups/g2/betaTesters"] = deny;
+  assert.equal((await run(split)).rc, 6);
 });
 
 test("deleteInternalGroups deletes only internal groups, tolerates 404, and warns instead of throwing on failure", async () => {
@@ -1289,36 +1323,6 @@ test("deleteInternalGroups deletes only internal groups, tolerates 404, and warn
 
   const failing = async (method) => method === "GET" ? listRes([group("g1", "Internal Testers", true)]) : { status: 500, ok: false, parsed: { errors: [{ detail: "boom" }] }, text: "" };
   assert.deepEqual(await deleteInternalGroups({ api: failing, appId: "6820175685", log, warn }), { deleted: 0, failed: 1 }, "a failed delete warns, never throws");
-});
-
-test("externalInstallability follows the external-group/public-link policy", async () => {
-  const { externalInstallability } = await import("./ios-fleet/asc-api.mjs");
-  const group = (id, name, internal, publicLink = false) => ({ id, type: "betaGroups", attributes: { name, isInternalGroup: internal, publicLinkEnabled: publicLink } });
-  const listRes = (data) => ({ status: 200, ok: true, parsed: { data }, text: "" });
-
-  // A public link alone makes the build installable, even with zero testers.
-  let calls = 0;
-  const linkOnly = async () => { calls += 1; return listRes([group("g1", "Public Beta", false, true)]); };
-  assert.deepEqual(await externalInstallability({ api: linkOnly, buildId: "b1" }).then((o) => ({ ok: o.ok, installable: o.installable })), { ok: true, installable: true });
-  assert.equal(calls, 1, "the public link short-circuits the tester read");
-
-  // Testers without a public link are installable; an empty group is not.
-  const withTesters = async (method, path) => path.includes("/betaTesters")
-    ? listRes([{ id: "t1", type: "betaTesters", attributes: { email: "a@b.c" } }])
-    : listRes([group("g1", "Public Beta", false, false)]);
-  assert.deepEqual(await externalInstallability({ api: withTesters, buildId: "b1" }).then((o) => ({ ok: o.ok, installable: o.installable })), { ok: true, installable: true });
-  const emptyGroup = async (method, path) => path.includes("/betaTesters") ? listRes([]) : listRes([group("g1", "Public Beta", false, false)]);
-  assert.deepEqual(await externalInstallability({ api: emptyGroup, buildId: "b1" }).then((o) => ({ ok: o.ok, installable: o.installable })), { ok: true, installable: false });
-
-  // Internal groups never count, even with testers.
-  const internalOnly = async () => listRes([group("g-int", "Internal Testers", true)]);
-  assert.deepEqual(await externalInstallability({ api: internalOnly, buildId: "b1" }).then((o) => ({ ok: o.ok, installable: o.installable })), { ok: true, installable: false });
-
-  // A failed read is ok:false, which is not the same as uninstallable.
-  const failing = async () => ({ status: 401, ok: false, parsed: { errors: [{ detail: "denied" }] }, text: "" });
-  const out = await externalInstallability({ api: failing, buildId: "b1" });
-  assert.equal(out.ok, false);
-  assert.equal(out.installable, false);
 });
 
 test("a --platform with no value is refused instead of planning the legacy build", () => {

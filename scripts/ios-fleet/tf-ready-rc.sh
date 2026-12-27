@@ -16,6 +16,8 @@ tf_ready_rc_summary_label() {
     0) echo "external TestFlight install path is live" ;;
     5) echo "processed but no external tester can install yet" ;;
     6) echo "processed but external installability is unverified" ;;
+    7) echo "uploaded; external Beta App Review pending" ;;
+    8) echo "uploaded; exact build not approved or invalid for external testing" ;;
     3) echo "upload ok; ASC not IN_BETA_TESTING yet" ;;
     4) echo "build not surfaced; export compliance not declared" ;;
     2) echo "ensure-tf-ready API/usage error; export compliance not declared" ;;
@@ -29,11 +31,11 @@ handle_ensure_tf_ready_rc() {
   local rc="${1:?}"
   case "$rc" in
     0)
-      log "TestFlight external install path is live for ${BUNDLE_ID} (an external group has testers or an enabled public link); the standing-testers sync assigns and verifies this build next"
+      log "TestFlight external install path is verified for ${BUNDLE_ID} build ${BUILD_NUM}"
       return 0
       ;;
     5)
-      log "warning: build ${BUILD_NUM} is processed but ${BUNDLE_ID} has no external TestFlight group with testers or a public link; nobody can install it yet"
+      log "warning: build ${BUILD_NUM} is processed but ${BUNDLE_ID} has no reachable external TestFlight group containing this build; nobody can install it yet"
       log "warning: the Sync standing TestFlight testers step assigns the external group; otherwise enable the public link under TestFlight > External Testing"
       if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
         echo "::warning title=TestFlight has no reachable external tester::${BUNDLE_ID} build ${BUILD_NUM} is processed but no external tester can install it.  Check the Sync standing TestFlight testers step."
@@ -45,6 +47,10 @@ handle_ensure_tf_ready_rc() {
       if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
         echo "::warning title=TestFlight installability unverified::${BUNDLE_ID} build ${BUILD_NUM} is processed but the external installability could not be read.  Check TestFlight."
       fi
+      return 0
+      ;;
+    7|8)
+      log "build ${BUILD_NUM}: $(tf_ready_rc_summary_label "$rc")"
       return 0
       ;;
     3)
