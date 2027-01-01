@@ -123,7 +123,7 @@ export function getAutocompleteCandidates(
       }
     } else {
       // Direct chat: prioritize the current bot, followed by the rest of the fleet
-      const sortedBots = ctx.bots.filter((b) => !b.hidden).toSorted((a, b) => {
+      const sortedBots = ctx.bots.filter((b) => !b.hidden).sort((a, b) => {
         if (a.id === ctx.currentBotId) return -1;
         if (b.id === ctx.currentBotId) return 1;
         return a.name.localeCompare(b.name);
