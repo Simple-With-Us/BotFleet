@@ -50,8 +50,6 @@ describe("readGrokModelCatalog", () => {
         BUILD_FAST,
         COMPOSER,
         GROK_BUILD,
-        { id: "grok-4.6", label: "Grok 4.6" },
-        { id: "grok-4.5", label: "Grok 4.5" },
       ],
     });
   });
@@ -60,7 +58,8 @@ describe("readGrokModelCatalog", () => {
     const ids = STATIC_GROK_MODELS.options.map((o) => o.id);
     expect(ids.indexOf("composer-2.5")).toBe(ids.indexOf("grok-4.7-build-fast") + 1);
     expect(ids.indexOf("grok-build-0.1")).toBe(ids.indexOf("composer-2.5") + 1);
-    expect(ids.indexOf("grok-build-0.1")).toBeLessThan(ids.indexOf("grok-4.6"));
+    expect(ids).not.toContain("grok-4.6");
+    expect(ids).not.toContain("grok-4.5");
     // xAI has not documented composer-2.5-fast, so it is not offered.
     expect(ids).not.toContain("composer-2.5-fast");
     expect(STATIC_GROK_MODELS.default).toBe("grok-4.7");
@@ -92,8 +91,6 @@ name = "GLM local"
       BUILD_FAST,
       COMPOSER,
       GROK_BUILD,
-      { id: "grok-4.6", label: "Grok 4.6" },
-      { id: "grok-4.5", label: "Grok 4.5" },
       { id: "local-glm", label: "GLM local", custom: true },
     ]);
     expect(catalog.options.filter((o) => o.id === "composer-2.5")).toHaveLength(1);
@@ -108,7 +105,7 @@ name = "GLM local"
 [models]
 default = "ollama-ornith-35b-bf16"
 
-[model."grok-4.6"]
+[model."grok-4.7"]
 name = "should not replace the cloud label"
 
 [model."ollama-ornith-35b-bf16"]
@@ -127,8 +124,6 @@ name = "MiniMax M3 4bit (oMLX)"
         BUILD_FAST,
         COMPOSER,
         GROK_BUILD,
-        { id: "grok-4.6", label: "Grok 4.6" },
-        { id: "grok-4.5", label: "Grok 4.5" },
         { id: "ollama-ornith-35b-bf16", label: "ornith:35b-bf16 (Ollama)", custom: true },
         { id: "omlx-minimax-m3", label: "MiniMax M3 4bit (oMLX)", custom: true },
       ],
@@ -153,13 +148,11 @@ name = "OK"
       "grok-4.7-build-fast",
       "composer-2.5",
       "grok-build-0.1",
-      "grok-4.6",
-      "grok-4.5",
       "ok-model",
     ]);
   });
 
-  it.each(["grok-4.6", "grok-4.5"])("preserves an explicitly configured legacy default %s", (model) => {
+  it.each(["grok-4.7", "grok-build-0.1"])("preserves an explicitly configured official default %s", (model) => {
     const home = scratchConfig(`[models]\ndefault = "${model}"\n`);
     expect(readGrokModelCatalog({ HOME: home }).default).toBe(model);
   });

@@ -51,6 +51,7 @@ import {
   applyOwnerDirective,
   classifyModel,
   lineageNotice,
+  OWNER_DIRECTED_DEFAULT_PRIMARY,
   OWNER_DIRECTED_LATEST,
   reconcileChain,
   resumeKeepsStartedModel,
@@ -3709,19 +3710,22 @@ export class Store {
     nameFor: (instanceId: string, model: string) => string;
     botIds?: readonly string[];
     ownerDirective?: boolean;
+    defaultPrimaryDirective?: boolean;
     /** Leave working bots alone; their next turn reconciles them. */
     skipBusy?: boolean;
   }): Array<{ botId: string; notice: string | null }> {
     const driverKindFor = (instanceId: string) => opts.contextFor(instanceId)?.driverKind;
     const markerFile = join(DATA_DIR, MODEL_LINEAGE_MARKER);
     const directiveId = OWNER_DIRECTED_LATEST.id;
+    const defaultPrimaryId = OWNER_DIRECTED_DEFAULT_PRIMARY.id;
     let applied: string[] = [];
     let pendingById: Record<string, string[]> = {};
     // Only the boot pass asks for the one-time move, so the per-dispatch and
     // per-refresh passes never touch the marker file.  A roster that failed
     // to parse is not a roster to migrate.
     const wantDirective = Boolean(opts.ownerDirective) && !this.botsLoadFailed;
-    if (wantDirective) {
+    const wantDefaultPrimary = Boolean(opts.defaultPrimaryDirective) && !this.botsLoadFailed;
+    if (wantDirective || wantDefaultPrimary) {
       try {
         const parsed = JSON.parse(readFileSync(markerFile, "utf8")) as { applied?: unknown; pending?: unknown };
         if (Array.isArray(parsed.applied)) applied = parsed.applied.filter((id): id is string => typeof id === "string");
@@ -3746,6 +3750,12 @@ export class Store {
     const firstDirectivePass = wantDirective && !applied.includes(directiveId);
     const pendingBefore = new Set(wantDirective && !firstDirectivePass ? pendingById[directiveId] ?? [] : []);
     const runDirective = firstDirectivePass || pendingBefore.size > 0;
+    const museCtx = wantDefaultPrimary ? opts.contextFor(OWNER_DIRECTED_DEFAULT_PRIMARY.instanceId) : undefined;
+    const runDefaultPrimary =
+      wantDefaultPrimary &&
+      !applied.includes(defaultPrimaryId) &&
+      Boolean(museCtx && !museCtx.catalogPending);
+    let defaultPrimaryApplied = false;
     const pendingAfter = new Set<string>();
     // Keyed by where the entry sits, never by its model: a regular pass can
     // move a pinned id forward (superseded, retired) before the next boot
@@ -3845,6 +3855,46 @@ export class Store {
           if (!task.modelSelection?.instanceId) dropStaleCursors(task.resumeCursors, next.changes, saved.instanceId);
         }
       }
+      if (runDefaultPrimary && museCtx) {
+        const targetInstance = OWNER_DIRECTED_DEFAULT_PRIMARY.instanceId;
+        const targetModel = OWNER_DIRECTED_DEFAULT_PRIMARY.model;
+        const prevPrimary = bot.modelSelection;
+        const prevEffort = prevPrimary?.effort;
+        const allowedEfforts = museCtx.effortLevels?.(targetModel);
+        const keepEffort = prevEffort && (!allowedEfforts || allowedEfforts.includes(prevEffort)) ? prevEffort : undefined;
+        const fallbacks = (prevPrimary?.fallbacks ?? []).filter(
+          (fb) => !(fb.instanceId === targetInstance && fb.model === targetModel),
+        );
+        const updatedPrimary: ModelSelection = {
+          instanceId: targetInstance,
+          model: targetModel,
+        };
+        if (keepEffort) updatedPrimary.effort = keepEffort;
+        if (fallbacks.length) updatedPrimary.fallbacks = fallbacks;
+        if (
+          prevPrimary?.instanceId !== updatedPrimary.instanceId ||
+          prevPrimary?.model !== updatedPrimary.model ||
+          prevPrimary?.latest !== undefined ||
+          prevPrimary?.effort !== updatedPrimary.effort ||
+          JSON.stringify(prevPrimary?.fallbacks ?? []) !== JSON.stringify(updatedPrimary.fallbacks ?? [])
+        ) {
+          console.log(
+            `model-lineage: ${bot.name} (${bot.id}) bot primary ${prevPrimary?.instanceId}/${prevPrimary?.model} -> ${targetInstance}/${targetModel} (owner default primary)`,
+          );
+          if (prevPrimary?.instanceId && prevPrimary.instanceId !== targetInstance && resumeKeepsStartedModel(driverKindFor(prevPrimary.instanceId))) {
+            delete bot.resumeCursors?.[prevPrimary.instanceId];
+            for (const task of bot.tasks ?? []) {
+              if (!task.modelSelection?.instanceId) delete task.resumeCursors?.[prevPrimary.instanceId];
+            }
+          }
+          bot.modelSelection = updatedPrimary;
+          if (!bot.busy) bot.activeModelSelection = updatedPrimary;
+          notices.push(
+            `Model update: primary → ${opts.nameFor(targetInstance, targetModel)}`,
+          );
+        }
+        defaultPrimaryApplied = true;
+      }
       if (bot.activeModelSelection?.instanceId) {
         bot.activeModelSelection = pass(bot.activeModelSelection).selection;
       }
@@ -3881,7 +3931,7 @@ export class Store {
       this.saveBots();
       this.flushBotsNow();
     }
-    if (runDirective) {
+    if (runDirective || defaultPrimaryApplied) {
       // A bot this pass skipped keeps whatever it still had pending; a bot
       // that no longer exists has nothing left to migrate.
       for (const key of pendingBefore) {
@@ -3898,12 +3948,16 @@ export class Store {
       }
       const pendingChanged =
         pendingAfter.size !== pendingBefore.size || [...pendingAfter].some((key) => !pendingBefore.has(key));
-      if (firstDirectivePass || pendingChanged) {
+      const recordDefaultPrimary = defaultPrimaryApplied && !applied.includes(defaultPrimaryId);
+      if (firstDirectivePass || pendingChanged || recordDefaultPrimary) {
         const pending = { ...pendingById };
         if (pendingAfter.size) pending[directiveId] = [...pendingAfter];
         else delete pending[directiveId];
+        const nextApplied = [...applied];
+        if (firstDirectivePass && !nextApplied.includes(directiveId)) nextApplied.push(directiveId);
+        if (recordDefaultPrimary && !nextApplied.includes(defaultPrimaryId)) nextApplied.push(defaultPrimaryId);
         const marker = {
-          applied: firstDirectivePass ? [...applied, directiveId] : applied,
+          applied: nextApplied,
           ...(Object.keys(pending).length ? { pending } : {}),
         };
         try {

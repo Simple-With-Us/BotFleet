@@ -27,7 +27,7 @@ const claude = instance({
     default: "claude-sonnet-5-5",
     options: [
       { id: "claude-fable-5-1", label: "Claude Fable 5.1", effortLevels: [...EFFORT] },
-      { id: "claude-opus-5-5", label: "Claude Opus 5.5", effortLevels: [...EFFORT] },
+      { id: "claude-opus-5-6", label: "Claude Opus 5.6", effortLevels: [...EFFORT] },
       { id: "claude-opus-5", label: "Claude Opus 5", effortLevels: [...EFFORT] },
       { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", effortLevels: [...EFFORT] },
       { id: "claude-sonnet-5", label: "Claude Sonnet 5", effortLevels: [...EFFORT] },
@@ -69,7 +69,7 @@ describe("picker catalog", () => {
   it("hides superseded rows and keeps local rows", () => {
     expect(offeredOptions(claude).map((o) => o.id)).toEqual([
       "claude-fable-5-1",
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-sonnet-5-5",
       "claude-haiku-4-5",
       "ollama::qwen3",
@@ -80,7 +80,7 @@ describe("picker catalog", () => {
   it("offers Latest rows that name the model each one runs now", () => {
     expect(latestRows(claude).map((r) => `${r.label} → ${r.resolvedLabel}`)).toEqual([
       "Latest Fable → Claude Fable 5.1",
-      "Latest Opus → Claude Opus 5.5",
+      "Latest Opus → Claude Opus 5.6",
       "Latest Sonnet → Claude Sonnet 5.5",
       "Latest Haiku → Claude Haiku 4.5",
     ]);
@@ -122,8 +122,8 @@ describe("saved model status", () => {
       successorLabel: "Latest Grok",
     });
     expect(savedModelStatus(claude, { instanceId: "claude", model: "claude-opus-5" })).toMatchObject({
-      kind: "superseded",
-      badge: "Superseded",
+      kind: "retired",
+      badge: "Retired",
       successorLabel: "Latest Opus",
     });
   });

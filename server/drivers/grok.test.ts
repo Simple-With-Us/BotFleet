@@ -69,8 +69,6 @@ describe("GrokDriver turns (fake fetch)", () => {
     expect(instance.models.options.map((model) => model.id)).toEqual([
       "grok-4.7",
       "grok-build-0.1",
-      "grok-4.6",
-      "grok-4.5",
     ]);
     expect(instance.models.options.find((model) => model.id === "grok-build-0.1")?.label).toBe("Grok Build 0.1");
     expect(instance.models.options.some((model) => model.id === "grok-4.7-build-fast")).toBe(false);
@@ -621,8 +619,6 @@ describe("GrokDriver live model catalog", () => {
     expect(instance.models.options.map((option) => option.id)).toEqual([
       "grok-4.7",
       "grok-build-0.1",
-      "grok-4.6",
-      "grok-4.5",
     ]);
   });
 

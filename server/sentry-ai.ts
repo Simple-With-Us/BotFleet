@@ -1061,7 +1061,7 @@ export function observeRuntimeEvent(event: RuntimeEvent, sink: SentryAiSink | nu
         !event.ok &&
         !runtimeErrorReported &&
         (EXPECTED_TURN_STOPS.has(stopReason) ||
-          (afterInitTimeout && stopReason === "rpc_error") ||
+          (afterInitTimeout && (stopReason === "rpc_error" || stopReason.startsWith("error:"))) ||
           (afterModelTimeout && MODEL_TIMEOUT_STOPS.has(stopReason)));
       if (!event.ok) {
         // A failed turn is the thing an operator wants an Issue for.  Most

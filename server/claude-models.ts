@@ -13,13 +13,11 @@ import type { ModelCatalog } from "./contracts.ts";
 // CLI that lists it (2.1.284+).  server/model-lineage.ts drops it, and Opus
 // 5.5 (2.1.280+), from the catalog an older CLI is shown.
 export const STATIC_CLAUDE_MODELS: ModelCatalog = {
-  default: "claude-sonnet-5-5",
+  default: "claude-sonnet-5-6",
   options: [
-    { id: "claude-fable-5-1", label: "Claude Fable 5.1", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
-    { id: "claude-opus-5-5", label: "Claude Opus 5.5", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
-    { id: "claude-opus-5", label: "Claude Opus 5", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
-    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
-    { id: "claude-sonnet-5", label: "Claude Sonnet 5", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
-    { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", effortLevels: [], supportsEffort: false },
+    { id: "claude-fable-5-2", label: "Claude Fable 5.2", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
+    { id: "claude-opus-5-6", label: "Claude Opus 5.6", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
+    { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", effortLevels: ["low", "medium", "high", "xhigh", "max"], supportsEffort: true },
+    { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", effortLevels: [], supportsEffort: false },
   ],
 };

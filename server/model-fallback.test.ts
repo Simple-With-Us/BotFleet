@@ -777,7 +777,8 @@ describe("AUTO_FALLBACK_PRIORITY — #90 auto-failover ordering", () => {
   });
 
   it("prefers minimax over the lower-priority openaiCompat and grok instances", () => {
-    expect(pick(["grok", "openaiCompat", "minimax"])).toBe("minimax");
+    expect(pick(["grok", "openaiCompat", "minimax"])).toBe("grok");
+    expect(pick(["openaiCompat", "minimax"])).toBe("minimax");
   });
 
   it("still prefers codex over minimax — the ladder is codex, then minimax, then openaiCompat", () => {
@@ -787,15 +788,22 @@ describe("AUTO_FALLBACK_PRIORITY — #90 auto-failover ordering", () => {
 
   it("trims Claude defaults the detected CLI is too old to run before picking failover", () => {
     const cliVersion = "2.1.279";
+    const claudeWithLegacy = {
+      default: "claude-sonnet-5-6",
+      options: [
+        ...STATIC_CLAUDE_MODELS.options,
+        { id: "claude-sonnet-5", label: "Claude Sonnet 5", effortLevels: ["low", "medium", "high", "xhigh", "max"] as EffortLevel[], supportsEffort: true },
+      ],
+    };
     const described: AutoFallbackCandidate = {
       instanceId: "claude",
       driverKind: "claudeAgent",
       snapshot: { state: "available", authenticated: true },
-      models: STATIC_CLAUDE_MODELS,
+      models: claudeWithLegacy,
     };
     const runnable = {
       ...described,
-      models: withoutModelsTooNewForCli(described.driverKind!, STATIC_CLAUDE_MODELS, cliVersion),
+      models: withoutModelsTooNewForCli(described.driverKind!, claudeWithLegacy, cliVersion),
     };
     const chain = eligibleAutoFallbackChain([runnable], {
       botId: "bot-1",
@@ -804,15 +812,16 @@ describe("AUTO_FALLBACK_PRIORITY — #90 auto-failover ordering", () => {
       priority: AUTO_FALLBACK_PRIORITY,
     });
     expect(chain[0]?.model).toBe("claude-sonnet-5");
-    expect(chain[0]?.model).not.toBe("claude-sonnet-5-5");
+    expect(chain[0]?.model).not.toBe("claude-sonnet-5-6");
   });
 
-  it("leaves every existing CLI ordering unchanged: claude, antigravity, gemini, codex, openaiCompat, grok", () => {
-    expect(pick(["grok", "codex", "openaiCompat", "claude", "gemini", "antigravity"])).toBe("claude");
-    expect(pick(["grok", "codex", "openaiCompat", "gemini", "antigravity"])).toBe("antigravity");
-    expect(pick(["grok", "codex", "openaiCompat", "gemini"])).toBe("gemini");
+  it("prefers muse first and drops retired gemini from the ordering", () => {
+    expect(pick(["grok", "codex", "openaiCompat", "claude", "muse", "antigravity"])).toBe("muse");
+    expect(pick(["grok", "codex", "openaiCompat", "claude", "antigravity"])).toBe("claude");
+    expect(pick(["grok", "codex", "openaiCompat", "antigravity"])).toBe("antigravity");
     expect(pick(["grok", "codex", "openaiCompat"])).toBe("codex");
-    expect(pick(["grok", "openaiCompat"])).toBe("openaiCompat");
+    expect(pick(["grok", "openaiCompat"])).toBe("grok");
+    expect(AUTO_FALLBACK_PRIORITY).not.toContain("gemini");
   });
 
   it("sorts an unlisted driver last, behind every named rung of the ladder", () => {
@@ -821,10 +830,12 @@ describe("AUTO_FALLBACK_PRIORITY — #90 auto-failover ordering", () => {
     expect(pick(["custom-engine"])).toBe("custom-engine");
   });
 
-  it("places minimax after codex and before openaiCompat in the array itself", () => {
+  it("places muse first, then claude, antigravity, codex, minimax, openaiCompat", () => {
+    const museIdx = AUTO_FALLBACK_PRIORITY.indexOf("muse");
     const codexIdx = AUTO_FALLBACK_PRIORITY.indexOf("codex");
     const minimaxIdx = AUTO_FALLBACK_PRIORITY.indexOf("minimax");
     const openaiCompatIdx = AUTO_FALLBACK_PRIORITY.indexOf("openaiCompat");
+    expect(museIdx).toBe(0);
     expect(codexIdx).toBeGreaterThanOrEqual(0);
     expect(codexIdx).toBeLessThan(minimaxIdx);
     expect(minimaxIdx).toBeLessThan(openaiCompatIdx);
@@ -1770,7 +1781,7 @@ describe("unattendedModelDowngrade", () => {
     expect(
       unattendedModelDowngrade(pro, {
         unattended: true,
-        isCooling: (_instanceId, model) => model === "gemini-3.8-flash-high",
+        isCooling: (_instanceId, model) => model === "gemini-4-hydrogen-high",
       }),
     ).toEqual(pro);
     // Flash is free: downgrade as usual.
@@ -1779,7 +1790,7 @@ describe("unattendedModelDowngrade", () => {
         unattended: true,
         isCooling: () => false,
       }),
-    ).toEqual({ ...pro, model: "gemini-3.8-flash-high" });
+    ).toEqual({ ...pro, model: "gemini-4-hydrogen-high" });
   });
 
   it("resolves downgrade families from the driver kind for custom instances", () => {
@@ -1790,13 +1801,13 @@ describe("unattendedModelDowngrade", () => {
         { instanceId: "claude2", model: "claude-sonnet-4-5" },
         { unattended: true, driverKind: "claudeAgent" },
       ).model,
-    ).toBe("claude-haiku-4-5");
+    ).toBe("claude-haiku-5-5");
     expect(
       unattendedModelDowngrade(
         { instanceId: "gravity", model: "gemini-3.1-pro-high" },
         { unattended: true, driverKind: "antigravityAgent" },
       ).model,
-    ).toBe("gemini-3.8-flash-high");
+    ).toBe("gemini-4-hydrogen-high");
     // An unknown driver kind downgrades nothing — even when the instance id
     // looks like a reserved family (openai-compat mounted as "claude").
     expect(
@@ -1818,7 +1829,7 @@ describe("unattendedModelDowngrade", () => {
         { instanceId: "claude", model: "claude-sonnet-5" },
         { unattended: true },
       ).model,
-    ).toBe("claude-haiku-4-5");
+    ).toBe("claude-haiku-5-5");
   });
 
   it("gates effort:low on the model-specific allowed efforts, not engine-wide", () => {
@@ -1846,20 +1857,20 @@ describe("unattendedModelDowngrade", () => {
         {
           unattended: true,
           driverKind: "claudeAgent",
-          effortLevels: (model) => (model === "claude-haiku-4-5" ? ["medium", "high"] : engineWide),
+          effortLevels: (model) => (model === "claude-haiku-5-5" ? ["medium", "high"] : engineWide),
         },
       ),
-    ).toEqual({ instanceId: "claude", model: "claude-haiku-4-5" });
+    ).toEqual({ instanceId: "claude", model: "claude-haiku-5-5" });
     expect(
       unattendedModelDowngrade(
         { instanceId: "claude", model: "claude-sonnet-5" },
         {
           unattended: true,
           driverKind: "claudeAgent",
-          effortLevels: (model) => (model === "claude-haiku-4-5" ? ["low", "medium"] : []),
+          effortLevels: (model) => (model === "claude-haiku-5-5" ? ["low", "medium"] : []),
         },
       ),
-    ).toEqual({ instanceId: "claude", model: "claude-haiku-4-5", effort: "low" });
+    ).toEqual({ instanceId: "claude", model: "claude-haiku-5-5", effort: "low" });
   });
 
   it("maps Antigravity Pro ids to Flash ids the catalog actually offers", () => {
@@ -1870,20 +1881,20 @@ describe("unattendedModelDowngrade", () => {
         { instanceId: "antigravity", model: "gemini-3.1-pro-high" },
         { unattended: true },
       ).model,
-    ).toBe("gemini-3.8-flash-high");
+    ).toBe("gemini-4-hydrogen-high");
     expect(
       unattendedModelDowngrade(
         { instanceId: "antigravity", model: "gemini-3.1-pro-low" },
         { unattended: true },
       ).model,
-    ).toBe("gemini-3.8-flash-low");
+    ).toBe("gemini-4-hydrogen-low");
     // The 2.5 line is retired, so a saved 2.5-pro falls to the catalog default.
     expect(
       unattendedModelDowngrade(
         { instanceId: "antigravity", model: "gemini-2.5-pro" },
         { unattended: true },
       ).model,
-    ).toBe("gemini-3.8-flash-high");
+    ).toBe("gemini-4-hydrogen-high");
     // Custom / local-inject routes outside the static catalog keep the
     // configured model, even with "-pro" in the id.
     for (const model of ["my-proxy-gemini-pro-high", "gemini-3.9-pro-high", "local-qwen-pro"]) {
@@ -1918,7 +1929,7 @@ describe("unattendedModelDowngrade", () => {
         { instanceId: "claude", model: "claude-opus-5" },
         { unattended: true, driverKind: "claudeAgent" },
       ).model,
-    ).toBe("claude-haiku-4-5");
+    ).toBe("claude-haiku-5-5");
   });
 
   it("rewrites only built-in Claude Sonnet/Opus ids, not custom look-alikes", () => {
@@ -1929,20 +1940,20 @@ describe("unattendedModelDowngrade", () => {
     }
     // Catalog ids and older official version ids still downgrade.
     for (const model of ["claude-sonnet-5", "claude-opus-5", "claude-sonnet-4-5", "claude-opus-4-1-20250805"]) {
-      expect(down(model)).toBe("claude-haiku-4-5");
+      expect(down(model)).toBe("claude-haiku-5-5");
     }
   });
 
   it("pins Claude downgrades to the driver's current Haiku", () => {
     expect(
       unattendedModelDowngrade(claude, { unattended: true, effortLevels: ["low"] }),
-    ).toEqual({ ...claude, model: "claude-haiku-4-5", effort: "low" });
+    ).toEqual({ ...claude, model: "claude-haiku-5-5", effort: "low" });
     expect(
       unattendedModelDowngrade(
         { instanceId: "claude", model: "claude-opus-4-1" },
         { unattended: true, effortLevels: ["low"] },
       ),
-    ).toEqual({ instanceId: "claude", model: "claude-haiku-4-5", effort: "low" });
+    ).toEqual({ instanceId: "claude", model: "claude-haiku-5-5", effort: "low" });
   });
 });
 
@@ -2758,5 +2769,86 @@ describe("the account-level cap chip", () => {
     expect(instanceCap?.botId).toBe("*");
     expect(instanceCap?.source).toBe(ACCOUNT_CAP_SOURCE);
     expect(instanceCap?.error).toBe("insufficient_balance");
+  });
+});
+
+describe("QuotaCooldownRegistry antigravity-usage hygiene", () => {
+  it("expires antigravity-usage rows with null resetsAt after 24h and drops MODEL_PLACEHOLDER_M421 on load", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omb-ag-cooldown-"));
+    const file = join(dir, "quota-cooldowns.json");
+    const now = Date.now();
+    const hour = 60 * 60_000;
+    writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        cooldowns: [
+          {
+            botId: "*",
+            instanceId: "antigravity",
+            model: "gemini-4-hydrogen-high",
+            resetsAt: null,
+            error: "quota reached",
+            recordedAt: now - 25 * hour,
+            source: "antigravity-usage",
+          },
+          {
+            botId: "*",
+            instanceId: "antigravity",
+            model: "gemini-4-neon-high",
+            resetsAt: null,
+            error: "quota reached",
+            recordedAt: now - 2 * hour,
+            source: "antigravity-usage",
+          },
+          {
+            botId: "*",
+            instanceId: "antigravity",
+            model: "MODEL_PLACEHOLDER_M421",
+            resetsAt: now + 10 * hour,
+            error: "quota reached",
+            recordedAt: now,
+            source: "antigravity-usage",
+          },
+        ],
+      }),
+    );
+
+    const writes: string[] = [];
+    const registry = new QuotaCooldownRegistry();
+    registry.enablePersist(file, (_path, json) => writes.push(json));
+
+    expect(registry.list(now).map((row) => row.model)).toEqual(["gemini-4-neon-high"]);
+    expect(writes.length).toBeGreaterThan(0);
+    const persisted = JSON.parse(writes.at(-1)!) as { cooldowns: Array<{ model: string }> };
+    expect(persisted.cooldowns.map((row) => row.model)).toEqual(["gemini-4-neon-high"]);
+  });
+
+  it("refreshes recordedAt on unchanged antigravity-usage null-reset readings so active polling keeps the cap alive", () => {
+    vi.useFakeTimers();
+    try {
+      const start = 1_800_000_000_000;
+      const hour = 60 * 60_000;
+      vi.setSystemTime(start);
+      const registry = new QuotaCooldownRegistry();
+      registry.recordInstanceCap("antigravity", "gemini-4-neon-high", {
+        resetsAt: null,
+        error: "quota reached",
+        source: "antigravity-usage",
+      });
+      // Still exhausted at +20h -> refresh recordedAt
+      vi.setSystemTime(start + 20 * hour);
+      registry.recordInstanceCap("antigravity", "gemini-4-neon-high", {
+        resetsAt: null,
+        error: "quota reached",
+        source: "antigravity-usage",
+      });
+      // At +25h (past original 24h TTL, only 5h since last reading), cap stays alive
+      expect(registry.get("*", "antigravity", "gemini-4-neon-high", start + 25 * hour)).toBeDefined();
+      // At +45h (25h after last reading), cap expires
+      expect(registry.get("*", "antigravity", "gemini-4-neon-high", start + 45 * hour)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

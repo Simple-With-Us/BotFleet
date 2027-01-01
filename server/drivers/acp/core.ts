@@ -240,7 +240,7 @@ export function acpMcpServers(turn: Pick<SendTurnInput, "integrations" | "toolSc
 export type AcpSpawnRewrite = {
   cli: string;
   args: string[];
-  env?: { ELECTRON_RUN_AS_NODE: string };
+  env?: Record<string, string>;
 };
 
 export interface AcpConfig {
@@ -336,7 +336,7 @@ export interface AcpSupport {
   spawnArgs(config: AcpConfig, turn: SendTurnInput): string[];
   /** Optional rewrite of the spawned CLI.  DSH sits a stdio bridge in front
    * of stock `dsh` so session/new mcpServers are accepted and delivered. */
-  wrapSpawn?(cli: string, args: string[], turn: SendTurnInput): AcpSpawnRewrite;
+  wrapSpawn?(cli: string, args: string[], turn: SendTurnInput, env?: Record<string, string | undefined>): AcpSpawnRewrite;
   /** How this engine is held to a routine's command allowlist
    *  (`SendTurnInput.toolPolicy`, server/drivers/acp/allowlist.ts).  Absent
    *  means the engine cannot be held:  it runs tools without asking BotFleet
@@ -1223,7 +1223,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           const requestedArgs = toolPolicy && support.allowlist
             ? support.allowlist.spawnArgs(turnConfig, cliTurn)
             : support.spawnArgs(turnConfig, cliTurn);
-          const spawned = support.wrapSpawn?.(config.cli, requestedArgs, cliTurn) ?? {
+          const spawned = support.wrapSpawn?.(config.cli, requestedArgs, cliTurn, env) ?? {
             cli: config.cli,
             args: requestedArgs,
           };
@@ -3127,7 +3127,9 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                         ? "prompt_timeout"
                         : promptWentIdle
                           ? "prompt_stall"
-                          : "rpc_error",
+                          : code
+                            ? `error:${code}`
+                            : "rpc_error",
               );
             }
           }

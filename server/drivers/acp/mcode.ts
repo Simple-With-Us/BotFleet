@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
 import type { EffortLevel, ModelCatalog } from "../../contracts.ts";
-import { createAcpDriver, type AcpSupport } from "./core.ts";
+import { AcpModelRejectedError, createAcpDriver, type AcpSupport } from "./core.ts";
 
 /** The reasoning-effort levels mcode advertises for MiniMax M3.1, beside its
  *  own `default` (which BotFleet spells as "no effort picked" and sends as the
@@ -469,7 +469,7 @@ export function mcodeModelOptionValue(model: string, advertised: unknown): strin
     }
   }
   const names = available.map((o) => String(o?.name ?? o?.value ?? "?")).join(", ") || "none";
-  throw new Error(`MiniMax Code does not offer ${model} for this login - available: ${names}`);
+  throw new AcpModelRejectedError(`MiniMax Code does not offer ${model} for this login - available: ${names}`);
 }
 
 export const McodeAgentDriver = createAcpDriver(support);

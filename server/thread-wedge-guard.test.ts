@@ -20,9 +20,14 @@ describe("isMcodeLockContentionMessage", () => {
 });
 
 describe("isNoOutputWedgeStop", () => {
-  it("includes stall and exit-before-result stops", () => {
+  it("includes stall, exit-before-result, and classified error: stops except auth/account and quota stops", () => {
     expect(isNoOutputWedgeStop("prompt_stall")).toBe(true);
     expect(isNoOutputWedgeStop("exit_before_result")).toBe(true);
+    expect(isNoOutputWedgeStop("rpc_error")).toBe(true);
+    expect(isNoOutputWedgeStop("error:upstream_outage")).toBe(true);
+    expect(isNoOutputWedgeStop("error:quota_or_region_restriction")).toBe(false);
+    expect(isNoOutputWedgeStop("error:invalid_credentials")).toBe(false);
+    expect(isNoOutputWedgeStop("error:inactive_subscription")).toBe(false);
     expect(isNoOutputWedgeStop("interrupted")).toBe(false);
     expect(isNoOutputWedgeStop("cancelled")).toBe(false);
   });

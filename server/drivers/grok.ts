@@ -62,8 +62,6 @@ const MODELS = {
   options: [
     { id: "grok-4.7", label: "Grok 4.7", contextWindow: 500_000, supportsMaxOutput: true },
     { id: "grok-build-0.1", label: "Grok Build 0.1", contextWindow: 256_000, supportsMaxOutput: true },
-    { id: "grok-4.6", label: "Grok 4.6", contextWindow: 500_000, supportsMaxOutput: true },
-    { id: "grok-4.5", label: "Grok 4.5", contextWindow: 500_000, supportsMaxOutput: true },
   ],
 };
 

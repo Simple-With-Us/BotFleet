@@ -39,7 +39,7 @@ import { z } from "zod";
 
 import type { EffortLevel, ModelCatalog } from "../../contracts.ts";
 import { ZCODE_CREDENTIAL_ENV } from "../zcode.ts";
-import { createAcpDriver, type AcpConfig, type AcpSupport } from "./core.ts";
+import { AcpModelRejectedError, createAcpDriver, type AcpConfig, type AcpSupport } from "./core.ts";
 
 /** Reasoning effort for GLM-5.3, read off the bridge's own vocabulary
  *  (dist/config/options.js:  "GLM-5.3: low/high/max; GLM-5-Turbo: enabled/off;
@@ -104,13 +104,13 @@ export const advertisedConfigOptionsSchema = z
     z
       .object({
         id: z.string().optional().catch(undefined),
+        currentValue: z.string().optional().catch(undefined),
         options: z
           .array(
             z
               .object({
                 value: z.string().optional().catch(undefined),
                 name: z.string().optional().catch(undefined),
-                currentValue: z.string().optional().catch(undefined),
               })
               .passthrough()
               // One garbage entry drops itself, not the whole list.
@@ -163,7 +163,7 @@ export function zcodeAcpModelOptionValue(
     }
   }
   const names = available.map((option) => String(option.name ?? option.value ?? "?")).join(", ") || "none";
-  throw new Error(`ZCode does not offer ${wanted} for this sign-in — available: ${names}`);
+  throw new AcpModelRejectedError(`ZCode does not offer ${wanted} for this sign-in — available: ${names}`);
 }
 
 /** Where the bridge looks for credentials, resolved the way it resolves them:

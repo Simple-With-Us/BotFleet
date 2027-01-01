@@ -30,6 +30,10 @@ const WINDOWS: ReadonlyMap<string, number> = new Map([
   ["minimax-m2.1", 204_800],
   ["minimax-m2.1-highspeed", 204_800],
   ["minimax-m2", 204_800],
+  ["muse-spark-1.3-contributor", 1_048_576],
+  ["muse-spark-1.3", 1_048_576],
+  ["muse-wonder-1.0-contributor", 1_048_576],
+  ["muse-wonder-1.0", 1_048_576],
 ]);
 
 /** The published window for a model id, or undefined when it is not known.

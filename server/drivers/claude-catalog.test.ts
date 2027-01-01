@@ -40,15 +40,17 @@ describe("readClaudeModelCatalog", () => {
     });
   });
 
-  it("offers Sonnet 5.5 and Opus 5.5 as untagged official rows, with Sonnet 5.5 the default", () => {
+  it("offers Sonnet 5.6 and Opus 5.6 as untagged official rows, with Sonnet 5.6 the default", () => {
     const catalog = readClaudeModelCatalog({ HOME: join(tmpdir(), "omb-claude-missing-home") });
-    expect(catalog.default).toBe("claude-sonnet-5-5");
-    for (const id of ["claude-sonnet-5-5", "claude-opus-5-5"]) {
+    expect(catalog.default).toBe("claude-sonnet-5-6");
+    for (const id of ["claude-sonnet-5-6", "claude-opus-5-6"]) {
       const row = catalog.options.find((option) => option.id === id);
       // Untagged: a `custom` row would land behind "Use a Local Model".
       expect(row).toMatchObject({ supportsEffort: true, effortLevels: ["low", "medium", "high", "xhigh", "max"] });
       expect(row?.custom).toBeUndefined();
     }
+    expect(catalog.options.some((option) => option.id === "claude-opus-5-5")).toBe(false);
+    expect(catalog.options.some((option) => option.id === "claude-opus-5")).toBe(false);
   });
 
   it("does not list settings.model as a Custom leftover", () => {

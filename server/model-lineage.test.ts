@@ -126,12 +126,12 @@ describe("presentDescribedInstances", () => {
       "grok-build-0.1",
     ]);
     expect(presented[1]!.models.options.map((o) => o.id)).toEqual([
-      "claude-fable-5-1",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "claude-haiku-4-5",
+      "claude-fable-5-2",
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
     ]);
-    expect(presented[1]!.models.default).toBe("claude-sonnet-5-5");
+    expect(presented[1]!.models.default).toBe("claude-sonnet-5-6");
     expect((presented[2]!.models as { live?: boolean }).live).toBe(true);
     // An engine with no lineage comes back as the same object.
     expect(presented[3]).toBe(minimax);
@@ -139,7 +139,21 @@ describe("presentDescribedInstances", () => {
 });
 
 describe("Claude CLI version gate", () => {
-  const claude = lineageContextFor(instances.claude)!;
+  const claudeWithLegacy: FixtureInstance = {
+    driverKind: "claudeAgent",
+    models: {
+      default: "claude-sonnet-5-6",
+      options: [
+        { id: "claude-fable-5-1", label: "Claude Fable 5.1" },
+        { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+        { id: "claude-opus-5", label: "Claude Opus 5" },
+        { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+        { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
+        { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
+      ],
+    },
+  };
+  const claude = lineageContextFor(claudeWithLegacy)!;
   const optionIds = (models: { options: Array<{ id: string }> }) => models.options.map((option) => option.id);
 
   it("reads the version the CLI prints", () => {
@@ -149,11 +163,23 @@ describe("Claude CLI version gate", () => {
   });
 
   it("names the models an older CLI's own catalog does not list yet", () => {
-    expect([...claudeModelsTooNewFor("2.1.232 (Claude Code)")].sort()).toEqual(["claude-opus-5-5", "claude-sonnet-5-5"]);
-    expect([...claudeModelsTooNewFor("2.1.279")].sort()).toEqual(["claude-opus-5-5", "claude-sonnet-5-5"]);
-    // Opus 5.5 landed in 2.1.280; Sonnet 5.5 landed in 2.1.284.
-    expect([...claudeModelsTooNewFor("2.1.280")]).toEqual(["claude-sonnet-5-5"]);
-    expect([...claudeModelsTooNewFor("2.1.283")]).toEqual(["claude-sonnet-5-5"]);
+    expect([...claudeModelsTooNewFor("2.1.232 (Claude Code)")].sort()).toEqual([
+      "claude-haiku-5-5",
+      "claude-opus-5-5",
+      "claude-opus-5-6",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
+    ]);
+    expect([...claudeModelsTooNewFor("2.1.279")].sort()).toEqual([
+      "claude-haiku-5-5",
+      "claude-opus-5-5",
+      "claude-opus-5-6",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
+    ]);
+    // Opus 5.5/5.6 and Haiku 5.5 require 2.1.280; Sonnet 5.5/5.6 require 2.1.284.
+    expect([...claudeModelsTooNewFor("2.1.280")].sort()).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-6"]);
+    expect([...claudeModelsTooNewFor("2.1.283")].sort()).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-6"]);
     expect(claudeModelsTooNewFor("2.1.284").size).toBe(0);
     expect(claudeModelsTooNewFor("3.0.0").size).toBe(0);
     expect(claudeModelsTooNewFor(undefined).size).toBe(0);
@@ -175,17 +201,17 @@ describe("Claude CLI version gate", () => {
     expect(reconcileEntry(pinned, old).entry).toBe(pinned);
     expect(reconcileEntry(pinnedSonnet, old).entry).toBe(pinnedSonnet);
     // Latest resolves to what that CLI can run.
-    expect(reconcileEntry({ ...pinned, latest: "opus" }, old).entry.model).toBe("claude-opus-5");
+    expect(reconcileEntry({ ...pinned, latest: "opus" }, old).entry).toEqual({ instanceId: "claude", model: "claude-opus-5", latest: "opus" });
     expect(reconcileEntry({ ...pinnedSonnet, latest: "sonnet" }, old).entry.model).toBe("claude-sonnet-5");
-    // 2.1.280 can run Opus 5.5 and still cannot run Sonnet 5.5.
+    // 2.1.280 can run Opus 5.6 and still cannot run Sonnet 5.6.
     const mid = gateLineageByCliVersion(claude, "2.1.280 (Claude Code)")!;
-    expect(mid.offeredIds).toContain("claude-opus-5-5");
-    expect(mid.offeredIds).not.toContain("claude-sonnet-5-5");
-    expect(reconcileEntry(pinned, mid).entry.model).toBe("claude-opus-5-5");
+    expect(mid.offeredIds).toContain("claude-opus-5-6");
+    expect(mid.offeredIds).not.toContain("claude-sonnet-5-6");
+    expect(reconcileEntry(pinned, mid).entry.model).toBe("claude-opus-5-6");
     expect(reconcileEntry({ ...pinnedSonnet, latest: "sonnet" }, mid).entry.model).toBe("claude-sonnet-5");
     const current = gateLineageByCliVersion(claude, "2.1.284 (Claude Code)")!;
-    expect(reconcileEntry(pinned, current).entry.model).toBe("claude-opus-5-5");
-    expect(reconcileEntry(pinnedSonnet, current).entry.model).toBe("claude-sonnet-5-5");
+    expect(reconcileEntry(pinned, current).entry.model).toBe("claude-opus-5-6");
+    expect(reconcileEntry(pinnedSonnet, current).entry.model).toBe("claude-sonnet-5-6");
   });
 
   it("leaves other engines alone", () => {
@@ -193,24 +219,25 @@ describe("Claude CLI version gate", () => {
     expect(gateLineageByCliVersion(codex, undefined)).toBe(codex);
   });
 
-  it("offers Opus 5 instead of Opus 5.5 in the picker for an older CLI", () => {
-    const [old] = presentDescribedInstances([{ ...instances.claude, snapshot: { version: "2.1.232 (Claude Code)" } }]);
-    expect(optionIds(old!.models)).toEqual(expect.arrayContaining(["claude-opus-5", "claude-sonnet-5", "claude-fable-5-1"]));
-    expect(optionIds(old!.models)).not.toContain("claude-opus-5-5");
-    expect(optionIds(old!.models)).not.toContain("claude-sonnet-5-5");
+  it("offers Sonnet 5 instead of Sonnet 5.6 in the picker for an older CLI, and keeps prior Opus hidden", () => {
+    const [old] = presentDescribedInstances([{ ...claudeWithLegacy, snapshot: { version: "2.1.232 (Claude Code)" } }]);
+    expect(optionIds(old!.models)).toEqual(expect.arrayContaining(["claude-sonnet-5", "claude-fable-5-1"]));
+    expect(optionIds(old!.models)).not.toContain("claude-opus-5");
+    expect(optionIds(old!.models)).not.toContain("claude-opus-5-6");
+    expect(optionIds(old!.models)).not.toContain("claude-sonnet-5-6");
     expect(old!.models.default).toBe("claude-sonnet-5");
-    const [mid] = presentDescribedInstances([{ ...instances.claude, snapshot: { version: "2.1.280 (Claude Code)" } }]);
-    expect(optionIds(mid!.models)).toContain("claude-opus-5-5");
+    const [mid] = presentDescribedInstances([{ ...claudeWithLegacy, snapshot: { version: "2.1.280 (Claude Code)" } }]);
+    expect(optionIds(mid!.models)).toContain("claude-opus-5-6");
     expect(optionIds(mid!.models)).toContain("claude-sonnet-5");
-    expect(optionIds(mid!.models)).not.toContain("claude-sonnet-5-5");
+    expect(optionIds(mid!.models)).not.toContain("claude-sonnet-5-6");
     expect(optionIds(mid!.models)).not.toContain("claude-opus-5");
     expect(mid!.models.default).toBe("claude-sonnet-5");
-    const [current] = presentDescribedInstances([{ ...instances.claude, snapshot: { version: "2.1.284 (Claude Code)" } }]);
-    expect(optionIds(current!.models)).toContain("claude-opus-5-5");
-    expect(optionIds(current!.models)).toContain("claude-sonnet-5-5");
+    const [current] = presentDescribedInstances([{ ...claudeWithLegacy, snapshot: { version: "2.1.284 (Claude Code)" } }]);
+    expect(optionIds(current!.models)).toContain("claude-opus-5-6");
+    expect(optionIds(current!.models)).toContain("claude-sonnet-5-6");
     expect(optionIds(current!.models)).not.toContain("claude-opus-5");
     expect(optionIds(current!.models)).not.toContain("claude-sonnet-5");
-    expect(current!.models.default).toBe("claude-sonnet-5-5");
+    expect(current!.models.default).toBe("claude-sonnet-5-6");
   });
 });
 
@@ -234,7 +261,7 @@ describe("reconcileTurnOverride", () => {
 
   it("never asks for a fresh session on an engine that applies the model on resume", () => {
     const moved = reconcileTurnOverride({ instanceId: "claude", model: "claude-sonnet-5", latest: "sonnet" }, contextFor("claude"));
-    expect(moved.selection.model).toBe("claude-sonnet-5-5");
+    expect(moved.selection.model).toBe("claude-sonnet-5-6");
     expect(moved.freshSession).toBe(false);
   });
 
@@ -313,7 +340,7 @@ describe("reconcileTurnOverride", () => {
     ).toEqual({
       selection: {
         instanceId: "claude",
-        model: "claude-sonnet-5-5",
+        model: "claude-sonnet-5-6",
         fallbacks: [
           { instanceId: "dshCustom", model: "MiniMax-M3" },
           { instanceId: "minimax", model: "MiniMax-M3.1-Flash" },
@@ -354,7 +381,7 @@ describe("checkLineageWrite", () => {
       ok: true,
       selection: {
         fallbacks: [
-          { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" },
+          { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" },
           { instanceId: "grok", model: "grok-4.7", latest: "grok" },
         ],
       },
@@ -363,7 +390,7 @@ describe("checkLineageWrite", () => {
 
   it("resolves a Latest pick to the slug it will run", () => {
     const result = write({ instanceId: "claude", model: "claude-sonnet-5", latest: "sonnet" });
-    expect(result).toMatchObject({ ok: true, selection: { model: "claude-sonnet-5-5", latest: "sonnet" } });
+    expect(result).toMatchObject({ ok: true, selection: { model: "claude-sonnet-5-6", latest: "sonnet" } });
   });
 
   it("refuses a newly introduced retired id with no successor and names the slot", () => {
@@ -554,15 +581,15 @@ describe("checkLineageWrite", () => {
     // without `latest`, so the floating Fallback 2 arrives as Fallback 1.
     const saved: ModelSelection = {
       instanceId: "claude",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       fallbacks: [
         { instanceId: "codex", model: "gpt-5.6-luna" },
-        { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" },
+        { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" },
       ],
     };
-    const ios: ModelSelection = { instanceId: "claude", model: "claude-opus-5-5", fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-5" }] };
+    const ios: ModelSelection = { instanceId: "claude", model: "claude-opus-5-6", fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-6" }] };
     const result = write(ios, saved, JSON.parse(JSON.stringify(ios)));
-    expect(result).toMatchObject({ ok: true, selection: { fallbacks: [{ model: "claude-sonnet-5-5", latest: "sonnet" }] } });
+    expect(result).toMatchObject({ ok: true, selection: { fallbacks: [{ model: "claude-sonnet-5-6", latest: "sonnet" }] } });
     expect(result.ok && result.selection.latest).toBeUndefined();
   });
 
@@ -587,9 +614,9 @@ describe("checkLineageWrite", () => {
       model: "claude-opus-5-5",
       fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" }],
     };
-    const ios: ModelSelection = { instanceId: "claude", model: "claude-opus-5-5", fallbacks: [{ instanceId: "claude", model: "claude-haiku-4-5" }] };
+    const ios: ModelSelection = { instanceId: "claude", model: "claude-opus-5-6", fallbacks: [{ instanceId: "claude", model: "claude-haiku-4-5" }] };
     const result = write(ios, saved, JSON.parse(JSON.stringify(ios)));
-    expect(result.ok && result.selection.fallbacks?.[0]).toEqual({ instanceId: "claude", model: "claude-haiku-4-5" });
+    expect(result.ok && result.selection.fallbacks?.[0]).toEqual({ instanceId: "claude", model: "claude-haiku-5-5" });
   });
 
   it("refuses a Latest class the engine does not have, naming the slot and the classes it does", () => {
@@ -703,7 +730,7 @@ describe("checkLineageWrite", () => {
           instanceId: "codexNewer",
           model: "gpt-6-luna",
           latest: "luna",
-          fallbacks: [{ model: "claude-sonnet-5-5", latest: "sonnet" }],
+          fallbacks: [{ model: "claude-sonnet-5-6", latest: "sonnet" }],
         },
       });
       // Nothing moved relative to what is saved, so the busy gate sees no edit.
@@ -713,16 +740,16 @@ describe("checkLineageWrite", () => {
     it("works the same in a fallback slot and for a Claude float", () => {
       const saved: ModelSelection = {
         instanceId: "claude",
-        model: "claude-opus-5-5",
-        fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" }],
+        model: "claude-opus-5-6",
+        fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" }],
       };
       const result = staleWrite(
-        { instanceId: "claude", model: "claude-opus-5-5", fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5" }] },
+        { instanceId: "claude", model: "claude-opus-5-6", fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5" }] },
         saved,
       );
       expect(result.ok && result.selection.fallbacks?.[0]).toEqual({
         instanceId: "claude",
-        model: "claude-sonnet-5-5",
+        model: "claude-sonnet-5-6",
         latest: "sonnet",
       });
       expect(result.ok && result.selection.latest).toBeUndefined();

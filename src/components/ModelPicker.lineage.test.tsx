@@ -21,7 +21,7 @@ const claude = {
     default: "claude-sonnet-5-5",
     options: [
       { id: "claude-fable-5-1", label: "Claude Fable 5.1" },
-      { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
+      { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
       { id: "claude-opus-5", label: "Claude Opus 5" },
       { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
       { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
@@ -87,7 +87,7 @@ describe("ModelPicker chip", () => {
 
   it("shows no badge for a current model", () => {
     const html = renderToStaticMarkup(
-      createElement(ModelPicker, { bot: bot({ instanceId: "claude", model: "claude-opus-5-5" }), contained: true }),
+      createElement(ModelPicker, { bot: bot({ instanceId: "claude", model: "claude-opus-5-6" }), contained: true }),
     );
     expect(text(html)).not.toMatch(/Retired|Superseded|Switch To/);
   });
@@ -110,7 +110,7 @@ describe("open picker", () => {
     expect(menu.indexOf("Latest Sonnet")).toBeLessThan(menu.indexOf("Suggested"));
     // Opus 5 and Sonnet 5 are older members of classes the catalog has a
     // newer member of, so neither is a row.
-    expect(menu).not.toMatch(/Claude Opus 5(?!\.5)/);
+    expect(menu).not.toMatch(/Claude Opus 5(?!\.6)/);
     expect(menu).not.toMatch(/Claude Sonnet 5(?!\.5)/);
   });
 });
@@ -122,7 +122,7 @@ describe("LatestModelRows", () => {
     );
     const visible = text(html);
     expect(visible).toContain("Latest Fable Claude Fable 5.1");
-    expect(visible).toContain("Latest Opus Claude Opus 5.5");
+    expect(visible).toContain("Latest Opus Claude Opus 5.6");
     expect(visible).toContain("Latest Sonnet Claude Sonnet 5.5");
     expect(visible).toContain("Latest Haiku Claude Haiku 4.5");
     // Exactly one row is current.
@@ -137,10 +137,10 @@ describe("SavedModelNotice", () => {
   });
 
   it("names a superseded model and its switch target", () => {
-    const status = savedModelStatus(claude, { instanceId: "claude", model: "claude-opus-5" });
+    const status = savedModelStatus(claude, { instanceId: "claude", model: "claude-sonnet-5" });
     const html = renderToStaticMarkup(
-      createElement(SavedModelNotice, { status, modelName: "Claude Opus 5", onSwitch: () => {} }),
+      createElement(SavedModelNotice, { status, modelName: "Claude Sonnet 5", onSwitch: () => {} }),
     );
-    expect(text(html)).toBe("Superseded Claude Opus 5 has a newer version. Switch To Latest Opus");
+    expect(text(html)).toBe("Superseded Claude Sonnet 5 has a newer version. Switch To Latest Sonnet");
   });
 });

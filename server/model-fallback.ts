@@ -8,6 +8,7 @@ import { dirname } from "node:path";
 
 import { STATIC_ANTIGRAVITY_MODELS } from "./antigravity-models.ts";
 import { STATIC_CLAUDE_MODELS } from "./claude-models.ts";
+import { claudeModelsTooNewFor } from "./model-lineage.ts";
 import {
   DSH_DEEPSEEK_FLASH_MODEL,
   DSH_DEEPSEEK_PRO_MODEL,
@@ -24,9 +25,9 @@ import { rewriteModelSelection, rewriteRetiredModelId } from "./retired-model-id
  *  same-family Flash when the catalog has one (2.5), else the newest Flash
  *  at the same tier, else the catalog default. */
 const ANTIGRAVITY_FLASH_BY_TIER: Record<string, string> = {
-  high: "gemini-3.8-flash-high",
-  medium: "gemini-3.8-flash-medium",
-  low: "gemini-3.8-flash-low",
+  high: "gemini-4-hydrogen-high",
+  medium: "gemini-4-hydrogen-medium",
+  low: "gemini-4-hydrogen-low",
 };
 
 const LEGACY_ANTIGRAVITY_PRO_IDS = new Set([
@@ -138,6 +139,8 @@ export function unattendedModelDowngrade(
      *  The caller passes it only when an enabled engine's catalog actually
      *  offers the id.  Absent means stay on the thinking id. */
     nonThinkingFlash?: { instanceId: string; model: string };
+    /** Detected CLI version for gating newer Claude Haiku IDs. */
+    cliVersion?: string | null;
   },
 ): ModelSelection {
   if (opts.hasExplicitSelection) return selection;
@@ -200,8 +203,11 @@ export function unattendedModelDowngrade(
     if (isBuiltInClaudeSonnetOrOpus(model)) {
       // The driver's own current Haiku — claude-3-5-haiku-latest was a
       // stale alias pinned before Haiku 4.5 shipped.
-      model = STATIC_CLAUDE_MODELS.options.find((o) => o.id.includes("haiku"))?.id
-        ?? "claude-haiku-4-5";
+      const candidate = STATIC_CLAUDE_MODELS.options.find((o) => o.id.includes("haiku"))?.id
+        ?? "claude-haiku-5-5";
+      model = claudeModelsTooNewFor(opts.cliVersion).has(candidate)
+        ? "claude-haiku-4-5"
+        : candidate;
     }
   }
   if (model !== selection.model && opts.isCooling?.(selection.instanceId, model)) {
@@ -806,13 +812,17 @@ function rejectionGate(gate: ModelRejectionGate | undefined): ModelRejectionGate
 // the cheap metered lane a capped subscription engine should reach for
 // first.  An instanceId absent from this array sorts last.
 export const AUTO_FALLBACK_PRIORITY: readonly string[] = [
+  "muse",
   "claude",
   "antigravity",
-  "gemini",
   "codex",
-  "minimax",
-  "openaiCompat",
   "grok",
+  "cursor",
+  "mcode",
+  "dsh",
+  "minimax",
+  "zcodeAcp",
+  "openaiCompat",
 ];
 
 /** Next saved fallback engine, or undefined when this turn must not fail over.
@@ -864,6 +874,14 @@ export function selectTurnFallback(input: {
   const { botId } = input;
   const isDoomed = botId ? doomedGate(input.isDoomed) : undefined;
   const isRejected = botId ? rejectionGate(input.isModelRejected) : undefined;
+  const current = input.current
+    ? {
+        instanceId: input.current.instanceId,
+        model: input.skipRetiredModel?.(input.current)
+          ? input.current.model
+          : rewriteRetiredModelId(input.current.model),
+      }
+    : undefined;
   for (let i = start; i < chain.length; i++) {
     const next = chain[i];
     if (!next?.instanceId) continue;
@@ -871,7 +889,7 @@ export function selectTurnFallback(input: {
     // saved MiniMax-M3 entry cannot loop against a live Flash
     // primary or burn another unknown-model spawn.
     const model = input.skipRetiredModel?.(next) ? next.model : rewriteRetiredModelId(next.model);
-    if (input.current && sameEngine({ instanceId: next.instanceId, model }, input.current)) continue;
+    if (current && sameEngine({ instanceId: next.instanceId, model }, current)) continue;
     // Skip in place, never re-order: the remaining entries are still the
     // owner's saved preference order, and nextUsed still points past the
     // entry that was chosen so a later failure walks the same chain.
@@ -1149,7 +1167,10 @@ export class QuotaCooldownRegistry {
     if (typeof cd.resetsAt === "number" && cd.resetsAt > 0) {
       return now >= cd.resetsAt;
     }
-    if (cd.resetsAt === null && cd.source === "antigravity-usage") return false;
+    if (cd.resetsAt === null && cd.source === "antigravity-usage") {
+      const recorded = typeof cd.recordedAt === "number" && cd.recordedAt > 0 ? cd.recordedAt : now;
+      return now >= recorded + 24 * 60 * 60_000;
+    }
     const recorded = typeof cd.recordedAt === "number" && cd.recordedAt > 0 ? cd.recordedAt : now;
     return now >= recorded + DEFAULT_QUOTA_COOLDOWN_TTL_MS;
   }
@@ -1189,6 +1210,10 @@ export class QuotaCooldownRegistry {
           continue;
         }
         if (this.isLegacyTransientRoute(cd) && this.hasSyntheticDefaultReset(cd)) {
+          removed = true;
+          continue;
+        }
+        if (cd.source === "antigravity-usage" && cd.model === "MODEL_PLACEHOLDER_M421") {
           removed = true;
           continue;
         }
@@ -1240,6 +1265,11 @@ export class QuotaCooldownRegistry {
       existing.error === error &&
       existing.source === opts.source
     ) {
+      if (opts.source === "antigravity-usage" && resetsAt === null) {
+        const prevRecordedAt = existing.recordedAt;
+        existing.recordedAt = recordedAt;
+        if (recordedAt - prevRecordedAt >= 60_000) this.persist();
+      }
       return;
     }
     const cd: BotQuotaCooldown = {

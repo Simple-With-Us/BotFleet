@@ -50,6 +50,13 @@ public enum ModelLineage {
         ModelClassDefinition(key: "composer", label: "Composer"),
     ]
 
+    public static let museClasses: [ModelClassDefinition] = [
+        ModelClassDefinition(key: "spark-contributor", label: "Spark Contributor"),
+        ModelClassDefinition(key: "spark", label: "Spark"),
+        ModelClassDefinition(key: "wonder-contributor", label: "Wonder Contributor"),
+        ModelClassDefinition(key: "wonder", label: "Wonder"),
+    ]
+
     public static func classes(for driverKind: String?) -> [ModelClassDefinition] {
         guard let driverKind else { return [] }
         switch driverKind {
@@ -61,6 +68,8 @@ public enum ModelLineage {
             return grokClasses
         case "cursor", "cursorAgent":
             return cursorClasses
+        case "muse", "museAgent":
+            return museClasses
         case "droidAgent":
             return claudeClasses + codexClasses + grokClasses
         default:
@@ -69,7 +78,7 @@ public enum ModelLineage {
     }
 
     public static var allKnownClasses: [ModelClassDefinition] {
-        claudeClasses + codexClasses + grokClasses + cursorClasses
+        claudeClasses + codexClasses + grokClasses + cursorClasses + museClasses
     }
 
     public static func classLabel(for classKey: String, driverKind: String? = nil) -> String {
@@ -133,6 +142,14 @@ public enum ModelLineage {
             return lower.hasPrefix("grok") && lower.contains("build-fast")
         case "grok":
             return lower.hasPrefix("grok") && !lower.contains("build-fast")
+        case "spark-contributor":
+            return lower.hasPrefix("muse-spark-") && lower.hasSuffix("-contributor")
+        case "spark":
+            return lower.hasPrefix("muse-spark-") && !lower.hasSuffix("-contributor")
+        case "wonder-contributor":
+            return lower.hasPrefix("muse-wonder-") && lower.hasSuffix("-contributor")
+        case "wonder":
+            return lower.hasPrefix("muse-wonder-") && !lower.hasSuffix("-contributor")
         default:
             return lower.contains(classKey.lowercased())
         }

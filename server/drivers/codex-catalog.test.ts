@@ -63,22 +63,18 @@ describe("decodeCodexSelection", () => {
 });
 
 describe("readCodexModelCatalog", () => {
-  it("keeps the static fallback to the ids Codex reported as visible, each marked Unverified", () => {
-    // Visible rows in Codex 0.154.0's own cache file on 2026-09-30, and in
-    // the catalog `codex app-server` returns from an empty home.  No Codex
-    // catalog offered gpt-6-sol, gpt-6-luna or gpt-5.3-codex-spark, so a turn
-    // sent to one of them is rejected: they are not listed on a guess.
-    expect(STATIC_CODEX_MODELS.default).toBe("gpt-6-luna");
+  it("keeps the static fallback to the latest verified visible ids, each marked Unverified", () => {
+    expect(STATIC_CODEX_MODELS.default).toBe("gpt-6.2-sol");
     expect(STATIC_CODEX_MODELS.options.map((option) => option.id)).toEqual([
-      "gpt-6.1-sol",
+      "gpt-6.3-astra",
+      "gpt-6.2-sol",
       "gpt-6.1-terra",
-      "gpt-6-astra",
       "gpt-6-luna",
     ]);
     expect(STATIC_CODEX_MODELS.options.some((option) => option.id === STATIC_CODEX_MODELS.default)).toBe(true);
     for (const option of STATIC_CODEX_MODELS.options) {
       expect(option).toMatchObject({
-        effortLevels: ["low", "medium", "high", "xhigh"],
+        effortLevels: ["low", "medium", "high", "xhigh", "max"],
         supportsEffort: true,
         badge: "Unverified",
       });
@@ -224,11 +220,11 @@ model = "gpt-5.4"
 
   it("preserves profile models when the main provider defaults to OpenAI", async () => {
     const home = scratchHome({
-      "config.toml": 'model = "gpt-6.1-sol"\n',
+      "config.toml": 'model = "gpt-6.2-sol"\n',
       "legacy.config.toml": 'model = "gpt-5.4"\n',
     });
     const catalog = await readCodexModelCatalog({ HOME: home });
-    expect(catalog.default).toBe("gpt-6.1-sol");
+    expect(catalog.default).toBe("gpt-6.2-sol");
     expect(catalog.options).toContainEqual({
       id: encodeCodexSelection("openai", "gpt-5.4"),
       label: "gpt-5.4",
@@ -286,7 +282,7 @@ name = "oMLX"
     const catalog = await readCodexModelCatalog({ HOME: home });
     // The static default is Luna (the owner-facing default most owners reach
     // for first), on the id Codex serves; Astra still appears as an option.
-    expect(catalog.default).toBe("gpt-6-luna");
+    expect(catalog.default).toBe("gpt-6.2-sol");
     expect(catalog.options.every((option) => !option.custom)).toBe(true);
   });
 });

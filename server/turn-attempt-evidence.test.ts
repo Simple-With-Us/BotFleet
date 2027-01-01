@@ -10,6 +10,9 @@ describe("turn attempt location", () => {
     ["Muse Code", "museAgent"],
     ["Grok Build", "grokAgent"],
     ["DeepSeek Harness", "dshAgent"],
+    ["Antigravity", "antigravityAgent"],
+    ["Claude Code", "claudeAgent"],
+    ["Codex", "codex"],
   ])("labels the %s CLI process and the VM computer separately", (_engine, driver) => {
     expect(turnAttemptLocation(driver, guest, "engine-host")).toBe(
       `Execution host: engine-host · Local VM computer: vm-guest · Running image: ${image}`,

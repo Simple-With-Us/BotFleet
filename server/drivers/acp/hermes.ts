@@ -12,7 +12,7 @@ import { parse as parseYaml } from "yaml";
 
 import type { ModelCatalog } from "../../contracts.ts";
 import { decodeInjectId, hostApiKey, INJECT_SEP, localHost, mergeLocalInject } from "../local-inject.ts";
-import { createAcpDriver, type AcpSupport } from "./core.ts";
+import { AcpModelRejectedError, createAcpDriver, type AcpSupport } from "./core.ts";
 
 const EMPTY: ModelCatalog = { default: "", options: [] };
 
@@ -401,7 +401,12 @@ async function applySetting(
   try {
     await request(method, params);
   } catch (e) {
-    throw new Error(`Hermes rejected ${what} via ${method}: ${(e as Error).message}`);
+    const message =
+      `Hermes rejected ${what} via ${method}: ${(e as Error).message}`;
+    if (method === "session/set_model" || what.toLowerCase().includes("model")) {
+      throw new AcpModelRejectedError(message);
+    }
+    throw new Error(message);
   }
 }
 

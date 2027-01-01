@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 import { DATA_DIR } from "./config.ts";
 import type { ModelSelection } from "./contracts.ts";
@@ -13,7 +14,7 @@ import { lineageContextFor, modelNameFor } from "./model-lineage.ts";
 import { STATIC_CLAUDE_MODELS } from "./claude-models.ts";
 import { STATIC_GROK_MODELS } from "./drivers/acp/grok.ts";
 import { STATIC_CODEX_MODELS } from "./drivers/codex-catalog.ts";
-import { OWNER_DIRECTED_LATEST } from "../shared/model-lineage.ts";
+import { OWNER_DIRECTED_DEFAULT_PRIMARY, OWNER_DIRECTED_LATEST } from "../shared/model-lineage.ts";
 
 const CODEX_LIVE = {
   default: "gpt-5.6-luna",
@@ -28,13 +29,31 @@ const instance = (id: string) =>
     codex: { driverKind: "codex", models: codexModels },
     grok: { driverKind: "grokAgent", models: STATIC_GROK_MODELS },
     dsh: { driverKind: "dshAgent", models: { default: "DeepSeek-V4.1-Flash", options: [{ id: "DeepSeek-V4.1-Flash", label: "DeepSeek-V4.1-Flash" }] } },
+    muse: {
+      driverKind: "museAgent",
+      models: {
+        default: "muse-spark-1.3-contributor",
+        options: [
+          {
+            id: "muse-spark-1.3-contributor",
+            label: "Muse Code Spark 1.3 Contributor",
+            effortLevels: ["low", "medium", "high", "xhigh"],
+          },
+        ],
+      },
+    },
   })[id === "claude" && !claudeLoaded ? "" : id];
 
-const reconcile = (store: Store, ownerDirective = false) =>
+const reconcile = (store: Store, ownerDirective = false, defaultPrimaryDirective = false) =>
   store.reconcileModelLineage({
-    contextFor: (id) => lineageContextFor(instance(id)),
+    contextFor: (id) =>
+      lineageContextFor(
+        instance(id),
+        id === "muse" ? (model) => (model === "muse-spark-1.3-contributor" ? ["low", "medium", "high", "xhigh"] : undefined) : undefined,
+      ),
     nameFor: (id, model) => modelNameFor(instance(id)?.models, model),
     ownerDirective,
+    defaultPrimaryDirective,
   });
 
 function seedBots(bots: Array<Partial<BotRecord> & { id: string; modelSelection: ModelSelection }>) {
@@ -58,6 +77,15 @@ function seedBots(bots: Array<Partial<BotRecord> & { id: string; modelSelection:
     ),
   );
 }
+
+export const ModelLineageMarkerSchema = z
+  .object({
+    applied: z.array(z.string()),
+    pending: z.record(z.string(), z.array(z.string())).optional(),
+  })
+  .strict();
+
+export type ModelLineageMarker = z.infer<typeof ModelLineageMarkerSchema>;
 
 const notices = (store: Store, bot: BotRecord) =>
   store.messagesFor(bot.threadId).filter((m) => m.kind === "activity" && m.tool?.kind === "notice");
@@ -92,9 +120,9 @@ describe("Store.reconcileModelLineage", () => {
         activeModelSelection: { instanceId: "claude", model: "claude-3-7-sonnet" },
       },
       { id: "plumber", modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } },
-      { id: "untouched", modelSelection: { instanceId: "claude", model: "claude-opus-5-5" } },
+      { id: "untouched", modelSelection: { instanceId: "claude", model: "claude-opus-5-6" } },
     ]);
-    const store = new Store(() => ({ instanceId: "claude", model: "claude-sonnet-5-5" }));
+    const store = new Store(() => ({ instanceId: "claude", model: "claude-sonnet-5-6" }));
     const results = reconcile(store, true);
 
     const deployer = store.bot("deployer")!;
@@ -102,20 +130,20 @@ describe("Store.reconcileModelLineage", () => {
       instanceId: "dsh",
       model: "DeepSeek-V4.1-Flash",
       fallbacks: [
-        { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" },
+        { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" },
         { instanceId: "codex", model: "gpt-5.6-luna", latest: "luna" },
         { instanceId: "grok", model: "grok-4.7", latest: "grok" },
       ],
     });
-    expect(deployer.activeModelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" });
-    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" });
-    expect(store.bot("untouched")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-opus-5-5" });
+    expect(deployer.activeModelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" });
+    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" });
+    expect(store.bot("untouched")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-opus-5-6" });
 
     expect(results.map((r) => r.botId)).toEqual(["deployer", "plumber"]);
     const [notice] = notices(store, deployer);
     expect(notices(store, deployer)).toHaveLength(1);
     expect(notice!.tool!.name).toBe(
-      "Model update: fallback 1 Claude Sonnet 3.7 → Latest Sonnet (Claude Sonnet 5.5) · fallback 2 gpt-5.6-luna → Latest Luna (gpt-5.6-luna) · fallback 3 Grok 4.6 → Latest Grok (Grok 4.7)",
+      "Model update: fallback 1 Claude Sonnet 3.7 → Latest Sonnet (Claude Sonnet 5.6) · fallback 2 gpt-5.6-luna → Latest Luna (gpt-5.6-luna) · fallback 3 Grok 4.6 → Latest Grok (Grok 4.7)",
     );
     expect(notices(store, store.bot("untouched")!)).toHaveLength(0);
 
@@ -126,7 +154,7 @@ describe("Store.reconcileModelLineage", () => {
     const onDisk = JSON.parse(readFileSync(join(DATA_DIR, "bots.json"), "utf8")) as BotRecord[];
     expect(onDisk.find((b) => b.id === "deployer")!.modelSelection.fallbacks![0]).toEqual({
       instanceId: "claude",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       latest: "sonnet",
     });
   });
@@ -138,10 +166,10 @@ describe("Store.reconcileModelLineage", () => {
     expect(reconcile(store, true)).toEqual([]);
     expect(notices(store, store.bot("plumber")!)).toHaveLength(1);
 
-    // The person pins Sonnet 5.5 explicitly; a later boot must keep it pinned.
-    store.patchBot("plumber", { modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5" } });
+    // The person pins Sonnet 5.6 explicitly; a later boot must keep it pinned.
+    store.patchBot("plumber", { modelSelection: { instanceId: "claude", model: "claude-sonnet-5-6" } });
     expect(reconcile(store, true)).toEqual([]);
-    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5" });
+    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6" });
   });
 
   it("records a selection whose engine has no context as pending, and floats it once the engine is back", () => {
@@ -157,7 +185,7 @@ describe("Store.reconcileModelLineage", () => {
     });
     claudeLoaded = true;
     reconcile(store, true);
-    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" });
+    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" });
     expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({ applied: [OWNER_DIRECTED_LATEST.id] });
   });
 
@@ -185,11 +213,11 @@ describe("Store.reconcileModelLineage", () => {
 
     claudeLoaded = true;
     reconcile(store);
-    expect(store.bot("plumber")!.modelSelection.fallbacks).toEqual([{ instanceId: "claude", model: "claude-sonnet-5-5" }]);
+    expect(store.bot("plumber")!.modelSelection.fallbacks).toEqual([{ instanceId: "claude", model: "claude-sonnet-5-6" }]);
 
     reconcile(store, true);
     expect(store.bot("plumber")!.modelSelection.fallbacks).toEqual([
-      { instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" },
+      { instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" },
     ]);
     expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({ applied: [OWNER_DIRECTED_LATEST.id] });
   });
@@ -286,17 +314,17 @@ describe("Store.reconcileModelLineage", () => {
       store.reconcileModelLineage({ contextFor, nameFor: (id, model) => modelNameFor(instance(id)?.models, model), ownerDirective: true });
 
     run(codexShadow);
-    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" });
+    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" });
     expect(store.bot("coder")!.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5.6-luna" });
 
-    // The person pins Sonnet 5.5; Codex is still not loaded at the next boot.
-    store.patchBot("plumber", { modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5" } });
+    // The person pins Sonnet 5.6; Codex is still not loaded at the next boot.
+    store.patchBot("plumber", { modelSelection: { instanceId: "claude", model: "claude-sonnet-5-6" } });
     run(codexShadow);
-    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5" });
+    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6" });
 
     // Codex is back: only the entry that was waiting on it floats.
     run((id) => lineageContextFor(instance(id)));
-    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5" });
+    expect(store.bot("plumber")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6" });
     expect(store.bot("coder")!.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5.6-luna", latest: "luna" });
     expect(JSON.parse(readFileSync(join(DATA_DIR, "model-lineage.json"), "utf8"))).toEqual({ applied: [OWNER_DIRECTED_LATEST.id] });
   });
@@ -340,7 +368,7 @@ describe("Store.reconcileModelLineage", () => {
     codexModels = { ...CODEX_LIVE, options: [...CODEX_LIVE.options, { id: "gpt-6-luna", label: "GPT-6 Luna" }] };
     reconcile(store);
     const bot = store.bot("b")!;
-    expect(bot.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-5", latest: "sonnet" });
+    expect(bot.modelSelection).toEqual({ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" });
     expect(bot.tasks![0]!.modelSelection).toEqual({ instanceId: "codex", model: "gpt-6-luna", latest: "luna" });
     expect(bot.tasks![0]!.resumeCursors).toEqual({ claude: "claude-session" });
     // The bot's legacy mirror follows the task shown in chat.
@@ -366,7 +394,7 @@ describe("Store.reconcileModelLineage", () => {
     seedBots([
       {
         id: "b",
-        modelSelection: { instanceId: "claude", model: "claude-opus-5-5" },
+        modelSelection: { instanceId: "claude", model: "claude-opus-5-6" },
         tasks: [
           {
             threadId: "thread-b",
@@ -536,20 +564,83 @@ describe("Store.reconcileModelLineage", () => {
         id: "b",
         modelSelection: {
           instanceId: "claude",
-          model: "claude-opus-5-5",
+          model: "claude-sonnet-5-6",
           fallbacks: [
-            { instanceId: "claude", model: "claude-opus-5" },
-            { instanceId: "claude", model: "claude-opus-5-5" },
+            { instanceId: "claude", model: "claude-sonnet-5" },
+            { instanceId: "claude", model: "claude-sonnet-5-6" },
           ],
         },
       },
     ]);
-    const store = new Store(() => ({ instanceId: "claude", model: "claude-sonnet-5-5" }));
+    const store = new Store(() => ({ instanceId: "claude", model: "claude-sonnet-5-6" }));
     reconcile(store);
-    expect(store.bot("b")!.modelSelection.fallbacks).toEqual([{ instanceId: "claude", model: "claude-opus-5-5" }]);
+    expect(store.bot("b")!.modelSelection.fallbacks).toEqual([{ instanceId: "claude", model: "claude-sonnet-5-6" }]);
     expect(notices(store, store.bot("b")!)[0]!.tool!.name).toBe(
-      "Model update: fallback 1 Claude Opus 5 removed (now the same as the primary)",
+      "Model update: fallback 1 Claude Sonnet 5 removed (now the same as the primary)",
     );
+  });
+
+  it("applies defaultPrimaryDirective once to move bots onto Muse Code Spark 1.3 Contributor", () => {
+    seedBots([
+      {
+        id: "alpha",
+        modelSelection: {
+          instanceId: "codex",
+          model: "gpt-5.6-luna",
+          effort: "max",
+          fallbacks: [
+            { instanceId: "muse", model: "muse-spark-1.3-contributor" },
+            { instanceId: "claude", model: "claude-sonnet-5-6" },
+          ],
+        },
+        resumeCursors: { codex: "thread-old", claude: "keep" },
+        tasks: [{ threadId: "thread-alpha", title: "Main", createdAt: 1_000, resumeCursors: { codex: "thread-old", claude: "keep" } }],
+      },
+      {
+        id: "beta",
+        modelSelection: { instanceId: "claude", model: "claude-opus-5-6", effort: "high" },
+        busy: true,
+        activeModelSelection: { instanceId: "claude", model: "claude-opus-5-6", effort: "high" },
+      },
+    ]);
+    const store = new Store(() => ({ instanceId: "muse", model: "muse-spark-1.3-contributor" }));
+    store.patchBot("beta", { busy: true });
+    const results = reconcile(store, true, true);
+    expect(results.map((r) => r.botId)).toEqual(["alpha", "beta"]);
+
+    // Alpha moved off Codex: incompatible effort dropped, duplicate fallback removed, stale Codex cursor cleared.
+    expect(store.bot("alpha")!.modelSelection).toEqual({
+      instanceId: "muse",
+      model: "muse-spark-1.3-contributor",
+      fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" }],
+    });
+    expect(store.bot("alpha")!.activeModelSelection).toEqual({
+      instanceId: "muse",
+      model: "muse-spark-1.3-contributor",
+      fallbacks: [{ instanceId: "claude", model: "claude-sonnet-5-6", latest: "sonnet" }],
+    });
+    expect(store.bot("alpha")!.resumeCursors).toEqual({ claude: "keep" });
+    expect(store.bot("alpha")!.tasks![0]!.resumeCursors).toEqual({ claude: "keep" });
+
+    // Beta kept compatible effort "high" and preserved its in-flight activeModelSelection while busy.
+    expect(store.bot("beta")!.modelSelection).toEqual({
+      instanceId: "muse",
+      model: "muse-spark-1.3-contributor",
+      effort: "high",
+    });
+    expect(store.bot("beta")!.activeModelSelection).toEqual({
+      instanceId: "claude",
+      model: "claude-opus-5-6",
+      effort: "high",
+    });
+
+    const marker = ModelLineageMarkerSchema.parse(JSON.parse(readFileSync(join(DATA_DIR, "model-lineage.json"), "utf8")));
+    expect(marker.applied).toContain(OWNER_DIRECTED_DEFAULT_PRIMARY.id);
+
+    // Manual override after the one-time migration must stick on later boots.
+    store.patchBot("alpha", { modelSelection: { instanceId: "claude", model: "claude-opus-5-6" } });
+    expect(reconcile(store, true, true)).toEqual([]);
+    expect(store.bot("alpha")!.modelSelection).toEqual({ instanceId: "claude", model: "claude-opus-5-6" });
   });
 
   it("leaves a working bot for its next dispatch when asked to skip busy bots", () => {

@@ -99,8 +99,11 @@ export function lineageContextFor(
 // 5.1 (listed from 2.1.251) was offered to every CLI before lineage existed
 // and is left as it was.
 const CLAUDE_CLI_MINIMUM = {
+  "claude-opus-5-6": [2, 1, 280],
   "claude-opus-5-5": [2, 1, 280],
+  "claude-sonnet-5-6": [2, 1, 284],
   "claude-sonnet-5-5": [2, 1, 284],
+  "claude-haiku-5-5": [2, 1, 280],
 } as const satisfies Readonly<Record<string, readonly number[]>>;
 
 /** `2.1.284 (Claude Code)` -> [2, 1, 284]; undefined when no version is known. */
